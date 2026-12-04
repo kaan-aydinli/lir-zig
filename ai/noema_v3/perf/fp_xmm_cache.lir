@@ -1,0 +1,658 @@
+// Differential probe for the f64 SSE register cache in src/bootstrap/ir_codegen.zig.
+//
+// Why this file exists: the native backend used to hold every f64 value as a bit
+// pattern in a GPR vreg, so each add/mul cost two `movq` to get its operands into
+// xmm and one more to put the result back. The cache keeps f64 values in
+// xmm4..xmm15 instead, and a value that nothing outside the cache can reach is
+// deliberately left there *without* its GPR home being updated. That is the whole
+// speedup and the whole risk: if the analysis that decides "nothing outside can
+// reach this" is ever wrong, a later read finds a stale home and the program
+// computes with garbage instead of failing loudly.
+//
+// So every scenario below is computed twice over identical inputs:
+//
+//   *_CACHED  a straight chain of f64 ops, which is what the cache serves, and
+//             where intermediates are private to the chain.
+//   *_FORCED  the same arithmetic with each intermediate pushed through a call or
+//             a heap slot, which makes it escape and therefore keeps its GPR home
+//             current at every step.
+//
+// A scenario passing means the cached spelling and the forced spelling agree
+// bit for bit. FPX_MISMATCH must be 0 and FPX_RESULT must be OK; the process
+// exits 1 otherwise.
+//
+// The scenarios are chosen to sit on the cache's decision boundaries: more live
+// values than there are SSE registers (eviction has to write a value back before
+// dropping it), all six comparisons including the operand swap that makes the
+// "less than" flavours false on NaN, a value live across a call, a value read by
+// an op the cache does not implement (integer cast, sqrt, fabs, neg), values
+// stored into and loaded back out of a heap array, a loop-carried accumulator
+// that is redefined on every iteration, a variable written on both paths of a
+// branch (S8), sixteen live values over twelve registers (S9) and a real NaN
+// branched on by all eight comparisons (S10) and the literal factors of a
+// nested loop, which the pinned-constant hoist loads once per entry into the
+// loop instead of once per iteration (S11).
+//
+// S8 and S9 were added after both bugs they catch had already shipped once and
+// S1..S7 still passed: the earlier scenarios only ever define a value once, and
+// only S2 comes close to exhausting the register file, so neither a stale
+// multi-definition home nor a write-back over a reused register showed up. The
+// two matching unit tests in src/bootstrap/tests.zig ("fp cache eviction ..."
+// and "fp cache across a conditional float literal ...") pin the same two
+// shapes against absolute expected output, native and VM.
+//
+// `LIR_NO_FP_XMM=1` compiles the same source with the cache switched off,
+// `LIR_NO_FP_PIN=1` switches off only the pinned-constant hoist that S11 probes,
+// and `LIR_NO_FP_WEB=1` switches off only the loop-carried phi webs, which is the
+// fastest way to tell a codegen bug from a probe bug: if the numbers differ
+// between the two spellings of any of the three, the compiler is wrong. All three
+// set together reproduce the pre-cache binary byte for byte.
+//
+// S11 is also a unit test in src/bootstrap/tests.zig ("loop-carried f64 webs hold
+// their value across the back edge"), against absolute expected output on native
+// and VM, because a web that loses its value on one path is silent in a
+// differential probe that computes both spellings the same wrong way.
+//
+// Run (all three backends must print identical numbers):
+//   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=native
+//   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=c
+//   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=vm
+//
+// Keys printed: FPX_S1..FPX_S11 (each CACHED and FORCED), FPX_MISMATCH,
+// FPX_RESULT.
+
+// Pushes one f64 through a call boundary. A call clobbers every xmm register and
+// reads its argument from a GPR, so anything that goes through here cannot stay
+// private to the cache.
+fn fpx_poke(v: *f64, out: *f64) -> i64 {
+    out[0] = v[0]
+    return 0
+}
+
+// ── S1: private intermediates in an arithmetic chain ──────────────────────
+fn fpx_s1_cached(p: *f64, n: i64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x = p[i]
+        let t1 = x * 1.0000001 + 0.25
+        let t2 = t1 * t1 - t1 / 3.0
+        let t3 = t2 + x * 0.5
+        let t4 = t3 * t2 - x
+        acc = acc + t4 * 1.5 - t2
+        i = i + 1
+    }
+    return acc
+}
+
+fn fpx_s1_forced(p: *f64, n: i64, buf: *f64, out: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x = p[i]
+        let t1 = x * 1.0000001 + 0.25
+        buf[0] = t1
+        let u1 = buf[0]
+        let t2 = u1 * u1 - u1 / 3.0
+        buf[1] = t2
+        let u2 = buf[1]
+        let t3 = u2 + x * 0.5
+        buf[2] = t3
+        let u3 = buf[2]
+        let t4 = u3 * u2 - x
+        buf[3] = t4
+        let u4 = buf[3]
+        acc = acc + u4 * 1.5 - u2
+        i = i + 1
+    }
+    let pk1 = fpx_poke(buf, out)
+    if pk1 != 0 { acc = acc + 1.0 }
+    return acc
+}
+
+// ── S2: more live f64 values than there are SSE registers (eviction) ──────
+fn fpx_s2_cached(p: *f64) -> f64 {
+    let a1 = p[0] * 1.1 + 0.5
+    let a2 = p[1] * 1.2 + 0.5
+    let a3 = p[2] * 1.3 + 0.5
+    let a4 = p[3] * 1.4 + 0.5
+    let a5 = p[4] * 1.5 + 0.5
+    let a6 = p[5] * 1.6 + 0.5
+    let a7 = p[6] * 1.7 + 0.5
+    let a8 = p[7] * 1.8 + 0.5
+    let a9 = p[8] * 1.9 + 0.5
+    let a10 = p[9] * 2.0 + 0.5
+    let a11 = p[10] * 2.1 + 0.5
+    let a12 = p[11] * 2.2 + 0.5
+    let a13 = p[12] * 2.3 + 0.5
+    let a14 = p[13] * 2.4 + 0.5
+    let a15 = p[14] * 2.5 + 0.5
+    let a16 = p[15] * 2.6 + 0.5
+    // Every one of the sixteen is still live here, so producing the last few had
+    // to evict and write back the first ones.
+    let s1 = a1 + a2 + a3 + a4
+    let s2 = a5 + a6 + a7 + a8
+    let s3 = a9 + a10 + a11 + a12
+    let s4 = a13 + a14 + a15 + a16
+    let m1 = a1 * a16 - a2 * a15
+    let m2 = a3 * a14 - a4 * a13
+    return s1 + s2 + s3 + s4 + m1 + m2
+}
+
+fn fpx_s2_forced(p: *f64, b: *f64) -> f64 {
+    var i: i64 = 0
+    while i < 16 {
+        let k = i + 1
+        let f = (k as f64) / 10.0 + 1.0
+        b[i] = p[i] * f + 0.5
+        i = i + 1
+    }
+    let s1 = b[0] + b[1] + b[2] + b[3]
+    let s2 = b[4] + b[5] + b[6] + b[7]
+    let s3 = b[8] + b[9] + b[10] + b[11]
+    let s4 = b[12] + b[13] + b[14] + b[15]
+    let m1 = b[0] * b[15] - b[1] * b[14]
+    let m2 = b[2] * b[13] - b[3] * b[12]
+    return s1 + s2 + s3 + s4 + m1 + m2
+}
+
+// ── S3: all six comparisons, including the swap that makes < and <= false
+//         on NaN, driven by values the cache holds ────────────────────────
+fn fpx_s3_cached(p: *f64, n: i64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x = p[i] * 1.25 - 0.75
+        let y = p[i] + 0.25
+        var hit: f64 = 0.0
+        if x < y { hit = hit + 1.0 }
+        if x <= y { hit = hit + 2.0 }
+        if x > y { hit = hit + 4.0 }
+        if x >= y { hit = hit + 8.0 }
+        if x == y { hit = hit + 16.0 }
+        if x != y { hit = hit + 32.0 }
+        // Exactly at the boundary: equality and both inequalities must agree.
+        if x == x { hit = hit + 64.0 }
+        if x < x { hit = hit - 128.0 }
+        acc = acc + hit * x
+        i = i + 1
+    }
+    return acc
+}
+
+fn fpx_s3_forced(p: *f64, n: i64, b: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x0 = p[i] * 1.25 - 0.75
+        let y0 = p[i] + 0.25
+        b[0] = x0
+        b[1] = y0
+        let x = b[0]
+        let y = b[1]
+        var hit: f64 = 0.0
+        if x < y { hit = hit + 1.0 }
+        if x <= y { hit = hit + 2.0 }
+        if x > y { hit = hit + 4.0 }
+        if x >= y { hit = hit + 8.0 }
+        if x == y { hit = hit + 16.0 }
+        if x != y { hit = hit + 32.0 }
+        if x == x { hit = hit + 64.0 }
+        if x < x { hit = hit - 128.0 }
+        acc = acc + hit * x
+        i = i + 1
+    }
+    return acc
+}
+
+// ── S4: loop-carried accumulator, redefined every iteration ───────────────
+fn fpx_s4_cached(_p: *f64, n: i64) -> f64 {
+    var s: f64 = 0.0
+    var x: f64 = 1.0
+    var i: i64 = 0
+    while i < n {
+        x = x * 1.0000001 + 0.25
+        if x > 1000.0 { x = x * 0.5 }
+        s = s + x
+        i = i + 1
+    }
+    return s
+}
+
+fn fpx_s4_forced(_p: *f64, n: i64, b: *f64) -> f64 {
+    var s: f64 = 0.0
+    var x: f64 = 1.0
+    var i: i64 = 0
+    while i < n {
+        let t = x * 1.0000001 + 0.25
+        b[0] = t
+        x = b[0]
+        if x > 1000.0 {
+            let h = x * 0.5
+            b[1] = h
+            x = b[1]
+        }
+        b[2] = x
+        s = s + b[2]
+        i = i + 1
+    }
+    return s
+}
+
+// ── S5: results read by ops the cache does not implement ──────────────────
+fn fpx_s5_cached(p: *f64) -> f64 {
+    let q = p[0] * 2.0 + 3.0
+    let r = p[1] * 1.5 - 0.5
+    let n1 = -q
+    let a1 = @fabs(n1 * r)
+    let sq = @sqrt(a1 + 1.0)
+    // An integer cast reads the f64 through the GPR path, so q and r both have
+    // to have current homes here.
+    let iq = (q as i64) + (r as i64)
+    return sq + a1 + (iq as f64) * 0.5 + n1
+}
+
+fn fpx_s5_forced(p: *f64, b: *f64) -> f64 {
+    let q0 = p[0] * 2.0 + 3.0
+    let r0 = p[1] * 1.5 - 0.5
+    b[0] = q0
+    b[1] = r0
+    let q = b[0]
+    let r = b[1]
+    let n1 = -q
+    b[2] = n1
+    let a1 = @fabs(b[2] * r)
+    b[3] = a1
+    let sq = @sqrt(b[3] + 1.0)
+    let iq = (q as i64) + (r as i64)
+    return sq + a1 + (iq as f64) * 0.5 + n1
+}
+
+// ── S6: a value that stays live across a call ─────────────────────────────
+fn fpx_s6_cached(p: *f64, b: *f64, out: *f64) -> f64 {
+    let before = p[0] * 3.0 + 1.5
+    let kept = before * before - 0.25
+    b[0] = kept
+    // The call clobbers every xmm register; `kept` is live across it and must
+    // still be right afterwards.
+    let pk = fpx_poke(b, out)
+    var after2 = kept * 2.0 + before
+    if pk != 0 { after2 = after2 + 1.0 }
+    return after2 - kept
+}
+
+fn fpx_s6_forced(p: *f64, b: *f64, out: *f64) -> f64 {
+    let before = p[0] * 3.0 + 1.5
+    b[1] = before
+    let kept = b[1] * b[1] - 0.25
+    b[0] = kept
+    let pk = fpx_poke(b, out)
+    let k2 = b[0]
+    let b2 = b[1]
+    var after2 = k2 * 2.0 + b2
+    if pk != 0 { after2 = after2 + 1.0 }
+    return after2 - k2
+}
+
+// ── S7: values stored into a heap array and read back ─────────────────────
+fn fpx_s7_cached(p: *f64, n: i64, dst: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x = p[i] * 0.75 + 1.25
+        let y = x * x - p[i]
+        dst[i] = y
+        acc = acc + y * 0.125
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < n {
+        let d = dst[j] * 2.0 + dst[j + 1]
+        acc = acc - d * 0.0625
+        j = j + 1
+    }
+    return acc
+}
+
+fn fpx_s7_forced(p: *f64, n: i64, dst: *f64, b: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x0 = p[i] * 0.75 + 1.25
+        b[0] = x0
+        let y0 = b[0] * b[0] - p[i]
+        b[1] = y0
+        dst[i] = b[1]
+        acc = acc + b[1] * 0.125
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < n {
+        b[2] = dst[j]
+        b[3] = dst[j + 1]
+        let d = b[2] * 2.0 + b[3]
+        b[4] = d
+        acc = acc - b[4] * 0.0625
+        j = j + 1
+    }
+    return acc
+}
+
+// ---- S8: one variable written on both paths of a branch, then read after the
+// join. Phi lowering leaves the joined value behind a register move that writes
+// the GPR home directly, so a cache that only watches floating-point definitions
+// never sees that write and would keep serving the pre-branch value. The cached
+// spelling below has a multi-definition `v`; the forced spelling keeps `v` in a
+// heap slot so every write is visible to every reader.
+fn fpx_s8_cached(p: *f64, n: i64) -> f64 {
+    var v: f64 = p[0] + 0.5
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        if (i % 3) == 0 {
+            v = v * 1.25 + 0.5
+        } else {
+            v = v * 0.8 - 0.25
+        }
+        acc = acc + v * v
+        i = i + 1
+    }
+    return acc + v
+}
+
+fn fpx_s8_forced(p: *f64, n: i64, b: *f64) -> f64 {
+    b[5] = p[0] + 0.5
+    b[6] = 0.0
+    var i: i64 = 0
+    while i < n {
+        if (i % 3) == 0 {
+            b[5] = b[5] * 1.25 + 0.5
+        } else {
+            b[5] = b[5] * 0.8 - 0.25
+        }
+        b[6] = b[6] + b[5] * b[5]
+        i = i + 1
+    }
+    return b[6] + b[5]
+}
+
+// ---- S9: sixteen live values over twelve SSE registers, so eviction has to
+// hand victims back to their homes, and the two products at the end read values
+// whose homes a victim overwrote. A cached value that outlives its vreg is the
+// failure mode here: the register allocator reuses a dead vreg's home, and a
+// write-back of the dead value lands on the live one.
+fn fpx_s9_cached(p: *f64) -> f64 {
+    let a1 = p[0] * 1.1 + 0.5
+    let a2 = p[1] * 1.2 + 0.5
+    let a3 = p[2] * 1.3 + 0.5
+    let a4 = p[3] * 1.4 + 0.5
+    let a5 = p[4] * 1.5 + 0.5
+    let a6 = p[5] * 1.6 + 0.5
+    let a7 = p[6] * 1.7 + 0.5
+    let a8 = p[7] * 1.8 + 0.5
+    let a9 = p[8] * 1.9 + 0.5
+    let a10 = p[9] * 2.0 + 0.5
+    let a11 = p[10] * 2.1 + 0.5
+    let a12 = p[11] * 2.2 + 0.5
+    let a13 = p[12] * 2.3 + 0.5
+    let a14 = p[13] * 2.4 + 0.5
+    let a15 = p[14] * 2.5 + 0.5
+    let a16 = p[15] * 2.6 + 0.5
+    let s1 = a1 + a2 + a3 + a4
+    let s2 = a5 + a6 + a7 + a8
+    let s3 = a9 + a10 + a11 + a12
+    let s4 = a13 + a14 + a15 + a16
+    let m1 = a1 * a16 - a2 * a15
+    let m2 = a3 * a14 - a4 * a13
+    let m3 = a5 * a12 / 3.0 - a6 * a11
+    return s1 + s2 + s3 + s4 + m1 + m2 + m3
+}
+
+fn fpx_s9_forced(p: *f64, dst: *f64) -> f64 {
+    dst[0] = p[0] * 1.1 + 0.5
+    dst[1] = p[1] * 1.2 + 0.5
+    dst[2] = p[2] * 1.3 + 0.5
+    dst[3] = p[3] * 1.4 + 0.5
+    dst[4] = p[4] * 1.5 + 0.5
+    dst[5] = p[5] * 1.6 + 0.5
+    dst[6] = p[6] * 1.7 + 0.5
+    dst[7] = p[7] * 1.8 + 0.5
+    dst[8] = p[8] * 1.9 + 0.5
+    dst[9] = p[9] * 2.0 + 0.5
+    dst[10] = p[10] * 2.1 + 0.5
+    dst[11] = p[11] * 2.2 + 0.5
+    dst[12] = p[12] * 2.3 + 0.5
+    dst[13] = p[13] * 2.4 + 0.5
+    dst[14] = p[14] * 2.5 + 0.5
+    dst[15] = p[15] * 2.6 + 0.5
+    let a1 = dst[0]
+    let a2 = dst[1]
+    let a3 = dst[2]
+    let a4 = dst[3]
+    let a5 = dst[4]
+    let a6 = dst[5]
+    let a7 = dst[6]
+    let a8 = dst[7]
+    let a9 = dst[8]
+    let a10 = dst[9]
+    let a11 = dst[10]
+    let a12 = dst[11]
+    let a13 = dst[12]
+    let a14 = dst[13]
+    let a15 = dst[14]
+    let a16 = dst[15]
+    let s1 = a1 + a2 + a3 + a4
+    let s2 = a5 + a6 + a7 + a8
+    let s3 = a9 + a10 + a11 + a12
+    let s4 = a13 + a14 + a15 + a16
+    let m1 = a1 * a16 - a2 * a15
+    let m2 = a3 * a14 - a4 * a13
+    let m3 = a5 * a12 / 3.0 - a6 * a11
+    return s1 + s2 + s3 + s4 + m1 + m2 + m3
+}
+
+// ---- S10: a real NaN, and every comparison branched on rather than stored.
+// @sqrt of a negative number is the one NaN this language can produce without a
+// trap. The fused compare-and-branch path in the emitter turns `gt`/`ge`/`lt`/
+// `le` straight into ja/jae/jbe/jb off the ucomisd flags, so this is the
+// scenario that pins their unordered behaviour: all four have to be false, `q ==
+// q` false and `q != q` true, which is what the setcc spelling they replaced
+// gave. FPX_S10 must be 32.0 on every backend.
+fn fpx_s10_cached(p: *f64) -> f64 {
+    let q = @sqrt(p[0] * 0.0 - 1.0)
+    var hit: f64 = 0.0
+    if q < 1.0 { hit = hit + 1.0 }
+    if q <= 1.0 { hit = hit + 2.0 }
+    if q > 1.0 { hit = hit + 4.0 }
+    if q >= 1.0 { hit = hit + 8.0 }
+    if q == q { hit = hit + 16.0 }
+    if q != q { hit = hit + 32.0 }
+    if q < q { hit = hit + 64.0 }
+    if q >= q { hit = hit + 128.0 }
+    // Not `hit + q * 0.0`: NaN times anything is NaN, and NaN != NaN, so the
+    // scenario would report a mismatch against itself on every backend.
+    return hit
+}
+
+fn fpx_s10_forced(p: *f64, b: *f64) -> f64 {
+    b[7] = @sqrt(p[0] * 0.0 - 1.0)
+    let q = b[7]
+    var hit: f64 = 0.0
+    b[8] = 0.0
+    if q < 1.0 { b[8] = b[8] + 1.0 }
+    if q <= 1.0 { b[8] = b[8] + 2.0 }
+    if q > 1.0 { b[8] = b[8] + 4.0 }
+    if q >= 1.0 { b[8] = b[8] + 8.0 }
+    if q == q { b[8] = b[8] + 16.0 }
+    if q != q { b[8] = b[8] + 32.0 }
+    if q < q { b[8] = b[8] + 64.0 }
+    if q >= q { b[8] = b[8] + 128.0 }
+    hit = b[8]
+    // Not `hit + q * 0.0`: NaN times anything is NaN, and NaN != NaN, so the
+    // scenario would report a mismatch against itself on every backend.
+    return hit
+}
+
+// ── S11: the literal factors of a nested loop ────────────────────────────
+// A loop that reads the same literals on every iteration can load them once, at
+// the end of each block that jumps into the loop, and keep them in SSE registers
+// that the cache then refuses to hand out to anybody else. That is sound only if
+// every entry path really carries the loads, if no op inside the loop can
+// clobber them (a call or a division disqualifies the loop), and if reserving
+// those registers does not starve the values the loop still needs cached.
+//
+// CACHED spells the four factors as literals, so the hoist applies. FORCED reads
+// the identical four numbers out of a heap array, which leaves the analysis
+// nothing to pin: same arithmetic, same order of operations, no reserved
+// register. The loop is nested so that the pinned loads sit in a block that runs
+// once per outer iteration, and main calls both spellings twice, so a load
+// emitted only on the first entry would show up on the second.
+fn fpx_s11_cached(p: *f64, n: i64) -> f64 {
+    var acc: f64 = 0.0
+    var o: i64 = 0
+    while o < 8 {
+        var inner: f64 = 0.0
+        var i: i64 = 0
+        while i < n {
+            let x = p[i]
+            let t = x * 1.0000001 + 0.25
+            inner = inner + t * 2.5 - 0.125
+            i = i + 1
+        }
+        acc = acc + inner * 0.5 + (o as f64) * 0.75
+        o = o + 1
+    }
+    return acc
+}
+
+fn fpx_s11_forced(p: *f64, n: i64, fac: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var o: i64 = 0
+    while o < 8 {
+        var inner: f64 = 0.0
+        var i: i64 = 0
+        while i < n {
+            let x = p[i]
+            let t = x * fac[0] + fac[1]
+            inner = inner + t * fac[2] - fac[3]
+            i = i + 1
+        }
+        acc = acc + inner * 0.5 + (o as f64) * 0.75
+        o = o + 1
+    }
+    return acc
+}
+
+fn main() -> i64 {
+    let p = @malloc(64 * 8) as *f64
+    let b = @malloc(16 * 8) as *f64
+    let out = @malloc(2 * 8) as *f64
+    let dst = @malloc(40 * 8) as *f64
+    let fac = @malloc(4 * 8) as *f64
+    fac[0] = 1.0000001
+    fac[1] = 0.25
+    fac[2] = 2.5
+    fac[3] = 0.125
+    var i: i64 = 0
+    while i < 64 {
+        p[i] = ((i * 37) % 23) as f64 * 0.375 - 2.5
+        i = i + 1
+    }
+    var k: i64 = 0
+    while k < 16 {
+        b[k] = 0.0
+        k = k + 1
+    }
+    out[0] = 0.0
+
+    var bad: i64 = 0
+
+    let s1c = fpx_s1_cached(p, 40)
+    let s1f = fpx_s1_forced(p, 40, b, out)
+    print("FPX_S1_CACHED=") printFloat(s1c) println("")
+    print("FPX_S1_FORCED=") printFloat(s1f) println("")
+    if s1c != s1f { bad = bad + 1 }
+
+    let s2c = fpx_s2_cached(p)
+    let s2f = fpx_s2_forced(p, b)
+    print("FPX_S2_CACHED=") printFloat(s2c) println("")
+    print("FPX_S2_FORCED=") printFloat(s2f) println("")
+    if s2c != s2f { bad = bad + 1 }
+
+    let s3c = fpx_s3_cached(p, 16)
+    let s3f = fpx_s3_forced(p, 16, b)
+    print("FPX_S3_CACHED=") printFloat(s3c) println("")
+    print("FPX_S3_FORCED=") printFloat(s3f) println("")
+    if s3c != s3f { bad = bad + 1 }
+
+    let s4c = fpx_s4_cached(p, 2000)
+    let s4f = fpx_s4_forced(p, 2000, b)
+    print("FPX_S4_CACHED=") printFloat(s4c) println("")
+    print("FPX_S4_FORCED=") printFloat(s4f) println("")
+    if s4c != s4f { bad = bad + 1 }
+
+    let s5c = fpx_s5_cached(p)
+    let s5f = fpx_s5_forced(p, b)
+    print("FPX_S5_CACHED=") printFloat(s5c) println("")
+    print("FPX_S5_FORCED=") printFloat(s5f) println("")
+    if s5c != s5f { bad = bad + 1 }
+
+    let s6c = fpx_s6_cached(p, b, out)
+    let s6f = fpx_s6_forced(p, b, out)
+    print("FPX_S6_CACHED=") printFloat(s6c) println("")
+    print("FPX_S6_FORCED=") printFloat(s6f) println("")
+    if s6c != s6f { bad = bad + 1 }
+
+    let s7c = fpx_s7_cached(p, 39, dst)
+    let s7f = fpx_s7_forced(p, 39, dst, b)
+    print("FPX_S7_CACHED=") printFloat(s7c) println("")
+    print("FPX_S7_FORCED=") printFloat(s7f) println("")
+    if s7c != s7f { bad = bad + 1 }
+
+    let s8c = fpx_s8_cached(p, 41)
+    let s8f = fpx_s8_forced(p, 41, b)
+    print("FPX_S8_CACHED=") printFloat(s8c) println("")
+    print("FPX_S8_FORCED=") printFloat(s8f) println("")
+    if s8c != s8f { bad = bad + 1 }
+
+    let s9c = fpx_s9_cached(p)
+    let s9f = fpx_s9_forced(p, dst)
+    print("FPX_S9_CACHED=") printFloat(s9c) println("")
+    print("FPX_S9_FORCED=") printFloat(s9f) println("")
+    if s9c != s9f { bad = bad + 1 }
+
+    let s10c = fpx_s10_cached(p)
+    let s10f = fpx_s10_forced(p, b)
+    print("FPX_S10_CACHED=") printFloat(s10c) println("")
+    print("FPX_S10_FORCED=") printFloat(s10f) println("")
+    if s10c != s10f { bad = bad + 1 }
+    if s10c != 32.0 { bad = bad + 1 }
+
+    let s11c = fpx_s11_cached(p, 16)
+    let s11f = fpx_s11_forced(p, 16, fac)
+    let s11c2 = fpx_s11_cached(p, 16)
+    let s11f2 = fpx_s11_forced(p, 16, fac)
+    print("FPX_S11_CACHED=") printFloat(s11c) println("")
+    print("FPX_S11_FORCED=") printFloat(s11f) println("")
+    if s11c != s11f { bad = bad + 1 }
+    if s11c2 != s11c { bad = bad + 1 }
+    if s11f2 != s11f { bad = bad + 1 }
+
+    print("FPX_MISMATCH=") printInt(bad) println("")
+    if bad != 0 {
+        print("FPX_RESULT=FAIL") println("")
+        @free(fac as *u8)
+        @free(p as *u8)
+        @free(b as *u8)
+        @free(out as *u8)
+        @free(dst as *u8)
+        return 1
+    }
+    print("FPX_RESULT=OK") println("")
+    @free(fac as *u8)
+    @free(p as *u8)
+    @free(b as *u8)
+    @free(out as *u8)
+    @free(dst as *u8)
+    return 0
+}

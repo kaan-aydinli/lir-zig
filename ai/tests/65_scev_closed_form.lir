@@ -1,0 +1,100 @@
+// SEL test 65 — scalar evolution: counted-loop linear accumulators closed form.
+//
+// `while i < n { acc += a*i + B }` carries an accumulator whose per-iteration
+// addend is affine in the induction variable. The SCEV pass folds it into a
+// closed form evaluated once after the loop (Σ = a·(N·i0 + N(N-1)/2) + B·N),
+// leaving any non-linear recurrence inside. Every backend runs the same ir_opt
+// pipeline, so this file's `.expected` is an INDEPENDENT iterative reference
+// (computed mod 2^64): if the closed form drifts from the loop it replaces -
+// on the subtract form, the constant-multiply form, a non-zero start, a `<=`
+// bound, a loop that never runs, or an addend big enough to wrap i64 - the
+// output stops matching even though native, vm and c would still agree.
+// Cases that are NOT affine (a non-linear `a2 = a2*3 + i`, a multiply by a
+// runtime-invariant variable) must be left alone and still come out right.
+fn main() -> i64 {
+    // 1. acc += i + 3, i = 0..9, init 1
+    var a0: i64 = 1
+    var i0: i64 = 0
+    while i0 < 10 {
+        a0 = a0 + (i0 + 3)
+        i0 = i0 + 1
+    }
+    printInt(a0)
+
+    // 2. acc -= i, i = 0..9, init 100
+    var a1: i64 = 100
+    var i1: i64 = 0
+    while i1 < 10 {
+        a1 = a1 - i1
+        i1 = i1 + 1
+    }
+    printInt(a1)
+
+    // 3. acc += (i + 2) * 5, i = 0..4, init 0  (constant-multiply addend)
+    var a3: i64 = 0
+    var i3: i64 = 0
+    while i3 < 5 {
+        a3 = a3 + (i3 + 2) * 5
+        i3 = i3 + 1
+    }
+    printInt(a3)
+
+    // 4. non-linear recurrence acc = acc*3 + i, i = 0..4, init 1 (must stay)
+    var a2: i64 = 1
+    var i2: i64 = 0
+    while i2 < 5 {
+        a2 = a2 * 3 + i2
+        i2 = i2 + 1
+    }
+    printInt(a2)
+
+    // 5. loop that never runs (i = 5, bound 3): acc unchanged
+    var nz: i64 = 7
+    var i5: i64 = 5
+    while i5 < 3 {
+        nz = nz + i5
+        i5 = i5 + 1
+    }
+    printInt(nz)
+
+    // 6. addend large enough to wrap i64: acc += i * 10000000000, i = 0..99999
+    var big: i64 = 1
+    var i6: i64 = 0
+    while i6 < 100000 {
+        big = big + i6 * 10000000000
+        i6 = i6 + 1
+    }
+    printInt(big)
+
+    // 7. non-zero start: acc += i * 2, i = 3..12
+    var s7: i64 = 0
+    var i7: i64 = 3
+    while i7 < 13 {
+        s7 = s7 + i7 * 2
+        i7 = i7 + 1
+    }
+    printInt(s7)
+
+    // 8. multiply by a runtime-invariant variable (not a constant): not affine,
+    //    SCEV must bail and the loop must still be right. acc += i * c, c = 3
+    var c8: i64 = 3
+    var acc8: i64 = 0
+    var k8: i64 = 0
+    while k8 < 10 {
+        acc8 = acc8 + k8 * c8
+        k8 = k8 + 1
+    }
+    printInt(acc8)
+
+    // 9. inclusive bound: acc += i, i = 0..10 (<=)
+    var s9: i64 = 0
+    var i9: i64 = 0
+    while i9 <= 10 {
+        s9 = s9 + i9
+        i9 = i9 + 1
+    }
+    printInt(s9)
+
+    println("")
+    return 0
+}

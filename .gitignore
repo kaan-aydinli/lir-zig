@@ -1,0 +1,73 @@
+# Zig build artifacts
+.zig-cache/
+zig-cache/
+zig-out/
+bin/
+
+# Native compiler outputs and temporary objects
+*.o
+*.obj
+*.s
+*.asm
+*.out
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.ilk
+*.bin
+!ai/noema_v3/**/*.bin
+!ai/noema_v3/**/*.npg3
+!ai/noema_v3/**/*.nv3g
+
+# NOEMA v3 user-trained state: produced at runtime by uploads, one pair per training run.
+ai/noema_v3/checkpoints/user_v3_*
+ai/noema_v3/corpus_user/
+
+# Generated compiler/test binaries
+/hello
+/test_file
+/test_file*
+/mytest
+/t_*
+/lir
+/lir_test*
+/hello_test
+/str_test
+/stack_pressure_test
+
+# Local test outputs
+/test_output.txt
+__pycache__/
+*.pyc
+
+# Editor, package and local agent state
+.kilo/
+.freebuff/
+node_modules/
+target/
+
+# Built browser demonstration
+/examples/browser-counter/app.wasm
+
+# Generated NOEMA training artifacts (rebuild with ai/train_turkish_corpus.lir)
+ai/noema-training/turkish_synthetic.v2.jsonl
+ai/noema-training/turkish_model.selcp
+ai/noema-training/turkish_decoder.seltok
+ai/noema-training/turkish_test_predictions.v1.jsonl
+ai/noema-training/turkish_decoder_predictions.v1.jsonl
+ai/noema-training/turkish_chat_memory.nsm
+ai/noema-training/turkish_training_stdout.txt
+ai/noema-training/turkish_training_time.txt
+ai/noema-training/pretrain_large.nps
+ai/noema-training/pretrain_large_v*.nps
+ai/noema-training/pretrain_large_latest.nps
+ai/noema-training/pretrain_large.lock
+ai/noema-training/user_pretrain.nps
+ai/noema-training/user_pretrain_*.nps
+
+# Ad-hoc LIR reproduction probes used during debugging; not part of the build or tests.
+/tmp_dbg/

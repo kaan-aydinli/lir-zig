@@ -1,0 +1,5 @@
+DEPTH_OPT_CHECK test=depth3_layout_matches_constants pass=1
+DEPTH_OPT_CHECK test=depth4_optimizer_updates_deep_levels pass=1
+DEPTH_OPT_CHECK test=depth5_all_slices_train pass=1
+DEPTH_OPT_CHECK test=depth4_end_to_end_bpb_descent pass=1
+ALL_PASS

@@ -1,0 +1,240 @@
+// Permanent microbench for the pieces of one HAIB training step, measured
+// inside a single module.
+//
+// This file exists to pin a result that cost a lot of time to find and that is
+// easy to lose again: the same function, with byte-identical IR and a
+// byte-identical native instruction stream, measured 0.855x (faster) when it was
+// the only interesting thing in the binary and 1.337x (slower) when it sat in a
+// large module next to the rest of the training step. Code *layout* — where a
+// function's loop headers land relative to alignment region boundaries — moved
+// the result by ~50%, while nothing about the function changed.
+//
+// So the numbers printed here are deliberately context-dependent. They are the
+// "parts inside one module" side of that comparison; `loop_alignment.lir` and
+// the training CLI's own `q6_compute_cost_ms` are the other sides. When a
+// codegen change moves one of these keys, check the others before believing it.
+//
+// Each part is timed best-of-5 at a small shape so the whole file runs in about
+// a second, and each prints a checksum. The checksums are the point: they make
+// the file self-checking, so a codegen change that perturbs results fails here
+// before it can reach a training artefact.
+//
+// Run:
+//   ./zig-out/bin/lir run ai/noema_v3/perf/haib_parts.lir --backend=native
+//
+// Keys printed:
+//   PARTS_MS_WRITE_RAW   nv3_haib_write_raw, 30000 calls
+//   PARTS_MS_STEP_FWD    nv3_haib_seq_step_fwd, 30000 calls
+//   PARTS_MS_STEP_BWD    nv3_haib_seq_step_bwd, 5000 calls
+//   PARTS_MS_F32_TO_F64  nv3_f32_to_f64_buf, 20000 calls x 96 elements
+//   PARTS_MS_F64_TO_F32  nv3_f64_to_f32_buf, 20000 calls x 96 elements
+//   PARTS_MISMATCH       count of checksums that differ from the recorded ones.
+//                        Must be 0.
+//   PARTS_RESULT         OK / FAIL (process exit code 1 on FAIL)
+//
+// Recorded checksums on this host (Intel Xeon @ 2.60 GHz, Ice Lake-SP):
+//   PARTS_CHK_WRITE_RAW=-0.195912  PARTS_CHK_STEP=-0.173707
+//   PARTS_CHK_BWD=-0.000129        PARTS_CHK_F32=-0.2
+//   PARTS_RT_BAD=0                 (f32 round-trip within 1e-6 on all 96)
+
+import "../../src/noema_v3/noema_v3_seg_ckpt.lir"
+
+fn main() -> i64 {
+    let d_v: i64 = 12
+    let d_k: i64 = 8
+    let mn: i64 = d_v * d_k
+    let t_len: i64 = 4
+    let ma = @malloc(mn * 8) as *f64
+    let mb = @malloc(mn * 8) as *f64
+    let mz = @malloc(mn * 8) as *f64
+    let m0 = @malloc(mn * 8) as *f64
+    let kk = @malloc(t_len * d_k * 8) as *f64
+    let vv = @malloc(t_len * d_v * 8) as *f64
+    let qq = @malloc(t_len * d_k * 8) as *f64
+    let rr = @malloc(t_len * d_v * 8) as *f64
+    let gs = @malloc(t_len * 8) as *f64
+    let es = @malloc(t_len * 8) as *f64
+    let rs = @malloc(t_len * 8) as *i64
+    let drs = @malloc(t_len * d_v * 8) as *f64
+    let dmr = @malloc(mn * 8) as *f64
+    let dmw = @malloc(mn * 8) as *f64
+    let dm0 = @malloc(mn * 8) as *f64
+    let dks = @malloc(t_len * d_k * 8) as *f64
+    let dvs = @malloc(t_len * d_v * 8) as *f64
+    let dqs = @malloc(t_len * d_k * 8) as *f64
+    let dgs = @malloc(t_len * 8) as *f64
+    let des = @malloc(t_len * 8) as *f64
+    let b32 = @malloc(mn * 4)
+    let f32dst = @malloc(mn * 8) as *f64
+    nv3_zero(mz, mn)
+    nv3_zero(dmr, mn)
+    var i: i64 = 0
+    while i < mn {
+        ma[i] = (i % 13) as f64 * 0.01 - 0.06
+        f32dst[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < t_len {
+        var j: i64 = 0
+        while j < d_k {
+            kk[i * d_k + j] = ((i + j) % 7) as f64 * 0.1 - 0.3
+            qq[i * d_k + j] = ((i * 3 + j) % 5) as f64 * 0.1 - 0.2
+            j = j + 1
+        }
+        j = 0
+        while j < d_v {
+            vv[i * d_v + j] = ((i + j * 2) % 9) as f64 * 0.05 - 0.2
+            drs[i * d_v + j] = ((i * 5 + j) % 11) as f64 * 0.001
+            j = j + 1
+        }
+        gs[i] = 0.985
+        es[i] = 0.0125
+        rs[i] = 0
+        i = i + 1
+    }
+    let seq = Nv3HaibSeq {
+        t_len: t_len, d_v: d_v, d_k: d_k, m0: m0,
+        k_seq: kk, v_seq: vv, q_seq: qq,
+        gamma_seq: gs, eta_seq: es, reset_seq: rs, r_out: rr
+    }
+    let g = Nv3HaibSeqGrad {
+        dm0: dm0, dk_seq: dks, dv_seq: dvs, dq_seq: dqs,
+        dgamma_seq: dgs, deta_seq: des
+    }
+    nv3_f64_to_f32_buf(b32, ma, mn)
+
+    // ── write_raw ───────────────────────────────────────────────────────────
+    var b1: f64 = 1000000000.0
+    var r1: i64 = 0
+    while r1 < 5 {
+        let t0 = @time_ns()
+        var it: i64 = 0
+        while it < 30000 {
+            nv3_haib_write_raw(ma, kk, vv, 0.985, 0.0125, mb, d_v, d_k)
+            it = it + 1
+        }
+        let ms = ((@time_ns() - t0) as f64) / 1000000.0
+        if ms < b1 { b1 = ms }
+        r1 = r1 + 1
+    }
+    var c1: f64 = 0.0
+    var z: i64 = 0
+    while z < mn { c1 = c1 + mb[z]; z = z + 1 }
+
+    // ── step_fwd ────────────────────────────────────────────────────────────
+    var b2: f64 = 1000000000.0
+    var r2: i64 = 0
+    while r2 < 5 {
+        let t0 = @time_ns()
+        var it2: i64 = 0
+        while it2 < 30000 {
+            nv3_haib_seq_step_fwd(seq, 0, ma, mz, mb, 1)
+            it2 = it2 + 1
+        }
+        let ms2 = ((@time_ns() - t0) as f64) / 1000000.0
+        if ms2 < b2 { b2 = ms2 }
+        r2 = r2 + 1
+    }
+    var c2: f64 = 0.0
+    z = 0
+    while z < t_len * d_v { c2 = c2 + mb[z] + rr[z]; z = z + 1 }
+
+    // ── step_bwd ────────────────────────────────────────────────────────────
+    var b3: f64 = 1000000000.0
+    var r3: i64 = 0
+    while r3 < 5 {
+        let t0 = @time_ns()
+        var it3: i64 = 0
+        while it3 < 5000 {
+            nv3_haib_seq_step_bwd(seq, drs, g, 0, ma, mb, dmr, dmw)
+            it3 = it3 + 1
+        }
+        let ms3 = ((@time_ns() - t0) as f64) / 1000000.0
+        if ms3 < b3 { b3 = ms3 }
+        r3 = r3 + 1
+    }
+    let c3: f64 = dmr[0] + dks[3]
+
+    // ── f32 <-> f64 buffer conversion ───────────────────────────────────────
+    var b4: f64 = 1000000000.0
+    var r4: i64 = 0
+    while r4 < 5 {
+        let t0 = @time_ns()
+        var it4: i64 = 0
+        while it4 < 20000 {
+            nv3_f32_to_f64_buf(f32dst, b32, mn)
+            it4 = it4 + 1
+        }
+        let ms4 = ((@time_ns() - t0) as f64) / 1000000.0
+        if ms4 < b4 { b4 = ms4 }
+        r4 = r4 + 1
+    }
+    var b5: f64 = 1000000000.0
+    var r5: i64 = 0
+    while r5 < 5 {
+        let t0 = @time_ns()
+        var it5: i64 = 0
+        while it5 < 20000 {
+            nv3_f64_to_f32_buf(b32, f32dst, mn)
+            it5 = it5 + 1
+        }
+        let ms5 = ((@time_ns() - t0) as f64) / 1000000.0
+        if ms5 < b5 { b5 = ms5 }
+        r5 = r5 + 1
+    }
+    // f32 round-trip accuracy: ma -> f32 -> f64 must land within 1e-6 of ma,
+    // element by element. This is a property check, not a recorded constant, so
+    // it also catches a conversion that is fast because it is wrong.
+    var c5: f64 = 0.0
+    var rt_bad: i64 = 0
+    z = 0
+    while z < mn {
+        c5 = c5 + f32dst[z]
+        let dv: f64 = f32dst[z] - ma[z]
+        if dv < -0.000001 { rt_bad = rt_bad + 1 }
+        if dv > 0.000001 { rt_bad = rt_bad + 1 }
+        z = z + 1
+    }
+
+    print("PARTS_MS_WRITE_RAW=") printFloat(b1) println("")
+    print("PARTS_MS_STEP_FWD=") printFloat(b2) println("")
+    print("PARTS_MS_STEP_BWD=") printFloat(b3) println("")
+    print("PARTS_MS_F32_TO_F64=") printFloat(b4) println("")
+    print("PARTS_MS_F64_TO_F32=") printFloat(b5) println("")
+    print("PARTS_CHK_WRITE_RAW=") printFloat(c1) println("")
+    print("PARTS_CHK_STEP=") printFloat(c2) println("")
+    print("PARTS_CHK_BWD=") printFloat(c3) println("")
+    print("PARTS_CHK_F32=") printFloat(c5) println("")
+
+    // Checksums are compared at 1e-6 because printFloat renders six decimals;
+    // the recorded values are the ones in the header comment above.
+    var mismatch: i64 = 0
+    if c1 < -0.195913 { mismatch = mismatch + 1 }
+    if c1 > -0.195911 { mismatch = mismatch + 1 }
+    if c2 < -0.173708 { mismatch = mismatch + 1 }
+    if c2 > -0.173706 { mismatch = mismatch + 1 }
+    if c3 < -0.000130 { mismatch = mismatch + 1 }
+    if c3 > -0.000128 { mismatch = mismatch + 1 }
+    if c5 < -0.200001 { mismatch = mismatch + 1 }
+    if c5 > -0.199999 { mismatch = mismatch + 1 }
+    mismatch = mismatch + rt_bad
+    print("PARTS_RT_BAD=")
+    printInt(rt_bad)
+    print("PARTS_MISMATCH=")
+    printInt(mismatch)
+    print("PARTS_RESULT=")
+    if mismatch == 0 {
+        println("OK")
+    } else {
+        println("FAIL")
+    }
+
+    @free(ma as *u8) @free(mb as *u8) @free(mz as *u8) @free(m0 as *u8)
+    @free(kk as *u8) @free(vv as *u8) @free(qq as *u8) @free(rr as *u8)
+    @free(gs as *u8) @free(es as *u8) @free(rs as *u8) @free(drs as *u8)
+    @free(dmr as *u8) @free(dmw as *u8) @free(dm0 as *u8) @free(dks as *u8)
+    @free(dvs as *u8) @free(dqs as *u8) @free(dgs as *u8) @free(des as *u8)
+    @free(b32) @free(f32dst as *u8)
+    return mismatch
+}

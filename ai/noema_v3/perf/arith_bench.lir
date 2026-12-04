@@ -1,0 +1,194 @@
+// Permanent microbench for the four arithmetic operations - add, subtract,
+// multiply, divide - on both i64 and f64, used to A/B the native backend against
+// the C backend (gcc -O2 underneath) and to keep the plumbing around the
+// arithmetic instructions from growing back.
+//
+// Why this file exists: fp_backend_bench.lir measures one shape, a dependent
+// chain of f64 multiply-add with a conditional rescale, and the register cache,
+// the pins and the loop webs were all built against it. Real kernels are not only
+// that shape. Two of them are missing there and both are common: an integer
+// converted to f64 and then used in arithmetic, which is how every index,
+// counter and length enters a floating-point computation, and an f64 converted
+// back to an integer inside the loop, which is how every accumulator leaves one
+// for a count, a bucket or a print. Division by a constant is the third shape,
+// because it is the one integer operation whose cost the emitter chooses rather
+// than inherits: a magic multiply, or the 20-40 cycle hardware `div`.
+//
+// The conversions matter because the f64 register cache is what makes the
+// arithmetic cheap, and a value the cache does not own pays for it twice: once to
+// put it in its GPR home and once to read it back out into an SSE register. A
+// conversion at either end of a chain is exactly such a value unless the emitter
+// treats it as one of the cache's own.
+//
+// Timing is taken inside the program with @time_ns, so process startup is not
+// part of the number. Each kernel is timed separately and prints its own
+// checksum, so a change that only helps one shape cannot hide behind another.
+//
+// Build and run, both backends, same source:
+//   ./zig-out/bin/lir build ai/noema_v3/perf/arith_bench.lir -O2 -o /tmp/ab_native
+//   ./zig-out/bin/lir build ai/noema_v3/perf/arith_bench.lir -O2 --backend=c -o /tmp/ab_c
+//   /tmp/ab_native ; /tmp/ab_c
+//
+// Keys, per kernel: AB_<K>_CHK the checksum, which must be identical on every
+// backend and identical before and after any change (the four backends share IR
+// and IEEE-754 semantics, so a difference is a codegen bug, not a rounding
+// choice), and AB_<K>_MS the milliseconds for N iterations. AB_RESULT is FAIL
+// and the process exits 1 if any checksum is wrong.
+//
+//   ITOF   (i as f64) * scale + base, accumulated        - conversion into the cache
+//   FTOI   a private f64 chain read by (x as i64)        - conversion out of the cache
+//   FDIV   f64 add/sub/mul/div chain, four accumulators  - the four f64 ops together
+//   IDIVC  integer / and % by two different constants    - magic multiply, hoisted or not
+//   IMUL   integer add/sub/mul chain, four accumulators  - the three cheap integer ops
+//
+// The host has 2 cores and no turbo headroom to speak of. Wall-clock spread
+// between rounds is a few percent, so compare medians of paired rounds with the
+// order alternated, never two single runs; README.md in this directory has the
+// protocol and the reasons for it.
+
+fn k_itof(n: i64, scale: f64, base: f64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let t = (i as f64) * scale + base
+        acc = acc + t
+        i = i + 1
+    }
+    return acc
+}
+
+fn k_ftoi(n: i64, base: f64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let x = base + (i as f64) * 0.5
+        let y = x * 1.25 - 0.125
+        acc = acc + (y as i64)
+        i = i + 1
+    }
+    return acc
+}
+
+fn k_fdiv(n: i64, b: f64) -> f64 {
+    var a0: f64 = 1.0
+    var a1: f64 = 2.0
+    var a2: f64 = 3.0
+    var a3: f64 = 1000.0
+    var i: i64 = 0
+    while i < n {
+        let t = (i as f64) + b
+        a0 = a0 + t
+        a1 = a1 - t * 0.25
+        a2 = a2 * 1.0000001 + t
+        a3 = a3 / 1.5 + t
+        i = i + 1
+    }
+    return a0 + a1 + a2 + a3
+}
+
+fn k_idivc(n: i64, b: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let q = (i * 2654435761 + b) / 7
+        let r = (i * 40503 + b) % 1000
+        acc = acc + q + r
+        i = i + 1
+    }
+    return acc
+}
+
+fn k_imul(n: i64, b: i64) -> i64 {
+    var a0: i64 = 1
+    var a1: i64 = 2
+    var a2: i64 = 3
+    var a3: i64 = 4
+    var i: i64 = 0
+    while i < n {
+        let t = i + b
+        a0 = a0 + t
+        a1 = a1 - t
+        a2 = a2 * 3 + t
+        a3 = a3 + (t * 5)
+        i = i + 1
+    }
+    return a0 ^ (a1 * 3) ^ (a2 * 5) ^ (a3 * 7)
+}
+
+fn main() -> i64 {
+    let n: i64 = 2000000
+
+    let t0 = @time_ns()
+    let v_itof = k_itof(n, 1.0000001, 0.25)
+    let t1 = @time_ns()
+    let c_itof = (v_itof * 0.001) as i64
+
+    let v_ftoi = k_ftoi(n, 0.5)
+    let t2 = @time_ns()
+
+    let v_fdiv = k_fdiv(n, 0.125)
+    let t3 = @time_ns()
+    let c_fdiv = (v_fdiv * 0.001) as i64
+
+    let v_idivc = k_idivc(n, 3)
+    let t4 = @time_ns()
+
+    let v_imul = k_imul(n, 3)
+    let t5 = @time_ns()
+
+    print("AB_ITOF_CHK=")
+    printInt(c_itof)
+    println("")
+    print("AB_ITOF_MS=")
+    printFloat(((t1 - t0) as f64) / 1000000.0)
+    println("")
+    print("AB_FTOI_CHK=")
+    printInt(v_ftoi)
+    println("")
+    print("AB_FTOI_MS=")
+    printFloat(((t2 - t1) as f64) / 1000000.0)
+    println("")
+    print("AB_FDIV_CHK=")
+    printInt(c_fdiv)
+    println("")
+    print("AB_FDIV_MS=")
+    printFloat(((t3 - t2) as f64) / 1000000.0)
+    println("")
+    print("AB_IDIVC_CHK=")
+    printInt(v_idivc)
+    println("")
+    print("AB_IDIVC_MS=")
+    printFloat(((t4 - t3) as f64) / 1000000.0)
+    println("")
+    print("AB_IMUL_CHK=")
+    printInt(v_imul)
+    println("")
+    print("AB_IMUL_MS=")
+    printFloat(((t5 - t4) as f64) / 1000000.0)
+    println("")
+
+    // The four backends share IR and IEEE-754 semantics, so every checksum is a
+    // fixed constant: a difference is a codegen bug, not a rounding choice. The
+    // expected values are the ones the C backend (gcc -O2) produces and the
+    // native backend produced before the f64 register cache, the loop webs and
+    // the ftoi cached read were added; they are re-checked on every run so a
+    // change that breaks one shape fails loudly instead of printing a number.
+    var bad: i64 = 0
+    if c_itof != 1999999699 { bad = bad + 1 }
+    if v_ftoi != 1249999500000 { bad = bad + 1 }
+    if c_fdiv != 3640280308 { bad = bad + 1 }
+    if v_idivc != 2093331202370098030 { bad = bad + 1 }
+    if v_imul != -9139828790521106796 { bad = bad + 1 }
+
+    if bad != 0 {
+        print("AB_BAD=")
+        printInt(bad)
+        println("")
+        print("AB_RESULT=FAIL")
+        println("")
+        return 1
+    }
+    print("AB_RESULT=OK")
+    println("")
+    return 0
+}

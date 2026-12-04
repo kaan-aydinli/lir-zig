@@ -1,0 +1,129 @@
+// Factorial replica of nv3_swiglu_backward's allocation structure.
+//   mode 5 = exact replica: 160,160,160,96,96 with non-inlined helper calls
+//            interleaved between allocation groups, FIFO frees
+//   mode 6 = same but all five buffers the same size (160)
+//   mode 7 = same mixed sizes but NO helper calls between alloc and free
+//   mode 8 = exact replica but LIFO free order
+fn fv_helper(x: *f64, w: *f64, out: *f64, n: i64, m: i64) {
+    var i: i64 = 0
+    while i < n {
+        var s: f64 = 0.0
+        var j: i64 = 0
+        while j < m {
+            if w[j] > 0.0 { s = s + x[j] * w[j] }
+            if w[j] < 0.0 { s = s - x[j] * w[j] }
+            if s > 1000.0 { s = s * 0.5 }
+            j = j + 1
+        }
+        out[i] = s
+        i = i + 1
+    }
+}
+
+fn fv_zero(p: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n { p[i] = 0.0 i = i + 1 }
+}
+
+fn fv_five(nh: i64, ni: i64, mode: i64, x: *f64, w: *f64, dx: *f64, dwg: *f64, dbg: *f64) -> f64 {
+    let sz2 = if mode == 6 { nh } else { ni }
+    fv_zero(dx, ni)
+    fv_zero(dwg, nh * ni)
+    fv_zero(dbg, nh)
+    let dhidden = @malloc(nh * 8) as *f64
+    fv_zero(dhidden, nh)
+    if mode != 7 { fv_helper(x, w, dhidden, nh, ni) }
+    let dgate = @malloc(nh * 8) as *f64
+    let dup = @malloc(nh * 8) as *f64
+    fv_zero(dgate, nh)
+    fv_zero(dup, nh)
+    var i: i64 = 0
+    var s: f64 = 0.0
+    while i < nh {
+        let a = dhidden[i] * 1.5
+        dgate[i] = a + 0.25
+        dup[i] = a * 2.0
+        if dgate[i] > 100.0 { s = s + 1.0 }
+        s = s + dup[i]
+        i = i + 1
+    }
+    let dx_gate = @malloc(sz2 * 8) as *f64
+    let dx_up = @malloc(sz2 * 8) as *f64
+    fv_zero(dx_gate, sz2)
+    fv_zero(dx_up, sz2)
+    if mode != 7 {
+        fv_helper(dgate, w, dx_gate, sz2, nh)
+        fv_helper(dup, w, dx_up, sz2, nh)
+    }
+    i = 0
+    while i < sz2 {
+        dx[i] = dx_gate[i] + dx_up[i]
+        s = s + dx[i]
+        i = i + 1
+    }
+    if s > 0.0 { s = s + 0.5 }
+    if mode == 8 {
+        @free(dx_up as *u8)
+        @free(dx_gate as *u8)
+        @free(dup as *u8)
+        @free(dgate as *u8)
+        @free(dhidden as *u8)
+    }
+    if mode != 8 {
+        @free(dhidden as *u8)
+        @free(dgate as *u8)
+        @free(dup as *u8)
+        @free(dx_gate as *u8)
+        @free(dx_up as *u8)
+    }
+    return s
+}
+
+fn parse_nonneg(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    var mode: i64 = 5
+    var iters: i64 = 200000
+    var nh: i64 = 20
+    var ni: i64 = 12
+    if argc >= 2 { mode = parse_nonneg(@argv(1), 5) }
+    if argc >= 3 { iters = parse_nonneg(@argv(2), 200000) }
+    let x = @malloc(nh * 8) as *f64
+    let w = @malloc(nh * ni * 8) as *f64
+    let dx = @malloc(nh * 8) as *f64
+    let dwg = @malloc(nh * ni * 8) as *f64
+    let dbg = @malloc(nh * 8) as *f64
+    var i: i64 = 0
+    while i < nh { x[i] = 0.5 dx[i] = 0.0 dbg[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < nh * ni { w[i] = 0.25 dwg[i] = 0.0 i = i + 1 }
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < iters {
+        acc = acc + fv_five(nh, ni, mode, x, w, dx, dwg, dbg)
+        k = k + 1
+    }
+    print("FV_MODE=") printInt(mode)
+    print(" FV_ITERS=") printInt(iters)
+    print(" FV_ACC=") printFloat(acc)
+    println("")
+    @free(x as *u8)
+    @free(w as *u8)
+    @free(dx as *u8)
+    @free(dwg as *u8)
+    @free(dbg as *u8)
+    return 0
+}

@@ -1,0 +1,216 @@
+// Permanent microbench for the nv3_linear_backward hot-loop shape.
+//
+// It exists because the 2026-11 diagnosis of the training step found that the
+// single biggest kernel was not floating-point bound at all: in the 4x unrolled
+// inner loop the disassembly held 496 instructions per 4 output elements, of
+// which only 16 were mulsd/addsd. 34% were spill stores and reloads and 19%
+// were heap-bounds ladders. The cause was the access shape: `grad.dw[idx]`
+// re-loads the struct field on every access, so the codegen address fold
+// (emitFoldedMemAccess, keyed on a stable base vreg) refuses and each element
+// pays a 20-instruction checked access instead of a 7-instruction one.
+//
+// Hoisting the pointers into locals once per call removes that, and this file
+// pins the two properties that make the change acceptable:
+//
+//   SHAPE_MISMATCH=0  the hoisted form is bit-identical to the struct form,
+//                     element by element, over dw (in_dim*out_dim) and dx.
+//   SHAPE_MS_*        paired timing, so the win can be re-measured anywhere.
+//
+// Run:
+//   ./zig-out/bin/lir run ai/noema_v3/perf/linear_bwd_shape.lir --backend=native
+// Exit code is 1 if the two shapes ever disagree.
+
+struct Nv3ShapeGrad {
+    dx: *f64
+    dw: *f64
+    db: *f64
+}
+
+// Shape A: the historical form - every element reaches the buffer through the
+// struct field.
+fn bwd_struct(dy: *f64, x: *f64, w: *f64, grad_in: Nv3ShapeGrad, in_dim: i64, out_dim: i64) {
+    var grad = grad_in
+    var i: i64 = 0
+    while i < in_dim {
+        let xi = x[i]
+        let row = i * out_dim
+        var d0: f64 = 0.0
+        var d1: f64 = 0.0
+        var d2: f64 = 0.0
+        var d3: f64 = 0.0
+        var o: i64 = 0
+        while (o + 4) <= out_dim {
+            let g0 = dy[o]
+            let g1 = dy[o + 1]
+            let g2 = dy[o + 2]
+            let g3 = dy[o + 3]
+            let idx = row + o
+            grad.dw[idx] = grad.dw[idx] + g0 * xi
+            grad.dw[idx + 1] = grad.dw[idx + 1] + g1 * xi
+            grad.dw[idx + 2] = grad.dw[idx + 2] + g2 * xi
+            grad.dw[idx + 3] = grad.dw[idx + 3] + g3 * xi
+            d0 = d0 + g0 * w[idx]
+            d1 = d1 + g1 * w[idx + 1]
+            d2 = d2 + g2 * w[idx + 2]
+            d3 = d3 + g3 * w[idx + 3]
+            o = o + 4
+        }
+        var d_tail = (d0 + d1) + (d2 + d3)
+        while o < out_dim {
+            let go = dy[o]
+            let idx = row + o
+            grad.dw[idx] = grad.dw[idx] + go * xi
+            d_tail = d_tail + go * w[idx]
+            o = o + 1
+        }
+        grad.dx[i] = d_tail
+        i = i + 1
+    }
+}
+
+// Shape B: identical arithmetic in identical order - same products, same four
+// independent accumulators, same (d0+d1)+(d2+d3) reduction - with the three
+// destination pointers bound once. Only the addressing changes.
+fn bwd_hoisted(dy: *f64, x: *f64, w: *f64, grad_in: Nv3ShapeGrad, in_dim: i64, out_dim: i64) {
+    var grad = grad_in
+    let dbp = grad.db
+    let dwp = grad.dw
+    let dxp = grad.dx
+    var i: i64 = 0
+    while i < in_dim {
+        let xi = x[i]
+        let row = i * out_dim
+        var d0: f64 = 0.0
+        var d1: f64 = 0.0
+        var d2: f64 = 0.0
+        var d3: f64 = 0.0
+        var o: i64 = 0
+        while (o + 4) <= out_dim {
+            let g0 = dy[o]
+            let g1 = dy[o + 1]
+            let g2 = dy[o + 2]
+            let g3 = dy[o + 3]
+            let idx = row + o
+            dwp[idx] = dwp[idx] + g0 * xi
+            dwp[idx + 1] = dwp[idx + 1] + g1 * xi
+            dwp[idx + 2] = dwp[idx + 2] + g2 * xi
+            dwp[idx + 3] = dwp[idx + 3] + g3 * xi
+            d0 = d0 + g0 * w[idx]
+            d1 = d1 + g1 * w[idx + 1]
+            d2 = d2 + g2 * w[idx + 2]
+            d3 = d3 + g3 * w[idx + 3]
+            o = o + 4
+        }
+        var d_tail = (d0 + d1) + (d2 + d3)
+        while o < out_dim {
+            let go = dy[o]
+            let idx = row + o
+            dwp[idx] = dwp[idx] + go * xi
+            d_tail = d_tail + go * w[idx]
+            o = o + 1
+        }
+        dxp[i] = d_tail
+        i = i + 1
+    }
+    // dbp is bound for symmetry with the real kernel, whose bias sweep sits in
+    // the same function; touching it keeps the live-set comparison honest.
+    dbp[0] = dbp[0] + 0.0
+}
+
+fn main() -> i64 {
+    let in_dim: i64 = 12
+    let out_dim: i64 = 256
+    let cells = in_dim * out_dim
+    let dy = @malloc(out_dim * 8) as *f64
+    let x = @malloc(in_dim * 8) as *f64
+    let w = @malloc(cells * 8) as *f64
+    let dw_a = @malloc(cells * 8) as *f64
+    let dw_b = @malloc(cells * 8) as *f64
+    let dx_a = @malloc(in_dim * 8) as *f64
+    let dx_b = @malloc(in_dim * 8) as *f64
+    let db_a = @malloc(out_dim * 8) as *f64
+    let db_b = @malloc(out_dim * 8) as *f64
+
+    var i: i64 = 0
+    while i < cells {
+        w[i] = ((i * 37) % 1000) as f64 * 0.001 - 0.5
+        dw_a[i] = 0.0
+        dw_b[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < out_dim {
+        dy[i] = ((i * 11) % 100) as f64 * 0.01 - 0.5
+        db_a[i] = 0.0
+        db_b[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < in_dim { x[i] = (i as f64) * 0.1 - 0.55 i = i + 1 }
+
+    let ga = Nv3ShapeGrad { dx: dx_a, dw: dw_a, db: db_a }
+    let gb = Nv3ShapeGrad { dx: dx_b, dw: dw_b, db: db_b }
+
+    // ---- bit identity: 200 accumulating passes through both shapes ----
+    var r: i64 = 0
+    while r < 200 {
+        bwd_struct(dy, x, w, ga, in_dim, out_dim)
+        bwd_hoisted(dy, x, w, gb, in_dim, out_dim)
+        r = r + 1
+    }
+    var bad: i64 = 0
+    i = 0
+    while i < cells {
+        if dw_a[i] != dw_b[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < in_dim {
+        if dx_a[i] != dx_b[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < out_dim {
+        if db_a[i] != db_b[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    print("SHAPE_MISMATCH=") printInt(bad) println("")
+    print("SHAPE_CELLS_COMPARED=") printInt(cells + in_dim + out_dim) println("")
+
+    // ---- paired timing, alternating so drift hits both shapes ----
+    let reps: i64 = 300
+    var ms_a: f64 = 0.0
+    var ms_b: f64 = 0.0
+    var round: i64 = 0
+    while round < 5 {
+        var t0 = @time_ns()
+        r = 0
+        while r < reps { bwd_struct(dy, x, w, ga, in_dim, out_dim) r = r + 1 }
+        ms_a = ms_a + ((@time_ns() - t0) as f64) / 1000000.0
+        t0 = @time_ns()
+        r = 0
+        while r < reps { bwd_hoisted(dy, x, w, gb, in_dim, out_dim) r = r + 1 }
+        ms_b = ms_b + ((@time_ns() - t0) as f64) / 1000000.0
+        round = round + 1
+    }
+    print("SHAPE_MS_STRUCT=") printFloat(ms_a / 5.0) println("")
+    print("SHAPE_MS_HOISTED=") printFloat(ms_b / 5.0) println("")
+    if ms_b > 0.0 { print("SHAPE_RATIO=") printFloat(ms_a / ms_b) println("") }
+
+    @free(dy as *u8)
+    @free(x as *u8)
+    @free(w as *u8)
+    @free(dw_a as *u8)
+    @free(dw_b as *u8)
+    @free(dx_a as *u8)
+    @free(dx_b as *u8)
+    @free(db_a as *u8)
+    @free(db_b as *u8)
+
+    if bad > 0 {
+        println("SHAPE_RESULT=FAIL")
+        return 1
+    }
+    println("SHAPE_RESULT=OK")
+    return 0
+}

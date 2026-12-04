@@ -1,0 +1,137 @@
+// Does @free inside a conditional block actually run?
+// cf_cond mirrors nv3_ek_hnb_top_fwd_bwd exactly: 5 unconditional buffers, then
+// "if flag != 0 { 10 more buffers; per-row inner calls; free those 10 }", then
+// free the first 5. cf_flat does the identical work with all alloc/free
+// unconditional. Same sizes, same call counts, same free order.
+fn cf_inner(x: *f64, out: *f64) -> f64 {
+    let a = @malloc(20 * 8) as *f64
+    let b = @malloc(20 * 8) as *f64
+    let c = @malloc(20 * 8) as *f64
+    let d = @malloc(12 * 8) as *f64
+    let e = @malloc(12 * 8) as *f64
+    var i: i64 = 0
+    var s: f64 = 0.0
+    while i < 20 { a[i] = x[i] * 1.5 b[i] = x[i] + 0.25 c[i] = a[i] * b[i] i = i + 1 }
+    i = 0
+    while i < 12 { d[i] = c[i] * 2.0 e[i] = d[i] + c[i + 8] out[i] = out[i] + d[i] + e[i] s = s + out[i] i = i + 1 }
+    @free(a as *u8) @free(b as *u8) @free(c as *u8) @free(d as *u8) @free(e as *u8)
+    return s
+}
+
+fn cf_cond(rows: i64, flag: i64, xin: *f64, xout: *f64) -> f64 {
+    let norm1_seq = @malloc(rows * 12 * 8) as *f64
+    let gate_sw = @malloc(rows * 20 * 8) as *f64
+    let up_sw = @malloc(rows * 20 * 8) as *f64
+    let hid_sw = @malloc(rows * 20 * 8) as *f64
+    let top_seq = @malloc(rows * 12 * 8) as *f64
+    var acc: f64 = 0.0
+    var t: i64 = 0
+    while t < rows { norm1_seq[t] = xin[t] top_seq[t] = xin[t] t = t + 1 }
+    if flag != 0 {
+        let dlogits = @malloc(rows * 256 * 8) as *f64
+        let dtop_seq = @malloc(rows * 12 * 8) as *f64
+        let dnorm1_seq = @malloc(rows * 12 * 8) as *f64
+        let s_dx = @malloc(12 * 8) as *f64
+        let s_dwg = @malloc(12 * 20 * 8) as *f64
+        let s_dbg = @malloc(20 * 8) as *f64
+        let s_dwu = @malloc(12 * 20 * 8) as *f64
+        let s_dbu = @malloc(20 * 8) as *f64
+        let s_dwo = @malloc(20 * 12 * 8) as *f64
+        let s_dbo = @malloc(12 * 8) as *f64
+        t = 0
+        while t < rows {
+            dlogits[t] = xin[t] * 0.5
+            acc = acc + cf_inner(gate_sw, dtop_seq)
+            acc = acc + s_dx[0] + s_dwg[0] + s_dbg[0] + s_dwu[0] + s_dbu[0] + s_dwo[0] + s_dbo[0]
+            t = t + 1
+        }
+        acc = acc + dnorm1_seq[0] + up_sw[0] + hid_sw[0]
+        @free(s_dx as *u8) @free(s_dwg as *u8) @free(s_dbg as *u8) @free(s_dwu as *u8)
+        @free(s_dbu as *u8) @free(s_dwo as *u8) @free(s_dbo as *u8)
+        @free(dlogits as *u8) @free(dtop_seq as *u8) @free(dnorm1_seq as *u8)
+    }
+    @free(norm1_seq as *u8) @free(gate_sw as *u8) @free(up_sw as *u8)
+    @free(hid_sw as *u8) @free(top_seq as *u8)
+    return acc
+}
+
+fn cf_flat(rows: i64, xin: *f64, xout: *f64) -> f64 {
+    let norm1_seq = @malloc(rows * 12 * 8) as *f64
+    let gate_sw = @malloc(rows * 20 * 8) as *f64
+    let up_sw = @malloc(rows * 20 * 8) as *f64
+    let hid_sw = @malloc(rows * 20 * 8) as *f64
+    let top_seq = @malloc(rows * 12 * 8) as *f64
+    let dlogits = @malloc(rows * 256 * 8) as *f64
+    let dtop_seq = @malloc(rows * 12 * 8) as *f64
+    let dnorm1_seq = @malloc(rows * 12 * 8) as *f64
+    let s_dx = @malloc(12 * 8) as *f64
+    let s_dwg = @malloc(12 * 20 * 8) as *f64
+    let s_dbg = @malloc(20 * 8) as *f64
+    let s_dwu = @malloc(12 * 20 * 8) as *f64
+    let s_dbu = @malloc(20 * 8) as *f64
+    let s_dwo = @malloc(20 * 12 * 8) as *f64
+    let s_dbo = @malloc(12 * 8) as *f64
+    var acc: f64 = 0.0
+    var t: i64 = 0
+    while t < rows { norm1_seq[t] = xin[t] top_seq[t] = xin[t] t = t + 1 }
+    t = 0
+    while t < rows {
+        dlogits[t] = xin[t] * 0.5
+        acc = acc + cf_inner(gate_sw, dtop_seq)
+        acc = acc + s_dx[0] + s_dwg[0] + s_dbg[0] + s_dwu[0] + s_dbu[0] + s_dwo[0] + s_dbo[0]
+        t = t + 1
+    }
+    acc = acc + dnorm1_seq[0] + up_sw[0] + hid_sw[0]
+    @free(s_dx as *u8) @free(s_dwg as *u8) @free(s_dbg as *u8) @free(s_dwu as *u8)
+    @free(s_dbu as *u8) @free(s_dwo as *u8) @free(s_dbo as *u8)
+    @free(dlogits as *u8) @free(dtop_seq as *u8) @free(dnorm1_seq as *u8)
+    @free(norm1_seq as *u8) @free(gate_sw as *u8) @free(up_sw as *u8)
+    @free(hid_sw as *u8) @free(top_seq as *u8)
+    return acc
+}
+
+fn parse_nonneg(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    var mode: i64 = 1
+    var iters: i64 = 100
+    var rows: i64 = 645
+    if argc >= 2 { mode = parse_nonneg(@argv(1), 1) }
+    if argc >= 3 { iters = parse_nonneg(@argv(2), 100) }
+    if argc >= 4 { rows = parse_nonneg(@argv(3), 645) }
+    let xin = @malloc(rows * 20 * 8) as *f64
+    let xout = @malloc(rows * 12 * 8) as *f64
+    var i: i64 = 0
+    while i < rows * 20 { xin[i] = 0.5 i = i + 1 }
+    i = 0
+    while i < rows * 12 { xout[i] = 0.0 i = i + 1 }
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < iters {
+        if mode == 1 { acc = acc + cf_cond(rows, 1, xin, xout) }
+        if mode == 2 { acc = acc + cf_flat(rows, xin, xout) }
+        if mode == 3 { acc = acc + cf_cond(rows, 0, xin, xout) }
+        k = k + 1
+    }
+    print("CF_MODE=") printInt(mode)
+    print(" CF_ITERS=") printInt(iters)
+    print(" CF_ROWS=") printInt(rows)
+    print(" CF_ACC=") printFloat(acc)
+    println("")
+    @free(xin as *u8)
+    @free(xout as *u8)
+    return 0
+}

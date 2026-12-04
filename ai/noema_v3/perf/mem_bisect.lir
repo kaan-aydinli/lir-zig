@@ -1,0 +1,373 @@
+// Memory-retention bisect for the NOEMA v3 training path.
+//
+// ai/SCALABILITY_REPORT.md section 7.4 measured RSS growing ~43-49 KB per
+// forward+backward call (~1.08 KB per corpus row), linearly in the number of
+// calls. Two candidate causes were left open: the freestanding native allocator
+// not reusing freed blocks, or a buffer that the model path allocates and never
+// frees. Direct probes settled the allocator: 2000 malloc/free cycles of one size
+// (8 KiB .. 1 MiB) and 200 cycles of a 24-buffer multi-size pattern that mimics
+// one fwd+bwd call (~1.94 MB per call) both hold RSS flat at ~10 MB, and a
+// reallocated block always reads back zeroed.
+//
+// This file bisects the remaining suspect by stage, with NO shard I/O in the loop
+// unless a mode asks for it, so each number is attributable to one stage:
+//
+//   ./zig-out/bin/lir build ai/noema_v3/perf/mem_bisect.lir -O2 --backend=native -o /tmp/mb
+//   /tmp/mb <mode> <iters> <rows> [shard_dir]
+//
+//   mode 1 = forward only                 (nv3_ek_hnb_fwd_bwd_acc, do_backward=0)
+//   mode 2 = forward + backward           (do_backward=1, no optimizer step)
+//   mode 3 = forward + backward + apply   (a full training step, synthetic batch)
+//   mode 4 = apply_grads only             (optimizer, no fwd/bwd)
+//   mode 5 = nv3_soa_load + nv3_soa_free  (shard I/O only, needs shard_dir)
+//   mode 6 = nv3_trainer_run_soa          (the whole legacy deep step, needs shard_dir)
+//   mode 7 = nv3_ek_hnb_top_fwd_bwd(..,1) (readout + SwiGLU + head backward only)
+//   mode 9 = nv3_ek_hnb_level_run(..,1)   (one HAIB level with gradients)
+//   mode 10= nv3_haib_seq_two_level_fwd_bwd (the checkpoint kernel on its own)
+//   mode 11= nv3_swiglu_backward    (per-row callee that allocates 5 buffers)
+//   mode 12= nv3_linear_backward    (per-row callee, allocates none)
+//   mode 13= nv3_softmax_ce_fwd_bwd (one call per step, allocates vocab*8)
+//   mode 14= nv3_swiglu_forward     mode 15= nv3_linear_forward
+//
+//   argv 5/6/7 override coarse_ckpt / fine_ckpt / use_fp32_ckpt, so a leak that
+//   scales with the segment count can be told apart from one that scales with rows.
+//
+// Measure peak RSS from outside (getrusage / VmHWM) at several `iters` values: a
+// stage that retains memory grows linearly with iters, a clean stage stays flat.
+// MB_MODE_ITERS_ROWS is echoed so runs cannot be mixed up.
+
+import "../../src/noema_v3/noema_v3_trainer.lir"
+
+fn parse_nonneg(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn parse_pos(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return if v > 0 { v } else { fb }
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    var mode: i64 = 3
+    if argc >= 2 { mode = parse_pos(@argv(1), 3) }
+    var iters: i64 = 10
+    if argc >= 3 { iters = parse_pos(@argv(2), 10) }
+    var rows: i64 = 645
+    if argc >= 4 { rows = parse_pos(@argv(3), 645) }
+    let dir = if argc >= 5 { @argv(4) } else { "ai/noema_v3/corpus_locked/train_soa" }
+    // Checkpoint-shape knobs, so a leak that scales with the number of coarse or
+    // fine segments can be told apart from one that scales with rows.
+    var coarse: i64 = 16
+    if argc >= 6 { coarse = parse_pos(@argv(5), 16) }
+    var fine: i64 = 4
+    if argc >= 7 { fine = parse_pos(@argv(6), 4) }
+    var fp32ck: i64 = 1
+    if argc >= 8 { fp32ck = parse_nonneg(@argv(7), 1) }
+
+    let tcfg = Nv3TrainerCfg {
+        d_model: 12, d_k: 8, d_h: 20, conv_k: 3,
+        coarse_ckpt: coarse, fine_ckpt: fine, use_fp32_ckpt: fp32ck, seed: 20261125,
+        n_levels: NV3_DEFAULT_N_LEVELS
+    }
+    let tr = nv3_trainer_create(tcfg)
+    let mcfg = Nv3EkHnbConfig {
+        d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
+    }
+
+    // Synthetic batch, allocated once: allocation inside a loop is LIR-E3004.
+    let in_b = @malloc(rows * 8) as *i64
+    let tgt_b = @malloc(rows * 8) as *i64
+    let prov_b = @malloc(rows * 8) as *i64
+    let rst_b = @malloc(rows * 8) as *i64
+    let lw_b = @malloc(rows * 8) as *f64
+    let logits_b = @malloc(rows * NV3_VOCAB_UTF8 * 8) as *f64
+    // Scratch for the stage-level modes (7 = top, 9 = one level run, 10 = the
+    // two-level checkpoint kernel on its own). Allocated once, outside the loop.
+    let d12: i64 = 12
+    let dk8: i64 = 8
+    let mn96: i64 = 96
+    let fuse_b = @malloc(rows * d12 * 8) as *f64
+    let dfuse_b = @malloc(rows * d12 * 8) as *f64
+    let xseq_b = @malloc(rows * d12 * 8) as *f64
+    let rout_b = @malloc(rows * d12 * 8) as *f64
+    let drseq_b = @malloc(rows * d12 * 8) as *f64
+    let dxacc_b = @malloc(rows * d12 * 8) as *f64
+    let gam_b = @malloc(rows * 8) as *f64
+    let eta_b = @malloc(rows * 8) as *f64
+    let dgam_b = @malloc(rows * 8) as *f64
+    let deta_b = @malloc(rows * 8) as *f64
+    let kseq_b = @malloc(rows * dk8 * 8) as *f64
+    let vseq_b = @malloc(rows * d12 * 8) as *f64
+    let qseq_b = @malloc(rows * dk8 * 8) as *f64
+    let dkseq_b = @malloc(rows * dk8 * 8) as *f64
+    let dvseq_b = @malloc(rows * d12 * 8) as *f64
+    let dqseq_b = @malloc(rows * dk8 * 8) as *f64
+    let m0_b = @malloc(mn96 * 8) as *f64
+    let dm0_b = @malloc(mn96 * 8) as *f64
+    // Kernel-isolation scratch (modes 11-15): one call per iteration, so the
+    // per-call retention shows up directly as KB/iter.
+    let dlogits_b = @malloc(rows * NV3_VOCAB_UTF8 * 8) as *f64
+    let sw_x = @malloc(d12 * 8) as *f64
+    let sw_dy = @malloc(d12 * 8) as *f64
+    let sw_out = @malloc(d12 * 8) as *f64
+    let sw_dx = @malloc(d12 * 8) as *f64
+    let sw_bo = @malloc(d12 * 8) as *f64
+    let sw_gate = @malloc(20 * 8) as *f64
+    let sw_up = @malloc(20 * 8) as *f64
+    let sw_hid = @malloc(20 * 8) as *f64
+    let sw_dbg = @malloc(20 * 8) as *f64
+    let sw_dbu = @malloc(20 * 8) as *f64
+    let sw_wg = @malloc(d12 * 20 * 8) as *f64
+    let sw_wu = @malloc(d12 * 20 * 8) as *f64
+    let sw_wo = @malloc(20 * d12 * 8) as *f64
+    let sw_dwg = @malloc(d12 * 20 * 8) as *f64
+    let sw_dwu = @malloc(d12 * 20 * 8) as *f64
+    let sw_dwo = @malloc(20 * d12 * 8) as *f64
+    let ln_dy = @malloc(NV3_VOCAB_UTF8 * 8) as *f64
+    let ln_w = @malloc(d12 * NV3_VOCAB_UTF8 * 8) as *f64
+    let ln_dw = @malloc(d12 * NV3_VOCAB_UTF8 * 8) as *f64
+    let ln_db = @malloc(NV3_VOCAB_UTF8 * 8) as *f64
+    var zq: i64 = 0
+    while zq < rows {
+        gam_b[zq] = 1.0
+        eta_b[zq] = 0.5
+        dgam_b[zq] = 0.0
+        deta_b[zq] = 0.0
+        xseq_b[zq * d12] = (zq as f64) * 0.001
+        zq = zq + 1
+    }
+    var i: i64 = 0
+    while i < rows {
+        in_b[i] = 65 + (i % 26)
+        tgt_b[i] = 65 + ((i + 1) % 26)
+        prov_b[i] = NOEMA_V3_PROV_VERIFIED_KHG
+        if i == 0 {
+            rst_b[i] = 1
+        } else {
+            rst_b[i] = 0
+        }
+        lw_b[i] = 1.0
+        i = i + 1
+    }
+
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < iters {
+        if mode == 1 {
+            let m = Nv3EkHnbModel {
+                cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
+                params: tr.params, grads: tr.grads, offs: tr.offs
+            }
+            let batch = Nv3EkHnbBatch {
+                t_len: rows, prompt_len: 0,
+                in_bytes: in_b, prov_seq: prov_b, reset_seq: rst_b,
+                tgt_bytes: tgt_b, loss_weights: lw_b, logits_out: logits_b
+            }
+            let fb = nv3_ek_hnb_fwd_bwd_acc(m, batch, 0, 1)
+            acc = acc + fb.bpb
+        }
+        if mode == 2 {
+            let m = Nv3EkHnbModel {
+                cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
+                params: tr.params, grads: tr.grads, offs: tr.offs
+            }
+            let batch = Nv3EkHnbBatch {
+                t_len: rows, prompt_len: 0,
+                in_bytes: in_b, prov_seq: prov_b, reset_seq: rst_b,
+                tgt_bytes: tgt_b, loss_weights: lw_b, logits_out: logits_b
+            }
+            let fb = nv3_ek_hnb_fwd_bwd_acc(m, batch, 1, 1)
+            acc = acc + fb.bpb
+        }
+        if mode == 3 {
+            let m = Nv3EkHnbModel {
+                cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
+                params: tr.params, grads: tr.grads, offs: tr.offs
+            }
+            let batch = Nv3EkHnbBatch {
+                t_len: rows, prompt_len: 0,
+                in_bytes: in_b, prov_seq: prov_b, reset_seq: rst_b,
+                tgt_bytes: tgt_b, loss_weights: lw_b, logits_out: logits_b
+            }
+            let fb = nv3_ek_hnb_fwd_bwd_acc(m, batch, 1, 1)
+            acc = acc + fb.bpb
+            let _ap = nv3_trainer_apply_grads(tr, 0.015, 2.0)
+        }
+        if mode == 4 {
+            let _ap2 = nv3_trainer_apply_grads(tr, 0.015, 2.0)
+            acc = acc + 1.0
+        }
+        if mode == 5 {
+            let sh = nv3_soa_load(dir, 1048576)
+            acc = acc + (sh.num_bytes as f64)
+            nv3_soa_free(sh)
+        }
+        if mode == 6 {
+            let mm = nv3_trainer_run_soa(tr, dir, 1, 0.015, 2.0)
+            acc = acc + mm.bpb
+        }
+        if mode == 7 {
+            // top_fwd_bwd backward only: the readout + SwiGLU + head gradient stack
+            let m = Nv3EkHnbModel {
+                cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
+                params: tr.params, grads: tr.grads, offs: tr.offs
+            }
+            let batch = Nv3EkHnbBatch {
+                t_len: rows, prompt_len: 0,
+                in_bytes: in_b, prov_seq: prov_b, reset_seq: rst_b,
+                tgt_bytes: tgt_b, loss_weights: lw_b, logits_out: logits_b
+            }
+            acc = acc + nv3_ek_hnb_top_fwd_bwd(m, batch, fuse_b, dfuse_b, 1)
+        }
+        if mode == 9 {
+            // one level run with gradients: proj_kvq fwd+bwd and the HAIB sequence
+            let m = Nv3EkHnbModel {
+                cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
+                params: tr.params, grads: tr.grads, offs: tr.offs
+            }
+            let sp = Nv3LevelSpec {
+                sl_wk: NV3_SL_L0_WK, sl_wv: NV3_SL_L0_WV, sl_wq: NV3_SL_L0_WQ,
+                gam_seq: gam_b, eta_seq: eta_b, reset_seq: rst_b, r_out: rout_b
+            }
+            let gs = Nv3LevelGradSpec {
+                dr_seq: drseq_b, dx_acc: dxacc_b, dgam_out: dgam_b, deta_out: deta_b
+            }
+            nv3_ek_hnb_level_run(m, xseq_b, rows, sp, gs, 1)
+            acc = acc + rout_b[0]
+        }
+        if mode == 10 {
+            // the two-level checkpoint kernel alone, no projections around it
+            let seq = Nv3HaibSeq {
+                t_len: rows, d_v: 12, d_k: 8, m0: m0_b,
+                k_seq: kseq_b, v_seq: vseq_b, q_seq: qseq_b,
+                gamma_seq: gam_b, eta_seq: eta_b, reset_seq: rst_b, r_out: rout_b
+            }
+            let hg = Nv3HaibSeqGrad {
+                dm0: dm0_b, dk_seq: dkseq_b, dv_seq: dvseq_b, dq_seq: dqseq_b,
+                dgamma_seq: dgam_b, deta_seq: deta_b
+            }
+            nv3_haib_seq_two_level_fwd_bwd(seq, drseq_b, hg, coarse, fine, fp32ck)
+            acc = acc + rout_b[0]
+        }
+        if mode == 11 {
+            let sp11 = Nv3SwiGluParams {
+                wg: sw_wg, bg: sw_dbg, wu: sw_wu, bu: sw_dbu, wo: sw_wo, bo: sw_bo
+            }
+            let sb11 = Nv3SwiGluBuf { gate: sw_gate, up: sw_up, hidden: sw_hid }
+            let sg11 = Nv3SwiGluGrad {
+                dx: sw_dx, dwg: sw_dwg, dbg: sw_dbg, dwu: sw_dwu,
+                dbu: sw_dbu, dwo: sw_dwo, dbo: sw_bo
+            }
+            let sd11 = Nv3SwiGluDims { in_dim: d12, h_dim: 20, out_dim: d12 }
+            nv3_swiglu_backward(sw_dy, sw_x, sp11, sb11, sg11, sd11)
+            acc = acc + sw_dx[0]
+        }
+        if mode == 12 {
+            let lg12 = Nv3LinearGrad { dx: sw_dx, dw: ln_dw, db: ln_db }
+            nv3_linear_backward(ln_dy, sw_x, ln_w, lg12, d12, NV3_VOCAB_UTF8)
+            acc = acc + sw_dx[0]
+        }
+        if mode == 13 {
+            acc = acc + nv3_softmax_ce_fwd_bwd(1.0, logits_b, tgt_b, lw_b, dlogits_b, rows, NV3_VOCAB_UTF8)
+        }
+        if mode == 14 {
+            let sp14 = Nv3SwiGluParams {
+                wg: sw_wg, bg: sw_dbg, wu: sw_wu, bu: sw_dbu, wo: sw_wo, bo: sw_bo
+            }
+            let sb14 = Nv3SwiGluBuf { gate: sw_gate, up: sw_up, hidden: sw_hid }
+            let sd14 = Nv3SwiGluDims { in_dim: d12, h_dim: 20, out_dim: d12 }
+            nv3_swiglu_forward(sw_x, sp14, sb14, sw_out, sd14)
+            acc = acc + sw_out[0]
+        }
+        if mode == 15 {
+            nv3_linear_forward(sw_x, ln_w, ln_db, sw_out, d12, NV3_VOCAB_UTF8)
+            acc = acc + sw_out[0]
+        }
+        k = k + 1
+    }
+
+    print("MB_MODE=")
+    printInt(mode)
+    print("MB_ITERS=")
+    printInt(iters)
+    print("MB_ROWS=")
+    printInt(rows)
+    print("MB_COARSE=")
+    printInt(coarse)
+    print("MB_FINE=")
+    printInt(fine)
+    print("MB_FP32CK=")
+    printInt(fp32ck)
+    print("MB_ACC=")
+    printFloat(acc)
+    println("")
+    @free(in_b as *u8)
+    @free(tgt_b as *u8)
+    @free(prov_b as *u8)
+    @free(rst_b as *u8)
+    @free(lw_b as *u8)
+    @free(logits_b as *u8)
+    @free(fuse_b as *u8)
+    @free(dfuse_b as *u8)
+    @free(xseq_b as *u8)
+    @free(rout_b as *u8)
+    @free(drseq_b as *u8)
+    @free(dxacc_b as *u8)
+    @free(gam_b as *u8)
+    @free(eta_b as *u8)
+    @free(dgam_b as *u8)
+    @free(deta_b as *u8)
+    @free(kseq_b as *u8)
+    @free(vseq_b as *u8)
+    @free(qseq_b as *u8)
+    @free(dkseq_b as *u8)
+    @free(dvseq_b as *u8)
+    @free(dqseq_b as *u8)
+    @free(m0_b as *u8)
+    @free(dm0_b as *u8)
+    @free(dlogits_b as *u8)
+    @free(sw_x as *u8)
+    @free(sw_dy as *u8)
+    @free(sw_out as *u8)
+    @free(sw_dx as *u8)
+    @free(sw_bo as *u8)
+    @free(sw_gate as *u8)
+    @free(sw_up as *u8)
+    @free(sw_hid as *u8)
+    @free(sw_dbg as *u8)
+    @free(sw_dbu as *u8)
+    @free(sw_wg as *u8)
+    @free(sw_wu as *u8)
+    @free(sw_wo as *u8)
+    @free(sw_dwg as *u8)
+    @free(sw_dwu as *u8)
+    @free(sw_dwo as *u8)
+    @free(ln_dy as *u8)
+    @free(ln_w as *u8)
+    @free(ln_dw as *u8)
+    @free(ln_db as *u8)
+    nv3_trainer_free(tr)
+    return 0
+}

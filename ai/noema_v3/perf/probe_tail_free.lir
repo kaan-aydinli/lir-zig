@@ -1,0 +1,119 @@
+// Is a tail @free (the last statements of a non-inlinable function) actually
+// emitted? mode 1 = many blocks + tail free, mode 2 = free before trailing ifs,
+// mode 3 = small (inlinable) function with tail free, mode 4 = void + tail free.
+fn tf_big(n: i64, seed: f64) -> f64 {
+    let p = @malloc(n * 8) as *f64
+    let q = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    while i < n { p[i] = seed + i as f64 i = i + 1 }
+    i = 0
+    while i < n { q[i] = p[i] * 2.0 i = i + 1 }
+    var s: f64 = 0.0
+    i = 0
+    while i < n {
+        if p[i] > 0.0 { s = s + q[i] }
+        if p[i] < 0.0 { s = s - q[i] }
+        if q[i] > 1000.0 { s = s + 1.0 }
+        i = i + 1
+    }
+    if s > 0.0 { s = s + 0.5 }
+    if n > 0 { s = s + 0.25 }
+    @free(p as *u8)
+    @free(q as *u8)
+    return s
+}
+
+fn tf_mid(n: i64, seed: f64) -> f64 {
+    let p = @malloc(n * 8) as *f64
+    let q = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    while i < n { p[i] = seed + i as f64 i = i + 1 }
+    i = 0
+    while i < n { q[i] = p[i] * 2.0 i = i + 1 }
+    var s: f64 = 0.0
+    i = 0
+    while i < n {
+        if p[i] > 0.0 { s = s + q[i] }
+        if p[i] < 0.0 { s = s - q[i] }
+        if q[i] > 1000.0 { s = s + 1.0 }
+        i = i + 1
+    }
+    @free(p as *u8)
+    @free(q as *u8)
+    if s > 0.0 { s = s + 0.5 }
+    if n > 0 { s = s + 0.25 }
+    return s
+}
+
+fn tf_small(n: i64, seed: f64) -> f64 {
+    let p = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    var s: f64 = 0.0
+    while i < n { p[i] = seed + i as f64 s = s + p[i] i = i + 1 }
+    @free(p as *u8)
+    return s
+}
+
+fn tf_void(n: i64, seed: f64, out: *f64) {
+    let p = @malloc(n * 8) as *f64
+    let q = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    while i < n { p[i] = seed + i as f64 i = i + 1 }
+    i = 0
+    while i < n { q[i] = p[i] * 2.0 i = i + 1 }
+    var s: f64 = 0.0
+    i = 0
+    while i < n {
+        if p[i] > 0.0 { s = s + q[i] }
+        if p[i] < 0.0 { s = s - q[i] }
+        if q[i] > 1000.0 { s = s + 1.0 }
+        i = i + 1
+    }
+    if s > 0.0 { s = s + 0.5 }
+    if n > 0 { s = s + 0.25 }
+    out[0] = s
+    @free(p as *u8)
+    @free(q as *u8)
+}
+
+fn parse_nonneg(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    var mode: i64 = 1
+    var iters: i64 = 200000
+    var n: i64 = 84
+    if argc >= 2 { mode = parse_nonneg(@argv(1), 1) }
+    if argc >= 3 { iters = parse_nonneg(@argv(2), 200000) }
+    if argc >= 4 { n = parse_nonneg(@argv(3), 84) }
+    let out = @malloc(8) as *f64
+    out[0] = 0.0
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < iters {
+        if mode == 1 { acc = acc + tf_big(n, 0.5) }
+        if mode == 2 { acc = acc + tf_mid(n, 0.5) }
+        if mode == 3 { acc = acc + tf_small(n, 0.5) }
+        if mode == 4 { tf_void(n, 0.5, out) acc = acc + out[0] }
+        k = k + 1
+    }
+    print("TF_MODE=") printInt(mode)
+    print(" TF_ITERS=") printInt(iters)
+    print(" TF_N=") printInt(n)
+    print(" TF_ACC=") printFloat(acc)
+    println("")
+    @free(out as *u8)
+    return 0
+}

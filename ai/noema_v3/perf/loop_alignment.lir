@@ -1,0 +1,161 @@
+// Permanent microbench for the training step's dominant kernel, used to A/B the
+// codegen hot-loop alignment modulus (ALIGN_LOOP_MOD in
+// src/bootstrap/ir_codegen.zig).
+//
+// Why this file exists: the 2026-11 profile of one training step (see
+// ai/E2E_TEST_REPORT.md section 10.3) put nv3_haib_seq_two_level_fwd_bwd at
+// 60.16 ms of 143.4 ms, 42.0% of the step, three calls at 21.30/20.01/18.85 ms.
+// An optimizer change that provably removed work from it (foldProvenCondJumps:
+// 112 -> 98 basic blocks, the duplicate `cond_jump` on an already-proved
+// condition collapsed into the branch that GVN had merged it with) made this
+// kernel *slower* end to end, 5/5 paired rounds at 1.08x, while every isolated
+// piece of the same step got faster. Instruction counts went down and the
+// binary got 4 KB smaller. The difference was not the code, it was where the
+// code landed: loop headers were padded to 16 bytes, which on this host leaves
+// the front end re-decoding region-straddling loop heads.
+//
+// Raising the loop-header alignment modulus to 32 bytes recovered that and more
+// (training q6_compute_cost_ms 4427 -> 4218 over 7 paired rounds, faster in
+// 7/7). This file is the kernel-level harness for that knob.
+//
+// IMPORTANT - how to read the numbers. Alignment is a *compiler* property, not
+// a source property, so one run of this file produces no ratio by itself. The
+// measurement is: build this file with two compiler binaries (before/after the
+// change under test) and compare ALIGN_MS_TWO_LEVEL across paired rounds. The
+// numbers printed here are only comparable between two builds of the *same*
+// file, and the isolated figure can disagree in sign with end to end training -
+// it did during the investigation that produced this file. Treat the training
+// CLI's own q6_compute_cost_ms counter as the deciding metric and this file as
+// the diagnostic. See README.md.
+//
+// Run:
+//   ./zig-out/bin/lir run ai/noema_v3/perf/loop_alignment.lir --backend=native
+//
+// Keys printed:
+//   ALIGN_MS_TWO_LEVEL  best of 5 rounds of 5 calls at the training shape
+//                       (t_len=645, coarse_ckpt=16, fine_ckpt=4, fp32 ckpt on)
+//   ALIGN_CHK_DK        sum of dk_seq after the timed calls
+//   ALIGN_CHK_RO        sum of r_out after the timed calls
+//   ALIGN_MISMATCH      1 if a second identical call sequence produces a
+//                       different dk_seq/r_out checksum, else 0. Must be 0.
+//   ALIGN_RESULT        OK / FAIL (process exit code 1 on FAIL)
+
+import "../../src/noema_v3/noema_v3_seg_ckpt.lir"
+
+fn main() -> i64 {
+    let t_len: i64 = 645
+    let d_v: i64 = 12
+    let d_k: i64 = 8
+    let mn: i64 = d_v * d_k
+    let m0 = @malloc(mn * 8) as *f64
+    let ks = @malloc(t_len * d_k * 8) as *f64
+    let vs = @malloc(t_len * d_v * 8) as *f64
+    let qs = @malloc(t_len * d_k * 8) as *f64
+    let gs = @malloc(t_len * 8) as *f64
+    let es = @malloc(t_len * 8) as *f64
+    let rs = @malloc(t_len * 8) as *i64
+    let ro = @malloc(t_len * d_v * 8) as *f64
+    let drs = @malloc(t_len * d_v * 8) as *f64
+    let dm0 = @malloc(mn * 8) as *f64
+    let dks = @malloc(t_len * d_k * 8) as *f64
+    let dvs = @malloc(t_len * d_v * 8) as *f64
+    let dqs = @malloc(t_len * d_k * 8) as *f64
+    let dgs = @malloc(t_len * 8) as *f64
+    let des = @malloc(t_len * 8) as *f64
+    nv3_zero(m0, mn)
+    nv3_zero(dks, t_len * d_k)
+    nv3_zero(ro, t_len * d_v)
+    var i: i64 = 0
+    while i < t_len {
+        var j: i64 = 0
+        while j < d_k {
+            ks[i * d_k + j] = ((i * 7 + j * 13) % 101) as f64 * 0.01 - 0.5
+            qs[i * d_k + j] = ((i * 11 + j * 5) % 97) as f64 * 0.01 - 0.5
+            j = j + 1
+        }
+        j = 0
+        while j < d_v {
+            vs[i * d_v + j] = ((i * 3 + j * 17) % 89) as f64 * 0.02 - 0.8
+            drs[i * d_v + j] = ((i + j) % 31) as f64 * 0.001 - 0.015
+            j = j + 1
+        }
+        gs[i] = 0.985
+        es[i] = 0.0125
+        if (i % 97) == 0 { rs[i] = 1 } else { rs[i] = 0 }
+        i = i + 1
+    }
+    let seq = Nv3HaibSeq {
+        t_len: t_len, d_v: d_v, d_k: d_k, m0: m0,
+        k_seq: ks, v_seq: vs, q_seq: qs,
+        gamma_seq: gs, eta_seq: es, reset_seq: rs, r_out: ro
+    }
+    let g = Nv3HaibSeqGrad {
+        dm0: dm0, dk_seq: dks, dv_seq: dvs, dq_seq: dqs,
+        dgamma_seq: dgs, deta_seq: des
+    }
+
+    var best: f64 = 1000000000.0
+    var rep: i64 = 0
+    while rep < 5 {
+        let t0 = @time_ns()
+        var it: i64 = 0
+        while it < 5 {
+            nv3_haib_seq_two_level_fwd_bwd(seq, drs, g, 16, 4, 1)
+            it = it + 1
+        }
+        let ms = ((@time_ns() - t0) as f64) / 1000000.0
+        if ms < best { best = ms }
+        rep = rep + 1
+    }
+
+    var chk: f64 = 0.0
+    var z: i64 = 0
+    while z < t_len * d_k { chk = chk + dks[z]; z = z + 1 }
+    var chk2: f64 = 0.0
+    z = 0
+    while z < t_len * d_v { chk2 = chk2 + ro[z]; z = z + 1 }
+
+    // Determinism pin: run the same call sequence again from the same state and
+    // require the same checksums. A codegen change that perturbs results shows
+    // up here as 1 before it can reach a training artefact.
+    nv3_zero(dks, t_len * d_k)
+    nv3_zero(ro, t_len * d_v)
+    var again: i64 = 0
+    while again < 5 {
+        nv3_haib_seq_two_level_fwd_bwd(seq, drs, g, 16, 4, 1)
+        again = again + 1
+    }
+    var r1: f64 = 0.0
+    z = 0
+    while z < t_len * d_k { r1 = r1 + dks[z]; z = z + 1 }
+    var r2: f64 = 0.0
+    z = 0
+    while z < t_len * d_v { r2 = r2 + ro[z]; z = z + 1 }
+    var mismatch: i64 = 0
+    if r1 != chk { mismatch = 1 }
+    if r2 != chk2 { mismatch = 1 }
+
+    print("ALIGN_MS_TWO_LEVEL=")
+    printFloat(best)
+    println("")
+    print("ALIGN_CHK_DK=")
+    printFloat(chk)
+    println("")
+    print("ALIGN_CHK_RO=")
+    printFloat(chk2)
+    println("")
+    print("ALIGN_MISMATCH=")
+    printInt(mismatch)
+    print("ALIGN_RESULT=")
+    if mismatch == 0 {
+        println("OK")
+    } else {
+        println("FAIL")
+    }
+
+    @free(m0 as *u8) @free(ks as *u8) @free(vs as *u8) @free(qs as *u8)
+    @free(gs as *u8) @free(es as *u8) @free(rs as *u8) @free(ro as *u8)
+    @free(drs as *u8) @free(dm0 as *u8) @free(dks as *u8) @free(dvs as *u8)
+    @free(dqs as *u8) @free(dgs as *u8) @free(des as *u8)
+    return mismatch
+}

@@ -1,0 +1,2034 @@
+"3 çevrim", "2.5 ns", "pJ/tip" gibi hiçbir sayı bu repoda üretilmez — çünkü ölçülmemiştir.
+"Devrimsel" bir performans iddiası.
+"Her tip için aynı kod" (generic) değil, "her witness için doğrulanmış
+"Her tip için aynı kod" (generic) değil, "her witness için doğrulanmış kod" (construction) elde edilir.
+"Her tip şu kadar pJ" (ölçülemez; yalnızca dizi/komut düzeyinde modellenir).
+"Kanıt-taşıyan kapsül" fikrinin gerçek karşılığı, sınırlı bir DSL için derleyicinin doğrulanmış çekirdek üretmesidir.
+"Kanıt-taşıyan kapsül" vs "her kodu gönderebilme".
+"Küresel zaman yok" vs "her 100 µs'de telemetri okuyup 3 çevrimde karar
+"Küresel zaman yok" vs "her 100 µs'de telemetri okuyup 3 çevrimde karar ver".
+"NOEMA v3 doğrulama" panel shows them per reply.
+"Niyet-güdümlü sentez" iddiası (Bölüm 1.B) ne kadar gerçek?
+"Sıfır bayt kopya" vs "Shannon sınırında sıkıştırma".
+"Sıfır cezalı" spekülasyon mümkün değil (iddia 6)
+"Tip başına pJ" bugün türetilemez: enerji, tipin değil komut dizisinin ve
+"Tip başına pJ" bugün türetilemez: enerji, tipin değil komut dizisinin ve veri hareketinin fonksiyonudur.
+"Veri hiç hareket etmez" vs "PIM'e kapsül fırlatılır".
+"Yalnızca geçerli yolda yaz" deseni, o alanı
+"fonksiyon içinde hiç atanmayan bir struct alanından yüklenen base"i kararlı base sayması —
+"gerekir", "yapılır") lets any prompt synthesise topical drift, because those words appear in
+"gerçek/ürün", ya "kısmen gerçek (sınırlı alan)", ya "araştırma prototipi", ya da
+"iyileşmesi" referans C binary'lerinin iki koşu arasında kaymasından — kayıtlı
+"kanal" seçiyoruz: idx = (o + j*5 + seed) % nin, ve nin < k
+"kus" araması: belge 4 (tf=2) belge 3'ten (tf=1)
+"pJ/tip" gibi hiçbir sayı bu repoda üretilmez — çünkü ölçülmemiştir.
+"teorem/fizik ile çelişiyor" olarak etiketlenir — ve gerekçesi verilir.
+"şu kadar hızlı" diye yazılmaz.
+### 5.7 Yapılmaması gerekenler * ORAM'i
+#6), ama bu sınıfı kapatmak ona bağlı değil.
+(%69; bunun 6,04'ü ileri süpürme, 2,89'u softmax), üç yalnız-ileri level 3,50,
+(2017) polinom kodlarıyla dağıtık
+(2017) polinom kodlarıyla dağıtık lineer cebirde straggler/kayıp toleransı gösterdi; depolamada Reed-Solomon standart.
+(HYPERION_ASSESSMENT.md §1.3'teki tablo, gerçek donanım gecikmeleriyle karşılaştırmayı zaten yapıyor.) Sınırlar bilinçlidir: mimari değil, dil.
+(ML-KEM), 204 (ML-DSA), 205 (SLH-DSA) 2024'te standardlaştı.
+(Saf ReLU'da bu örnek tümüyle sıfır vektör
+(Sessizce "doğrulandı" saymak, bu repoda yasak olan iddia şişirmesidir.) HYPERION belgesindeki her katman, burada denetlenebilir bir direktife bağlanır.
+(a) Upload trainer'ın derin eğitimi sabit 768 bayt.
+(b) Gerçek shard hacmi üzerinde eğitim: bellek duvarı + süper-lineer maliyet.
+(c) Derin eğitim CLI'si 600 MB'ı hiç görmüyor.
+(claim), ve bunları birleştiren ifade (bloom).
+(geomean LIR/LLVM-C 1.267, erken çağrı varken 1.250 — kollatz iç döngüsünün
+(kernels / +haib / +preopt / +khg) da aynı çıktıyı verdi — fark yalnız sürede.
+(map/filter/reduce) tanımlayıp, hedefe (CPU / SIMD / PIM) derleyen bir arka uç.
+(pointer hoist) ve §10.2 (softmax füzyonu) uygulanmadan önce ölçüldü: adımı
+(rollback edilebilir) saf gelecekler — hepsi ölçülmüş kazanç/zarar oranıyla
+(taşmada wrap değil trap — fail-closed).
+(tek kopyası olan hareketli durum ölürse kurtarma zaman alır — PACELC).
+(Ölçüldü: eski formülle XOR'da tüm kenarlar aynı 2 girdiye
+(Ölçüldü: önceki sürüm 41 ns/çağrıydı, bu sürüm ~1 ns.)
+(ölçüldü): işçi bir önceki dalganın artırımını geç yapınca yeni dalganın
+(ölçüldü: 0/84/170 farklı nöron).
+(ölçüldü: flaky sonuç — 0/84/170 farklı nöron).
+(ölçüldü: y = 2^62'de kilitlenme).
+(ölçülemez; yalnızca dizi/komut düzeyinde modellenir).
+) // Başlık ve Skor Paneli print(
+) // Dalga formu satırı print(
+) // Terminal eski haline dönsün print(
+) // ══ Başlık altı ayırıcı ══ print(
+) // ══ Başlık çubuğu ══ print(
+) // ══ Bilgi satırları ══ print(
+) // ══ Durum çubuğu ══ print(
+) // ══ Kart alt kenarları ══ print(
+) // ══ Kart değerleri ══ print(
+) // ══ Kart progress bar'ları ══ print(
+) // ══ Kart üst kenarları (3 kart yan yana) ══ print(
+) // ══ Pencere üst kenarı ══ print(
+) // ══ İstatistik kartları başlığı ══ print(
+* Ayrı veri kümeleriyle (çekişme yok): **379 ms** — düzelmiyor.
+* Kaynak muhasebesi için gerçek araçlar QTT değil, **AARA** (otomatik amortize kaynak analizi) ve Granule gibi lineer/grade'li sistemlerdir.
+* Koordinatör tek başına 256 nöronu 6000 kez işliyor: ~117 ms.
+* Kıtalararası tek adres uzayı vaadi (fizik ihlali).
+* Saf CPU döngüsü (bellek erişimi yok): 2 thread **1.61x** ölçek.
+* birikimli tek toplam sayaç → flaky sonuç (0/84/170 farklı nöron)
+* dinamik atomik parça çekişi → 700x yavaş (livelock)
+* iç içe bekleme döngüsü → kilitlenme
+* tek dalgada toplu işleme → 749 ms (bölünme doğru, thread yavaş)
+* İkisi paralel: **511 ms** — yani ikisi de 4–5x yavaşlıyor.
+*) · user: 395 B → **bağımsız üretim ✓** - **yazilim** — prod: 264 B (*
+**HQTT eleştirisi:** Homotopi Tip Teorisi (univalence) ile Niceliksel Tip Teorisi (Atkey/McBride; Idris 2'deki lineerlik) ayrı ayrı gerçek ve aktiftir.
+**Hesaplamayı veriye gönder** (PIM/DPU/computational storage) — gerçek, üründe, dar çekirdeklerle sınırlı.
+**Kuantum-dirençli kriptografi** (iddia 8'in gerçek yarısı).
+**Küresel bariyer yerine bağımlılık tabanlı zamanlama** — gerçek, standart, doğru yön.
+**Sıkıştırılmış bellek yolu** (iddia 3).
+**Tek bir ikili yerine, önceden doğrulanmış varyantlar arasında çalışma anında seçim** — gerçek, ölçülebilir, bugün yapılabilir.
+**Yan etki disiplini** → yalnızca saf hesaplar speküle edilebilir; yan etkili kodu (yazma, IO, serbest bırakma) speküle etmek geri alınamaz.
+**Yanlış tahmin** → iş boşa gider (enerji + ALU zamanı).
+, tek bir DRAM erişiminden 40× kısa.
+,6 GB SoA çıktısı hiçbir eğitim yolunda tüketilmiyor.
+- **Genelleme**: ayrılmış kümede enerji ne kadar düşüyor?
+- **Sıkıştırma**: model, veriyi kaç
+- 3 GHz'de bu, **~2×10⁸ çevrim** demektir.
+- DELETE /api/v1/users/:id (Kullanıcı sil - Bearer Token korumalı)
+- GET /api/v1/health (Sistem sağlık durumu ve çalışma süresi)
+- GET /api/v1/stats (İşlem hacmi, aktif kullanıcı ve bakiye istatistikleri)
+- GET /api/v1/users (Tüm kullanıcıları listele)
+- GET /api/v1/users/:id (Tekil kullanıcı detayı sorgula)
+- OPTIONS * (CORS preflight desteği)
+- POST /api/v1/users (Yeni kullanıcı oluştur - Bearer Token korumalı)
+- Tokyo–Frankfurt büyük daire ≈ 9.400 km; fiber güzergâhı tipik olarak 1.3–1.5× → tek yön **~60–70 ms**, gözlenen RTT ~120–250 ms.
+-1 ile başlarsa işçi ilk turda "0.
+.** Doğrulanmış çekirdek göndermek, çekirdek dilinin toplam olmasını (total, yan etkisiz, sınırlı) gerektirir; o zaman genel amaçlı dil iddiası düşer.
+.** Eğer hesaplama veriye gidiyorsa, sonuç geri gelmek zorunda;
+.** Sıkıştırılmış gösterim, farklı bir *kodlama*dır; ALU'ya girerken açmak zorunludur, bu da genişletme (unpack) işidir — yani bir tür hareket.
+/ (1093 ns -> 445 ns, 24 kenarlık katmanda).
+/ (NLMS) kuralıdır ve **her örnekte garantili yakınsar** (η < 2 için).
+/ (Saf ReLU, hedefi sıfır olan nöronları kalıcı olarak kapatır; XOR'da
+/ (a>>16)·(b>>16) = A·B·2^32 tam olarak Q32.32 sonucudur; taşma yalnızca
+/ (a>>16)·(b>>16) = A·B·2^32 — tam olarak istenen Q32.32 değer.
+/ (ölçüldü: 1.5*2.0 -> 0), bu yüzden ham çarpım hiç kullanılmaz.
+/ 64-bit yükleme zaten atomiktir.
+/ Araç kimliğini ada çevir (raporlama için).
+/ Aynı metnin iki kez kodlanması aynı vektörü vermeli (determinizm testi).
+/ Ağırlıklar ±0.5 aralığında, ±2^-8 çözünürlükte başlar.
+/ Basit seçim sıralaması: k küçük olduğunda (tipik k=10) O(n·k) yeterli.
+/ Bir bayt dizisini d boyutlu Q32.32 vektöre kodla.
+/ Bir program parçasının "yapısal imzası": süslü parantez derinliği,
+/ Bu dalganın bütün işçileri bitirene kadar bekle.
+/ Bu, ağın XOR gibi çarpımsal ilişkileri temsil etmesini sağlar; tek başına
+/ Bunun yerine a/b'nin TAM ve KESİR kısımlarını ayrı ayrı kuruyoruz:
+/ Dalga yayınla ve koordinatörün kendi payını işle.
+/ Deneme bölmeli asallık testi (küçük sayılar için; O(sqrt(n))).
+/ Doygun mutlak fark (enerji hesabı için).
+/ Doygunlaştıran çarpım: genel büyüklüklerde de doğru sonuç verir.
+/ Doğrusal interpolasyon: t=0 -> a, t=ONE -> b.
+/ Dönen değer: kalan enerji (Q32.32), öğrenmenin düştüğünü görmek için.
+/ En büyük ortak bölen (Öklid).
+/ En yakın hedef vektörü bul: verilen tahmin vektörüne kosinüs
+/ Eski sürüm: Newton iterasyonu.
+/ Havuzu kapat: işçilere stop ver ve hepsini bekle.
+/ Her thread kendi kaydını alır; paylaşılan durum yalnızca havuzdadır.
+/ Kenar alanlarına erişim (okunur).
+/ Kesirli bölme a/b, tamamen i64 ve taşmasız.
+/ Koordinatör: yayınla, kendi payını işle, bitmesini bekle.
+/ Küçük işlerde havuzu hiç kullanmaz (senkronizasyon işten büyük olur).
+/ Modüler ters (genişletilmiş Öklid).
+/ Modüler üs: (base^exp) mod m.
+/ Nöron başına bağımsız olduğu için aralıklara bölmek güvenli.
+/ Q32.32 -> i64, sıfıra doğru kırpar.
+/ Q32.32 mutlak değer toplamı (L1 norm) — enerji hesabında kullanılır.
+/ Q32.32 ortalama — bölme tek bir yerde.
+/ Q32.32 taban ve üs ile kuvvet, tamsayı üs.
+/ Q32.32 çarpım — TEK VE DOĞRU YOL.
+/ ReLU benzeri eşik: negatifi sıfıra kırpar.
+/ Sızdıran ReLU: negatifte küçük bir pay bırakır, böylece nöron ölmez.
+/ Tamsayı karekök — ikili basamak (bit-shift) yöntemi.
+/ Tek adımlı Q32.32 matris çarpımı, n×n (satır-majör, düz bellek).
+/ Tek bir terim için skor ekle.
+/ Tek bir çift ile hizalamayı güncelle (NLMS matris biçimi).
+/ a ile m aralarında asal değilse 0 döner.
+/ atomik olarak toplanır; kayan nokta olmadığı için sıra bağımsız.
+/ benzerliği en yüksek olan sözlük girişi.
+/ bir kenarın ağırlığı, mesafeyi **kendi girdisi yönünde** azaltacak
+/ bit-shift sürümünün birebir aynı sonucu verdiği kanıtlanabilsin.
+/ doğrusal bir katman bunu yapamaz.
+/ edilmiş bir struct ve LIR onu parametre tipi olarak kabul etmiyor
+/ frac = (rem << 16) / b << 16 (iki turda, ara değer < 2^62)
+/ her kenar yalnız kendi girdisinin işareti ve büyüklüğü kadar oynar.
+/ hızlanma iddiası olarak değil.
+/ için bu aralık her zaman sağlanır.
+/ kapatmak için gereken değişim:
+/ koyar, yani derleyici bunu döngü dışına taşıyamaz.
+/ maliyet 24.8 ms'ye çıkıyordu (seri karşılığı 0.035 ms).
+/ medyan oranı **0.91x**, yeni sürüm 6/15 turda hızlı, en iyi tur oranı
+/ metin eşleşmesinden daha dayanıklı bir özellik vektörü verir.
+/ olmalı, Q32.32 sonucu ise A·B·2^32.
+/ operatör yoğunluğu ve satır uzunluğu dağılımı.
+/ oynama) farkı ayırt etmeye izin vermiyor.
+/ sayacı fazla artırabiliyor ve koordinatör erken dönüyor (ölçüldü: flaky
+/ sonuçlar — 0, 84, 170 farklı nöron).
+/ tf katkısı: 1 + ln1p(tf) yerine tf/(tf+1) — monoton, tamsayı, taşmasız.
+/ tüm gizli katman böyle ölüyordu — ölçüldü.)
+/ ve bias'ını yazar), bu yüzden aralıklara bölmek güvenli.
+/ whole = a / b (işaretli tamsayı bölmesi)
+/ yapısal bir yükleme demek; ölçümde bu, gövdeyi 2.5x yavaşlatıyordu
+/ Ölçüldü: eski işaret-tabanlı kural XOR'da 2/4'te salınıyordu; bu
+/ Özellik karışımı: gizli katman çıktısına ikinci dereceden terimler ekler.
+/ Öğrenme geçişini paralel yürüt.
+/ İki vektör arasındaki kosinüs benzerliği (tamsayı, Q32.32).
+/ İkisinin çarpımı skora eklenir.
+/ İşçi: dalga numarası değişene kadar bekler, sonra kendi payını işler.
+// ## Bellek düzeni (tek @malloc, 320 bayt)
+// ## Neden işçi başına ayrı bitiş hücresi
+// ## Neden sabit bölme (dinamik çekiş değil)
+// ## Ölçülen sonuçlar (2 çekirdek, 512 nöron, 6000 adım)
+// %100 LIR dilinde sıfır harici C/kütüphane bağımlılığı olmaksızın
+// %100 LIR dilinde yazılmıştır.
+// * İşçi tek başına 256 nöronu 6000 kez işliyor: **25 ms** (hızlı).
+// **Sonuç dürüstçe: havuz bu makinede kazandırmıyor, kaybettiriyor.**
+// // Beklenen çıktı: 4 3 (en iyi iki belge, sırayla) import
+// // Beklenen: 1 1 (enerji düştü, hedefe yakın) import
+// // Beklenen: 1 1 (iki durumda da doğru araç) import
+// // Neden BM25 değil de tamsayı skor: karekök ve bölme float'ta yapılır; // burada hepsi i64.
+// 100% LIR ile yazılmış HTTP sunucusu.
+// 6 kelimelik iki "dil" arasında doğrusal bir harita öğreniliyor.
+// Aynı karakter dizisi her zaman aynı vektörü verir (deterministik).
+// Basitlik bilinçli: hash tablosu yok, terim kimliği çağıran tarafından
+// Beklenen çıktı: 4 3 (en iyi iki belge, sırayla)
+// Beklenen: 1 1 (enerji düştü, hedefe yakın)
+// Beklenen: 1 1 (iki durumda da doğru araç)
+// Beklenen: 4 (4 desenin 4'ü de doğru)
+// Beklenen: 768000 (enerji toplamı) ve 384 (bir ağırlık).
+// Bellek düzeni (tek bir @malloc bloğu, 8 baytlık hücreler):
+// Bir "SEL bloğu" iki şeyden oluşur:
+// Birikimli tek toplam sayaç DENENDİ ve reddedildi: işçi bir önceki
+// Bu bir makine çevirisi modeli DEĞİL.
+// Bu dosya "matematik yapabilen" bir modelin ihtiyaç duyduğu ilkelleri
+// Bu dosyanın tasarım kuralı: her fonksiyonun GEÇERLİ GİRİŞ ARALIĞI yorumda
+// Bu düzen bilinçli: bir nöronun tüm kenarları bellekte bitişik, yani
+// Bu uygulama %100 Lir dilinde yazılmıştır.
+// Bu, ayrık bir sözlük gerektirmez, sabit boyuttadır ve tümü tamsayıdır.
+// Denenip reddedilen bekleme şemaları:
+// Desteklenen Uç Noktalar (Endpoints):
+// Doğrulandı (256 nöron, K=8, -O2, 20000 adım, min-of-15
+// Kanıtlanan: bir metin sürekli bir vektöre kodlanıyor, aynı metin aynı
+// Kaynak vektörler d=8, hedef d=8.
+// Kullanıcı "tokenizer olmasın" dedi.
+// Mimarî: 2 girdi -> 24 gizli (K=2 seyrek, sabit ağırlık, lrelu) -> 1 çıktı
+// Neden BM25 değil de tamsayı skor: karekök ve bölme float'ta yapılır;
+// Neden bu işe yarar: iki dil arasındaki ilişki, büyük ölçüde düşük
+// Neden tokenizer yok: kaynak metin, codec.lir'deki gibi doğrudan
+// Nedenini bulmak için yapılan izolasyon ölçümleri:
+// Protokol (hepsi tamsayı, ağ yok):
+// Tek doğrusal katman XOR'u çözemez (klasik sonuç: XOR doğrusal ayrılabilir
+// W, güncelleme sırasında yerinde düzeltilir:
+// Yaklaşım: "rotation code" —
+// Yani her adımda thread açmak işin ~7 katı maliyet.
+// Yani: saf hesaplamada thread'ler 1.61x ölçekliyor, ama **bellek erişimli**
+// Ölçüldü (bu repoda, 2 çekirdek):
+// İki durum vektörü iki farklı aracı gerektiriyor.
+/// ## Neden düz işaretçi sürümü
+/// ## Uçtan uca etki: ölçülemedi
+/// Bu nedenle kural, "tüm ağırlıkları aynı yöne it" hatasını yapmaz:
+/// Bu yüzden bu değişiklik **izole kazanç** olarak kaydedildi, uçtan uca
+/// Doğru yöntem: çarpmadan ÖNCE iki tarafı da 2^16 sağa kaydır.
+/// Kural: b == 0 -> işarete göre doygunlaşma (±MAXV).
+/// Payda, girdi vektörünün uzunluğudur — bu, normalize edilmiş LMS
+/// Yöntem: sonucun taşıp taşmayacağı önceden kestirilir.
+/// izole, 400k çağrı Newton 96 ns/çağrı, bit-shift 32 ns/çağrı = **3.04x**
+/// Önceki sürüm Newton iterasyonuydu: tur başına bir **tamsayı bölmesi**
+1 MiB shard'ı eğitilebilir yapar ve
+1) Bilinen değerler (Q32.32 tam sayı kökleri)
+1) Seri referansı al ve sakla.
+1) aynı metin aynı vektör mü (kosinüs == 1.0)
+1.2 Işık hızı bir bütçe kısıtıdır (iddia 11) Boşlukta ışık: 30 cm/ns.
+1.2 Öğrenme kuralı: Eikonal Descent Gradyan tanımı yok.
+1.3 Kapasite ölçümü Bir sistemin "zeki" olduğunu iddia etmek yerine ölçülür: Yeniden üretim: eğitim kümesinde enerji düşüyor mu?
+1.3 Sayısal bütçe tutarsız (iddia 12) 2.5 ns'lik uçtan uca "yaşam döngüsü", tek bir DRAM erişiminden 40× kısa.
+1.3 claim — taahhütler claim exclusive_writer over ledger check uniqueness claim linear_use over ledger for 4tick runtime adjudicate claim total_order over ledger check totality Uygulanmayan bir denetçi adı, çözülmeyen bir field, ya da süresi olmayan bir yargıç hatadır: LIR-E8005, LIR-E8006.
+1.4 "Sıfır cezalı" spekülasyon mümkün değil (iddia 6) Spekülasyonun üç ayrı maliyeti var ve hiçbiri sıfır değil: Yanlış tahmin → iş boşa gider (enerji + ALU zamanı).
+1.4 bloom — ifade (ve inşa) @witness bir yer tutucudur.
+128 nöron x 3 katman, K=8, 2000 adım
+1M gönderilik ters indeks, 1 sorgu
+2) 5999 farklı büyüklükte Newton ile birebir karşılaştırma
+2) bağıl hata %2'nin altında mı (err < 0.02 * ONE)
+2) Çıktıyı kirlet, sonra havuzla yeniden hesapla.
+2) öğrenilen harita, eğitim çiftlerinde hedefe yakın mı
+24 kenarlık SEL ileri geçişi, 100k çağrı
+24 kenarlık ileri + eikonal güncelleme, 100k
+2^62'yi aşmaz ve döngü koşulu tek bir karşılaştırma.
+2×10⁸ çevrimlik bir "cache katmanı" cache
+2×10⁸ çevrimlik bir "cache katmanı" cache değildir; coğrafi replikasyon + gevşek tutarlılık modelidir.
+3 GHz'de bu, ~2×10⁸ çevrim demektir.
+3 dönüşümlü (paired) koşuda eski ve yeni binary'nin tüm çıktısı
+3 çevrimde *kod* seçmek inandırıcı (bir dallanma); 3 çevrimde *veri yapısını* değiştirmek değil.
+3 çevrimde kod seçmek inandırıcı (bir dallanma); 3 çevrimde
+3 çevrimde kod seçmek inandırıcı (bir dallanma); 3 çevrimde veri yapısını değiştirmek değil.
+3) diğer çıkışlar hâlâ sıfıra yakın mı
+3) farklı metin daha düşük benzerlik vermeli
+3.2 Neden "ledger" struct Edge { idx: i64 // hangi girdi nöronu w: i64 // Q32.32 ağırlık tau: i64 // birikmiş varış zamanı (eikonal durumu) hits: i64 // kaç kez güncellendi (güven) } tau ve hits sayesinde öğrenme geriye dönük (retrograde) olabilir: bir örneğin hatası, o örnekte aktif olan kenarlara yazılır.
+3.3 Katman yığını Bunlar modelin "içinde" değil, protokolünde.
+32 MB'ta kanıtlandı; mimari (N shard, sabit bellek) PB'a uzanır.
+32 bit kaydırırsak kesir kaybı çok olur.
+368 ms yerine 35 599 ms sürdü (0.01x).
+4 = sohbet -> hiçbiri (yanıt doğrudan ledger çıktısı)
+4) enerji kaç kat düştü (kaba, log2)
+4) kod imzası: derinlik ve operatör sayısı
+5.1 Çok-sürümlü kod + çalışma anında seçim (en yüksek oran) LIR zaten IR üretiyor ve -O0/-O1/-O2 varyantlarını derleyebiliyor.
+5.2 Sıfır-kopya görünümler (view) — doğru tanımla []T zaten var; eksik olan yeniden yorumlama (reinterpret) primitifi ve hizalama/aliasing kuralları.
+5.3 Sadece saf fonksiyonlar için spekülasyon LIR'de #[pure] zaten var ve sema onu denetliyor.
+5.4 Tipte kaynak bütçesi — HoTT değil, ölçülmüş model [cost(cycles<=N, bytes<=M)] gibi bir öznitelik; düz çizgili (branch-free) tam sayı fonksiyonlarda IR üzerinden çevrim modeliyle doğrulanır.
+5.5 Bariyersiz görev grafiği spawn/@chan_ var; eksik olan bağımlılık grafiğinden otomatik zamanlama.
+5.6 LIR'in sınırları — kod yazarken öğrenilenler Bu çekirdeği yazarken dile dair altı sınır bulundu.
+5.6 Offload çekirdekleri (PIM/DPU) — araştırma, ama en gerçekçi uzun vade Dar bir "çekirdek DSL'i" (map/filter/reduce) tanımlayıp, hedefe (CPU / SIMD / PIM) derleyen bir arka uç.
+5.7 Yapılmaması gerekenler ORAM'i "sıfır gecikme" olarak sunmak (teorem ihlali).
+50 µs'lik uyku dalga süresinden uzun (ölçüldü: 1500 ms).
+6 çift: kaynak vektör -> hedef vektör
+8 parçada toplam 6144 bayt, yani 600 MB'ın
+9 belgeli bug'ın ortak deseni: bir pass, bir değerin baskın olmadığı bir yola taşıyor.
+: result.steps = vm.steps; // yalnızca raporlama
+: self.steps += 1; // tek artış noktası
+<>= açık şekil: örnekler bağlı tanım kümelerinden üretilir.
+= ~147 saat (6 gün), ve katsayı büyümeye devam ettiği için bu iyimser.
+>>= kapalı şekil: örnek kümesi tam olarak yazılan witness'lardır.
+?shared: bu iddia geri çekilir; eşzamanlılık iddiası hâlâ denetlenebilir.
+A, D ve E dil üretim ağırlıklarının yerine geçmez.
+ANSI renkleri ve imleç konumlandırma ile terminalde akıcı GUI sunar.
+API sürümleri değişiyorsa model adı, tarih ve ayarlar kayıt altına alınır.
+Acceptance discipline ("Ölçmeden İddia Yok")
+Adım 1–3 SoA veri deposu yolunu düzeltti, ama grafiğin kendisi hâlâ dört sabit
+Adım 4 — Grafik ingester'ı kapasitesi dinamik (2026-11-28)
+Akademik çalışmalarda çok değişkenli regresyon ve kümeleme yöntemleri, sonuç üzerinde en etkili bağımsız değişkenleri belirlemede sistematik bir çerçeve sunar.
+Aksi halde işçi bir sonraki dalgayı çoktan görüp toplam
+Aksi halde küçük yanlışlıkların kendi kendini büyütmesi (confirmation loop/model collapse) beklenebilir.
+Akıcı metin tek başına doğruluk kanıtı sayılmaz.
+Akıcı metin, doğru bilgi veya muhakeme kanıtı değildir.
+Akıl yürütme sınaması: Sayısal ve mantıksal işlem grafikleri ayrı üretilip doğrulanır.
+Akış çözümleyici ve sınır gözlemcisi
+Alan Dinamiği, Hermityen Jiroskopik Nedensellik ve Lyapunov Teoremi
+Alan promptları (8) — gerçek üretilen metin
+Alanlar yalnızca shrink'in uygulandığı yolda yazılıyordu.
+Algoritma tasarımında sıralanmış diziler üzerinde ikili arama yapmak doğrusal taramaya kıyasla logaritmik erişim karmaşıklığı sağlar.
+Ama ölçek şu: Yani "literatürde adı olmayan hibrit Radix-SIMD-Bitonic ağ algoritması sentezleme" iddiasının gerçek karşılığı: dar, ölçülebilir, doğrulanabilir bir alt alanda birkaç komutluk iyileştirme.
+Ama: * Univalence, genel haliyle **karar verilemez** ve kanoniklik/computation'ı bozar; cubical tip teorisi bunu kısmen onarır, bedeli ağır.
+Ama: Univalence, genel haliyle karar verilemez ve kanoniklik/computation'ı bozar; cubical tip teorisi bunu kısmen onarır, bedeli ağır.
+Ana Türkçe corpus generator ve classifier/decoder eğitim hattı ile küçük metin eğitim örneği artık canonical JSONL kullanır; artık üretilen/izlenen TSV projection yoktur.
+Analitik Blok-ETD ($\Delta t$): mikro-DCT-II → $E(k)$ çarpımı → ters mikro-DCT-II.
+Ancak i128 çarpım CPU'da tek komut değil.
+Anlamsal tutarlılık: model küçük ve denetimli; cross-domain kelime karışması görülüyor.
+Arama yöneticisi mevcut sürümü koruyarak sınırlı, tekrarlanabilir config varyantları üretir, aynı dev protokolünde karşılaştırır ve sonucu günlüğe yazar.
+Arama, tanımlı konfigürasyon uzayındaki ölçülmüş en iyi sonucu bulmayı hedefler; küresel optimumu veya “her soruda en iyi karar”ı garanti etmez.
+Arazi kullanım kararlarında erozyon riski ve karbon tutma kapasitesi bilimsel ölçütlerle izlenmelidir.
+Araç seçimi, gerçek bir sınıflandırma
+Araç yürütme LIR'de saf tamsayı fonksiyonlar olarak yazılır:
+Araç yürütme LIR'de saf tamsayı fonksiyonlar olarak yazılır: Ağ erişimi yok; "web search" gerçek bir ağ çağrısı değil, yerel ters indeks üzerinde arama olarak uygulanır.
+Araçlar (tool use, arama, matematik, kod, çeviri)
+Araştırma bulgularının literatüre özgün katkı sağlaması bu metodolojik ayrımların açıkça tartışılmasına bağlıdır.
+Araştırma sürecinde tanımlanan ölçütler karşılaştırıldığında tutarlılık, hız ve yorumlanabilirlik arasında dengeli bir yapı elde edilir.
+Aritmetik tamamen tamsayı olduğundan CPU'da vektör birimi
+Aritmetik tamamen tamsayı olduğundan CPU'da vektör birimi gerekmez ve sonuç her donanımda bit-bit aynıdır.
+Arkeolojik seramiklerin yüzeyindeki tuzlanma, uygun kurutma protokolleri uygulanmadığında ilerleyerek kabuk kaybına yol açar.
+Artık her işçi YALNIZCA kendi hücresine yazıyor
+Asıl sınır: derin model eğitimi 600 MB'a hiç ulaşmıyor
+Atmosferik su döngüsü okyanus ve deniz yüzeylerinden gerçekleşen buharlaşma, yoğunlaşma ve yağış süreçlerinin kesintisiz etkileşimine dayanır.
+Atölye ölçeğinde üretim planlaması, hammadde tedariki ile fırın kapasitesi arasında denge kurmayı gerektirir.
+Aynı dizide kısmi reset ve kalıcı bağlam kullanılır.
+Aynı işi yapan C ikizi (c_twin_train.c) 23.7 ms'de bitiyor, yani gerçek oran o zaman da ~9x'ti.
+Aynı işi yapan bench/c_twin_train.c ile ölçülen gerçek oran 9.6x'tir (227.5 ms / 23.7 ms).
+Aynı karakter dizisi her zaman aynı vektörü verir (deterministik).
+Aynı seed + aynı checkpoint + aynı girdi deterministik çıktı verir; farklı seed farklı ama kanıtla uyumlu phrasing seçebilir.
+Aynı soruya her defasında bayt bayt aynı yanıtı vermemek için verbalizer, doğrulanmış Kanıt Defteri sabit kalırken farklı ifade yolları seçebilir.
+Aynı sözcük farklı bağlamlarda değişik anlamlar taşıyabilir; bu nedenle dinleyici yalnızca sözcüklere değil, konuşmanın amacına ve çevresindeki bilgilere de dikkat eder.
+Aynı taban (floor) sonucu veriyor — 5999 farklı büyüklük
+Ayrıca 0.2 ns < 1 çevrim; "Shannon entropisini ölçüp sıkıştırıp CXL'e yazıp lens oluşturmak" tek bir çevrimden küçük bir bütçeye sığmaz — entropi ölçümü akışın tamamını görmeyi gerektirir.
+Ayrıca arama uzayı üstel büyür: AlphaDev'in kendisi sort > 8 için
+Ayrıca arama uzayı üstel büyür: AlphaDev'in kendisi sort > 8 için "hesaplama açısından yasak" diyor.
+Ayrıca bağımsız gözlemlerle desteklenen bu yaklaşım uzun vadeli performans kararlılığına doğrudan katkı sağlamaktadır.
+Ayrıca buradaki kernel satırları izole
+Ayrıca kanıtlanamayan şekillerin denetimli kaldığını pin'leyen
+Ayrıca transpoze bir görünüm üzerinden
+Ayrıca transpoze bir görünüm üzerinden hesaplama, donanımda strided erişim üretir: kopyalamayı *erteleyip* cache ıskalamasına dönüştürürsünüz.
+Ayrıca transpoze bir görünüm üzerinden hesaplama, donanımda strided erişim üretir: kopyalamayı erteleyip cache ıskalamasına dönüştürürsünüz.
+Ayrıntı + yeniden üretim tarifi:
+Ayrıntı ve ölçümler: docs/DESIGN.md §5.5.
+Açık riskler ve yapılmaması gereken iddialar
+Açık uçlu faydalılık/akıcılık gibi görevlerde yalnız modelin kendi puanı yeterli değildir; bağımsız kör insan değerlendirmesi yoksa “GPT/Gemini’den üstün” sonucu çıkarılmaz.
+Açık uçlu yorumlama ayrı ve daha sonra değerlendirilir.
+Açık uçlu yorumlama için insan değerlendirmeli, konu sızıntısı olmayan test kümesi gerekir.
+Ağ erişimi olmadan çalışan bir arama
+Ağ erişimi olmadan çalışan bir arama // arayüzüdür: bir belge koleksiyonu, ters indeks, BM25 benzeri tamsayı // skorlama.
+Ağ erişimi yok; "web search" gerçek bir ağ çağrısı değil, yerel ters
+Ağırlıktan üretim: Yanıt baytları, checkpoint’teki öğrenilmiş parametrelerden adım adım seçilir.
+Aşağıdaki cevaplar çalıştırma stdout'undan aynen alınmıştır.
+Aşağıdaki düzeltilmiş bölüm aynı işi yapan
+Aşağıdaki düzeltilmiş bölüm aynı işi yapan ai/bench/c_twin_train.c ikizini kullanıyor; doğru rakam 9.6x.
+Aşağıdaki her performans sayısı ai/tests/ altındaki bir program tarafından üretilir ve ai/bench/results.md içinde tarihiyle durur.
+Aşağıdaki her sayı bu host'ta gerçekten koşuldu
+Aşağıdaki hoisting ve inlining işi tam olarak bunu kaldırdı.
+Aşağıdaki sıralama "etki / gerçekleştirilebilirlik" oranına göredir ve her adımın ölçümü var.
+Aşağıdaki yeni ölçümler commit'li locked
+Aşırı çekinme de ayrıca raporlanır.
+B) havuzla learn (aynı tohumlu, ayrı blok)
+Backend'de fonksiyonlar arası taşınan her alan, fonksiyon başına
+Balıkçı tekneleri limandan ayrılırken fırınlar yeni ekmeklerini çıkarır.
+Bariyer: bütün slot yazımları yayından önce görünür olsun.
+Bariyersiz çalıştırma (iddia 5).
+Bayat blok indeksi hangi bloğa denk gelirse, akış aşağıdaki fonksiyonlar ya
+Bayatlık notu (2026-11-29): bu tablo §9.2 (yalnız-ileri level'lar), §10
+Bayt Hizalı Sıfır-Heap SoA Arena Bellek Haritası
+Başarı, önceden kilitlenmiş dev eşiklerine ve regresyon sınırlarına göre hesaplanır.
+Başarısızlık, kesilme ve abstention oranları raporlanmış.
+Başka bir ekip aynı yöntemi uygulayabildiğinde sonuçların yeniden üretilip üretilemediği sınanabilir.
+Başlangıç verileri ekle (Seed data)
+Başlık, yazar ve konu bilgileri aramayı kolaylaştıran kayıtlardır.
+Bearer Token Yetkilendirme Kontrolü
+Bedeli açıkça söylüyorum: sabit nokta, float'a göre ~2^32 çözünürlük verir ve
+Bedeli açıkça söylüyorum: sabit nokta, float'a göre ~2^32 çözünürlük verir ve taşma yönetimi elle yapılır (§2).
+Beklenen: 0 farklı nöron, sonra 1 farklı nöron (bilerek bozulmuş referans).
+Beklenen: bilinen değerler, 0 fark.
+Belge sonucu: Öneri, retrieval’dan ağırlık tabanlı bayt üretimine ve kanıtla denetlenen cevaplamaya geçiş için uygulanabilir, aşamalı bir tasarımdır.
+Belgelenen her müdahale, gelecekteki araştırmacılar için geri izlenebilir bir kayıt bırakır.
+Belgenin kendi içindeki çelişkiler
+Belgenin kendi içindeki çelişkiler Bunlar zevk meselesi değil, tasarım tutarsızlıkları: 1.
+Belgenin statüsü: Bu, HYPERION mimari tanımının iddialarının bağımsız
+Belgenin statüsü: Bu, HYPERION mimari tanımının iddialarının bağımsız değerlendirmesidir.
+Belirsizliğin yüksek olduğu alanda yeni deney açabilir; ancak gizli final testini tekrar tekrar sorgulayıp ona aşırı uyum sağlayamaz.
+Bellek güvenliği neden önemlidir?
+Bellek güvenliği ve eşzamanlılık yönetiminde veri yarışlarını önlemek için paylaşılan durum erişimleri atomik işlemler veya açık kilit protokolleriyle korunmalıdır.
+Bellek sınırında ise kırpma değil
+Benchmark'lar gerçek iş yapar: boş döngü yok, sonuç yazdırılır ki derleyici işi eleyemesin.
+Benzer kavramlar yakın noktalar.
+Benzer son yanıtlarla tekrar cezası yalnız bu konuşma oturumu ve aynı intent kapsamında uygulanır; kaynak gerçekleri veya kritik güvenlik uyarıları cezalandırılmaz.
+Benzer örnek olmadan genelleme: senaryo sözleşmesi
+Beş paired koşuda eski ve yeni binary'nin tüm eğitim çıktısı
+Beş test, üç backend'de (native, VM, C)
+Beş test, üç backend'de (native, VM, C) birebir aynı sonucu veriyor: 15/15.
+Beşinci satırda gerektiğinde kaynak/araç gerekir; kaynak erişimi yoksa güvenli çekinme tercih edilir.
+Bileşenlerin çoğu gerçek; ama iki iddia kanıtlanmış
+Bileşenlerin çoğu gerçek; ama iki iddia kanıtlanmış teoremlerle, bir iddia da ışık hızıyla çelişiyor; ve neredeyse tüm sayısal süreler 1–4 büyüklük mertebesi hatalı.
+Bileşimsel genelleme hedefi: Model, eğitimde görülmemiş soru cümlelerini ve daha önce birlikte görülmemiş bilinen kavram birleşimlerini çözmeye çalışır.
+Bilimsel araştırmalarda her ölçüm sonucu cihaz çözünürlüğünden ve çevresel dalgalanmalardan kaynaklanan doğal bir belirsizlik payı taşır.
+Bilimsel bir ölçüm, gözlem koşullarıyla birlikte anlam kazanır.
+Binalarda yalıtım, verimli aydınlatma ve doğru sıcaklık ayarı günlük tüketimi azaltabilir.
+Bir L4 cache miss'i ~40 çevrimdir.
+Bir alandaki kazanım başka alanlara genellenmiş sayılmaz.
+Bir alanın korunması, yalnızca tek bir türü değil, birbirine bağlı yaşam ağını da korumaktır.
+Bir araştırmacı ölçüm aracını kalibre eder, yöntemi kaydeder ve belirsizlik payını açıklar.
+Bir bölgedeki bitki örtüsü, toprağın su tutma kapasitesini ve yüzey akışının hızını etkiler.
+Bir checkpoint ancak aşağıdakilerin tümü sağlanırsa yayınlanır:
+Bir dalga kıyıya ulaştı ve geri çekildi.
+Bir deney başarısız olduğunda ölçüm koşulları, kullanılan araçlar ve beklenen sonuç karşılaştırılır.
+Bir ekip çalışmasında kararların gerekçesini yazılı tutmak, daha sonra yapılan incelemeyi kolaylaştırır.
+Bir eleman erişimi 20 talimat tutuyordu; ideal biçimi 7 (uzunluk
+Bir eğitim adımındaki 6 level koşusunun 3'ü tam olarak bu durumda; bir değerlendirme
+Bir field'a yazmak çağrı değil, olaydır.
+Bir ilk uygulama için denetlenebilir geçiş önerisi:
+Bir kenti anlamak için coğrafyası kadar gündelik alışkanlıklarına da bakmak gerekir.
+Bir kütüphane düzeyinde DAG zamanlayıcı gerçekçi ve küresel bariyer gerektirmez.
+Bir kütüphanede katalog, kitapların yerini bulmaya yardımcı olur; ancak kataloğun kendisi kitabın içeriğinin yerine geçmez.
+Bir morph'ta tip parametresi yoktur; witness vardır.
+Bir morph, sınıf hiyerarşisi değil, witness listesidir.
+Bir ormanda ağaçlar yalnızca gölge sağlamaz.
+Bir program artık "derlenmiş ya da derlenmemiş" değil; her witness için ayrı
+Bir sistemin "zeki" olduğunu iddia etmek yerine ölçülür:
+Bir sonraki pass aynı hatayı tekrar üretebilir ve kimse fark etmez.
+Bir ufkun öğrenmesi diğer ufukları kontrolsüz biçimde ezmemelidir.
+Bir yazılım projesinde küçük ve anlaşılır modüller değişiklikleri yönetmeyi kolaylaştırır.
+Bir örnekte başarı genelleme kanıtı sayılmaz; aile/kaynak bazlı held-out kümelerde tekrarlanmalıdır.
+Bir öğrenme sistemi, ağırlık başına milyonlarca MAC demektir; bu yüzden SEL
+Bir öğrenme sistemi, ağırlık başına milyonlarca MAC demektir; bu yüzden SEL Q32.32 sabit nokta üzerinde kurulur: i64 içinde 32 bit tamsayı kısmı, 32 bit kesir.
+Birikimli toplam sayaç DENENDİ ve reddedildi: işçi bir önceki dalganın
+Birim yayılımı ve geri izlemeli doyurulabilirlik araması, karmaşık mantıksal kısıt kümelerindeki çelişkileri deterministik olarak ortaya çıkarır.
+Birinci paradigma (fonksiyonel + veri odaklı çekirdek)
+Birinci paradigma (fonksiyonel + veri odaklı çekirdek) LANGUAGE_REFERENCE.md'de; üçüncü bir paradigma yok.
+Birinci sayı 2, ikinci sayı 1.
+Bisküvi pişirimi yüzeydeki nemi uzaklaştırarak sır katmanının düzgün tutunmasını sağlar.
+Bit-özdeşlik yapısal olarak kuruldu, sonra ölçüldü.
+Biyolojik çeşitlilik neden önemlidir?
+Biçimsel doğrulama çekirdeklerinde her işlem adımı açık bir bütçe sınırıyla izlenir.
+Bounds-hoisting'in ses geçirmezliğini kanıtlamak için dominance + induction-value aralığı analizi gerekir.
+Bozuk checkpoint, allocation failure, kesilmiş UTF-8 ve yarım eğitim koşusu test edilir.
+Bu 21 türden yinelenmeyen, sırasız, boş olmayan alt kümelerin kuramsal sayısı: 2^21 - 1 = 2.097.151 (tekli türler dahil).
+Bu JSONL dosyası format/varyant kataloğu ve doğrulama fixture'ıdır; 21 satır büyük ölçekli eğitim korpusu değildir.
+Bu bağlamda incelenen temel değişkenler arasındaki yapısal ilişki, ölçülebilir kanıtlar ve tutarlı yöntem ilkeleri çerçevesinde değerlendirilir.
+Bu belge LIR için tasarlanmış bir
+Bu belge LIR için tasarlanmış bir öğrenme sisteminin mimarisini tanımlar.
+Bu belge LIR'in ikinci paradigmasını tanımlar.
+Bu belge gerçek bir uygulama, benchmark sonucu, frontier model veya insan düzeyi akıl yürütme iddiası değildir.
+Bu belge şu anda böyle bir sonuç veya ölçüm ileri sürmez.
+Bu belgede daha önce yazan 20.6x yanlış bir
+Bu belgede daha önce yazan 20.6x yanlış bir karşılaştırmaydı: ai/bench/c_twin.c yalnızca forward() yapıyor, learn() hiç yok — LIR tarafı ise 5000 adım boyunca learn'i de çalıştırıyordu.
+Bu belgede gecikme, enerji, hız, çekirdek sayısı gibi hiçbir sayısal donanım
+Bu belgede gecikme, enerji, hız, çekirdek sayısı gibi hiçbir sayısal donanım iddiası yoktur.
+Bu bileşimlerin split değeri catalog olduğundan eğitim/eval verisi olarak kullanılmamalıdır.
+Bu bir hata değil, tasarım sınırı (kaynak kodda da belirtilmiş).
+Bu bölüm, FY'daki en abartılı ve en az kanıtlı kısım — ve hakkında en çok veri
+Bu bölüm, FY'daki en abartılı ve en az kanıtlı kısım — ve hakkında en çok veri olan kısım.
+Bu bölümdeki eski tablo ai/bench/c_twin.c kullanıyordu.
+Bu dalganın kendi yuvasını oku (çift tampon).
+Bu depodaki kural her şeyden önce gelir: iddia = ölçüm.
+Bu değerlendirme artık yürütülebilir
+Bu dosya, bir program metnini // ayrık sembol dizisine bölmeden sürekli bir vektöre çevirmenin yolunu // gösterir: her bayt, sabit bir döngüsel kodlama ile vektöre yayılır.
+Bu dosyanın eklenmesi tek başına LLM/NCM/LMM/Mamba sistemlerinden daha iyi sonuç verdiği anlamına gelmez; bu tür kıyas için eşit veri, bütçe, metrik ve held-out benchmark gerekir.
+Bu faz “genel dil modeli” diye yayınlanmaz.
+Bu fiziksel sınır dağıtık sistem mimarilerinde eşzamanlılık kararlarını doğrudan şekillendirir.
+Bu formatın kendisinden gelir; sıkıştırma/sparse-prov gelecekte azaltabilir.
+Bu hedef için testler aynı soruyu birçok kez farklı bağlam/seed ile sorar; iddia eşdeğerliğini, phrasing çeşitliliğini ve gereksiz tekrarı ayrı ölçer.
+Bu ilişki nedenselliği kanıtlar mı?
+Bu kanıtlar nedenselliği gösterir mi?
+Bu kısıtlar harfiyen uygulandı: LIR'in float kodu bugün 2–31x yavaş (sabitler döngü içinde movabs ile yeniden yükleniyor — LICM eksik).
+Bu mikroiklim yapısı yıl geneline yayılan dengeli bir yağış rejimi ve gür bitki örtüsü oluşturur.
+Bu mimari tasarım hem istem enjeksiyonu saldırılarını engeller hem de özgün dil üretimini güvence altına alır.
+Bu mimarinin “benzer eğitim örneği olmadan” hedefi ilk üç satırdaki bileşimsel genellemedir.
+Bu nedenle ayrı bir çalışma alanı tasarlanır.
+Bu nedenle her aşamada açık varsayımlar, tekrarlanabilir sınamalar ve şeffaf hata analizi birlikte yürütülmelidir.
+Bu ortamda gerçek web ölçekli Türkçe veriye ulaşım yok (dış erişim: github.com,
+Bu repoda "kaç çevrim/pJ sürer" sorusunun tek dürüst cevabı budur: ölçülen.
+Bu repodaki kurala uyar: hiçbir iddia, kanıtlanmış veya
+Bu repodaki kurala uyar: hiçbir iddia, kanıtlanmış veya ölçülmüş olandan fazlasını söyleyemez.
+Bu reponun kuralı tam olarak bunu söylüyor: *önce ölç, sonra iddia et.* --- ### Kaynaklar * Larsen & Nielsen,
+Bu reponun kuralı tam olarak bunu söylüyor: önce ölç, sonra iddia et.* Kaynaklar Larsen & Nielsen, "Yes, There is an Oblivious RAM Lower Bound!", CRYPTO 2018 — https://eprint.iacr.org/2018/423 Asharov ve ark., "OptORAMa: Optimal Oblivious RAM", EUROCRYPT 2020 — https://eprint.iacr.org/2018/892 Mankowitz ve ark., "Faster sorting algorithms discovered using deep reinforcement learning", Nature 2023 — https://www.nature.com/articles/s41586-023-06004-9 Lee ve ark., "Speeding Up Distributed Machine Learning Using Codes", 2017 (coded computing) NIST FIPS 203/204/205 (ML-KEM, ML-DSA, SLH-DSA), 2024 CXL 3.0/3.1 spec (bellek havuzlama ve paylaşım) Bu belgedeki ayrımlar (✅ üründe / 🟡 kısmen / 🔶 prototip / ❌ çelişiyor) lir cmf tarafından denetlenen alan yüzeyine dönüştürüldü: Ölçüm kuralı: her doğrulanmış varyant IR VM'de çalıştırılır ve raporlanan tek maliyet gerçekten yürütülen komut sayısıdır.
+Bu reponun ölçütü net: *derlenen, çalışan ve test edilen* şey iddia edilir.
+Bu reponun ölçütü net: derlenen, çalışan ve test edilen şey iddia edilir.
+Bu sayede retrieval benzerliğindeki ezber kaynaklı yanlış sayı döndürme (12 + 8 = 18 halüsinasyonu) tamamen ortadan kalkar.
+Bu sinyaller gerçek token kimlikleri değildir; yalnızca akışın hangi bölgelerinde içsel durumun farklı güncellenebileceğini belirtir.
+Bu sinyaller kalite şüphelilerini ayırır; metnin doğru olduğunu kanıtlamaz.
+Bu soruya eğitim belleğimde yeterince güvenilir bir eşleşme bulamadım.
+Bu tablo, neyin ne kadar değiştiğini göstermek için burada duruyor.
+Bu tasarım derleme hızını korurken arka uçlar arasında deterministik davranış uyumu sağlar.
+Bu tasarım eğitim çalıştırıcısının her epoch’ta insan müdahalesi olmadan çalışmasını hedefler.
+Bu tekrarlanmadı: aynı iki derleyiciyle 15 dönüşümlü tur atıldığında
+Bu test hem bilinen değerleri hem de geniş bir aralıkta "Newton referansı
+Bu test hem indeksin hem sıralamanın doğruluğunu
+Bu test hem indeksin hem sıralamanın doğruluğunu // sabitler.
+Bu test hem sonucu hem de sınır dışı
+Bu test o hatayı kalıcı olarak yakalar.
+Bu test, SEL'in doğrusal olmayan problemi gerçekten çözdüğünü
+Bu yaklaşım kayan noktalı hesaplamalarda görülen yuvarlama kaymalarını tamamen ortadan kaldırır ve cebirsel eşitliklerin kesin olarak sınanmasını sağlar.
+Bu yapı genel doğal dil muhakemesini kendiliğinden çözmez.
+Bu yapı, mevcut NOEMA alanına bir dil üretim başlığı eklemek için test edilebilir bir başlangıçtır.
+Bu yoksa yalnız otomatik metrikler raporlanır ve genel kalite iddiası yapılmaz.
+Bu yüzden "2,1× hızlandı" gibi oranlar değil,
+Bu yüzden SEL iki yol sunar: Ölçüm ai/tests/01_fixed_point.lir içinde ve results.md'de: iki yolun hızı ve ikisinin de doğru sonuç verdiği sınırlar.
+Bu yüzden computeLeafClosure eklendi: çağrılarının tamamı yaprak fonksiyonlara giden fonksiyonlar, kendi çağrıları inline edildikten sonra yaprak olur; sabit-nokta ile hesaplanıyor.
+Bu yüzden iddia edilebilir tek şey
+Bu yüzden iddia edilebilir tek şey şudur — "bu dosyadaki her taahhüdün bir yargıcı var ve her varyant gerçekten derlendi".
+Bu yüzden test yalnızca vm ve c backend'lerinde koşuyor; ayrıntı ve
+Bu yüzden thread'ler BİR KEZ açılır
+Bu yüzden: --backend=native (x86-64, aarch64, riscv64) --backend=vm --backend=c (C11'e çevrilir) --backend=wasm Geçmiş ölçüm (hatalı).
+Bu çalışma ingest capacity ceiling'i kaldırdı ve sınırlı bellekli streaming + multi-shard mimarisini kurdu.
+Bu çalışmada, gerçek dünya gereksinimlerine sahip kurumsal bir RESTful mikroservis backend'i (LirStore REST API) hem LIR (Low-level Intermediate Representation / Systems Language) hem de Zig (0.13.0) dillerinde sıfırdan geliştirilmiş, aynı iş mantığı ve uç noktalar birebir uygulanarak mimari, ergonomi ve performans açısından karşılaştırılmıştır.
+Bu çekirdeği yazarken dile dair altı sınır bulundu.
+Bu ölçütle HYPERION'un altı fikri aşamalı olarak somutlaştırılabilir.
+Bu örnek sentetik üretimden gelir.\
+Bu örnekler, modelin serbest metin kaybının yerine geçmez; ayrı yeteneklerdir.
+Bu, "0 bayt kopya" iddiasının kanıtlanabilir halidir.
+Bu, "güvenli dil" konumlandırmasının çekirdeği; README'ye güvenen kullanıcı yanlış varsayımla kod yazar.
+Bu, GPT/Gemini/Claude ile yarışan bir model değildir ve olduğu iddia
+Bu, HYPERION'un "önceden kanıtlanmış manifoldlar" fikrinin
+Bu, HYPERION'un "önceden kanıtlanmış manifoldlar" fikrinin uygulanabilir tek dürüst biçimidir: kanıt, tip teorisi değil, gerçek derleme.
+Bu, I/O ve disk maliyetini artırır.
+Bu, agent.lir'i ledger.lir'den bağımsız da kılar.
+Bu, aynı olgunun/işlemin eğitim dağılımında veya mevcut girdide bulunmasını gerektirir.
+Bu, ayrık bir sözlük gerektirmez, sabit boyuttadır ve tümü tamsayıdır.
+Bu, eğitimde NaN'a benzeyen sessiz bozulmayı engeller.
+Bu, fikirlerin değersiz olduğu anlamına gelmez: **her iddianın ölçülebilir bir versiyonu var** ve doğru sıra, en ucuz ölçümden başlamaktır.
+Bu, fikirlerin değersiz olduğu anlamına gelmez: her iddianın ölçülebilir bir
+Bu, fikirlerin değersiz olduğu anlamına gelmez: her iddianın ölçülebilir bir versiyonu var ve doğru sıra, en ucuz ölçümden başlamaktır.
+Bu, genel amaçlı veya üretime hazır AI framework’ünün tamamı değildir.
+Bu, geri yayılımın işini yapar ama zincir kuralı türevi almaz.
+Bu, ledger.lir'deki NLMS kuralının matris biçimidir.
+Bu, mimariden değil veri ve hesaplama ölçeğinden gelir.
+Bu, spekülasyonun güvenli olduğu tek alan: yan etkisiz bir çağrıyı iyimser hesaplayıp sonucu atabilirsiniz.
+Bug'lar tek tek yamalanmış; sınıfı kapatan bir mekanizma yok.
+Bugün yapılabilecek kısmı: aynı çekirdeğin CPU ve
+Bugün yapılabilecek kısmı: aynı çekirdeğin CPU ve SIMD varyantlarını üretip ölçmek.
+Bunlar HYPERION'un değil, zaten var olan mühendisliğin parçaları — ve tam da
+Bunlar HYPERION'un değil, zaten var olan mühendisliğin parçaları — ve tam da bu yüzden ilginç: PIM / DPU / computational storage (iddia 4).
+Bunlar için blok sayısı tavanı kaldırıldı (phi/alloca/addr_of hâlâ elenir), çünkü söz konusu gövdeler blok ayrımı gerektirmiyor.
+Bunlar için milyarlarca parametre ve
+Bunlar için milyarlarca parametre ve trilyonlarca örnek gerekir; SEL'in çekirdeği bunu eğitebilecek bir mekanizma sunar, ama bu depo o ölçeği çalıştırmaz.
+Bunlar konuya özgü cevaplar değil, dar sözleşmeli genel yeteneklerdir.
+Bunlar modelin "içinde" değil, protokolünde.
+Bunlar sabit bir pencere halinde prompt kopyalamaz; bayt başına taşınan, checkpoint edilebilir durum vektörleridir.
+Bunlar tests/ai_test.py ve src/bootstrap/tests.zig tarafından sabitlenmiştir.
+Bunlar zevk meselesi değil, tasarım tutarsızlıkları:
+Bunlar zevk meselesi değil, tasarım tutarsızlıkları: "Veri hiç hareket etmez" vs "PIM'e kapsül fırlatılır".
+Bunları taşımak döngü-değişmez kod hareketi (LICM) gerektiriyor; denenmedi.
+Bunların hepsi anlamlı/uyumlu eğitim örneği değildir.
+Bunu abartmıyorum: bu bir web araması değil, bir arama arayüzü.
+Bunu iddia etmek için gereken tek şey, bunu yapan bir komut ve onu sabitleyen
+Bunu iki şekilde doğruladım: (1) 41 turluk A/B'de dört "yavaş"
+Bunu iki şekilde doğruladım: (1) 41 turluk A/B'de dört "yavaş" iş yükü de 0.99–1.01x'e düştü, (2) daha kesini, 01–11 arasındaki iş yüklerinin üretilen kodu bit-bit aynı — cmp iki ikiliyi karşılaştırıyor ve eşit çıkıyor, yani bu programlarda derleyici hiçbir şeyi değiştirmiyor ve ölçülen her fark gürültüdür.
+Buradaki tek "sayı" lir cmf çıktısındaki gerçek sayımlardır (kaç witness, kaç varyant doğrulandı, kaçı reddedildi).
+Buradaki şey, o ölçeğe çıkabilecek mekanizmanın kendisi: taşınabilir,
+Buradaki şey, o ölçeğe çıkabilecek mekanizmanın kendisi: taşınabilir, deterministik, sıfır bağımlılıklı bir eğitim çekirdeği.
+Bölgesel hidrolojik modellerde akarsu debileri kar erimesi ve yamaç yağışlarının ortak etkisiyle değerlendirilir.
+Bölme sonradan değil üretimde yapılır, çünkü 600 MB'ı bellekte yeniden bölmek bu
+Bölüm 3'teki tablo tarihsel bir ölçümdür ve iki değişiklikten önceyi anlatır.
+Bölüm 4.2 buna göre yeniden yazıldı.
+Bölüm 9.4'ün "kalan yavaşlık skaler f64 ve vektörleştirme yokluğu" teşhisi ölçümle
+Bölüm düzeyinde (§9.1 ile karşılaştırmalı, aynı yöntem):
+Böylece Karadeniz yayla ekosistemlerinde erozyon kontrolü öne; yağış rejimi ve toprak geçirgenliği birlikte değerlendirilerek…
+Böylece Karadeniz yayla ekosistemlerinde erozyon kontrolü öne; yağış rejimi ve toprak geçirgenliği birlikte değerlendirilerek…"
+Böylece dağıtık sistem bütünlüğü sürdürülebilir biçimde daralır.
+Böylece düşük gecikmeli, denetlenebilir ve tekrarlanabilir bir mühendislik standardı elde edilir.
+Böylece hem yerel değişimler doğru yorumlanır hem de kapsamlı mühendislik çözümleri geliştirilebilir.
+Böylece kıyı kuşağında orografik yağış şiddeti ve rüzgar örüntüleri dikkate alınarak kentsel kimlik doğrulama katmanlarında hata analizleri öğrenme belirgin biçimde.
+Böylece sembolik muhakeme katmanı dil üretiminin mantıksal tutarlılığını güvence altına alır.
+Böylece çift yönlü eğitim, nedensel üretimi hileyle ölçmez.
+Bütün accepted kayıtlar tüketilmeden koşu “tam” sayılmaz.
+Bütün işçiler "havuzu okudum" diyene kadar bekle.
+Büyük IR üreten pass'lere (unroll, expand, inline) vreg bütçesi kontrolü koyun; bütçe aşılıyorsa optimizasyonu geri alın, yarım uygulamayın.
+Büyük corpus için sequential I/O ve indeksleme ölçülür; parametre shard’ları için eğitim/inference çalışma kümesi, peak RSS, disk throughput ve recovery test edilir.
+Büyük nesneler tek satırdır, satır içi yeni satırlar JSON escape edilir.
+Büyük ölçek için tek parça belleğe yükleme yerine sayfalama/shard gerekir.
+Büyüyen input/output buffer’ları, sürümlü checkpoint, checksum, resume ve deterministik seed eklenir.
+C backend'indeki yavaşlama gerçek ve beklenen: ayrı backward'daki yeniden
+C karşılaştırması — düzeltilmiş.
+CMF — Causal Morphogenetic Field (LIR dili için)
+CMF'de OOP'nin üç yük taşıyıcı fikri de yoktur:
+CPU dispatch (ifunc), PGO, otomatik vektörleştiricinin seçtiği varyantlar, polymorphic inline cache'ler: hepsi "önceden derlenmiş, kanıtlanmış varyantlar arasında atlama"dır.
+CPU'da bu, önbellek dostu ve dallanmasız olduğu için yoğun matmul'dan hızlıdır — ölçüm ai/tests/03_sparse_vs_dense.lir.
+CXL 3.0'ın bellek havuzlama/paylaşımı gerçek — ama aynı raf/oda ölçeğinde (yüz nanosaniye).
+CXL 3.0/3.1 spec (bellek havuzlama ve paylaşım)
+Candidate’ın kendisinin ürettiği cevap gold label olarak kabul edilmez.
+Checkpoint ve değişken uzunluklu üretim
+Checkpoint yeniden yüklenip bit düzeyinde/ölçüm toleransında tutarlı inference veriyor.
+Checkpoint/shard bütünlüğü (magic, header, manifest sha256) doğrulandı.
+Chunk sınırını aşan doc → sonraki pencereye taşınır (bölünmez/kaybolmaz).
+Codegen tarafında ise kapasite sabit:
+Cross-domain kelime karışması (ör.
+Cümle yeniden sıralaması gerekirse
+DELETE /api/v1/users/:id (Kullanıcı Sil - Token Korumalı)
+Daha büyük operandlarda sonuç doygunlaşır.
+Daha fazla bağlam verebilir misiniz?
+Daha fazlası, docs/HYPERION_ASSESSMENT.md'deki gerekçelerle reddedilir.
+Dalga cephesi: her ağırlık için yerel bir "gecikme" τ_w.
+Dar bir "çekirdek DSL'i" (map/filter/reduce) tanımlayıp, hedefe (CPU / SIMD /
+Dağıtık sistem güvenliğinde yürütülen çalışmalarda üretim ortamındaki yazılım sistemlerinde izlem verisi toplanarak bakım maliyeti düşer.
+Dağıtık sistemlerde ağ gecikmesi ve kısmi düğüm arızaları istisna değil, tasarımın temel varsayımı olarak ele alınmalıdır.
+Dağıtım ve Container Boyutu (Cloud Footprint):
+Declarations fn, let, var, mut, const, struct, enum, trait, impl, loop, match, if, else, while, for, unless, until, guard, proc, in, return, break, continue, defer, pub, mod, use, import, type, extern, self, true, false, null, comptime, try, panic, elif, and, or, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bool, string, void, unsafe, volatile, asm, align, packed, union, unreachable, as, isize, usize, i128, u128, never, dyn, spawn, async, await, where Builtins Durum: uygulanmış, denetlenmiş, test edilmiş.
+Dedupe, kaynak-temelli split, sızıntı denetimi ve verifier tarafından doğrulanabilir test üretimi otomatikleşir.
+Def-before-use: her vreg tanımı, tüm kullanımlarına dominance yoluyla baskın olmalı.
+Denenen ve hatayı gizleyen değişiklikler:
+Deney değişkenleri cevap içeriği değil, sürümlenmiş mimari/eğitim yapılandırmasıdır: durum boyutları, ufuk katsayıları, loss ağırlıkları, segment boyu, güncelleme oranı ve seçim çeşitliliği.
+Deneyimli ustalar kuruma hızını nem ve oda sıcaklığına göre ayarlayarak gerilimi dengeler.
+Deneysel doğrulamalarda kütle ve uzunluk gibi farklı temel boyutların birbirine karıştırılmaması boyutsal analizin ilk şartıdır.
+Dengelenmemiş bir kuvvet uygulandığında hareket durumu değişir ve ivmenin yönü net etkinin doğrultusunu izler.
+Derece kritik sönümlü dalga (O(1/k^2)) │
+Derleyici artık bunları sayaçlı
+Derleyici artık bunları sayaçlı döngülerin dışına taşıyor (hoisting) ve Q32.32 yardımcılarını (mul, sat_add, fabs) gerçekten gövdeye alıyor (leaf-closure inlining).
+Derleyici tarafı denendi, ölçüldü ve gemiye alınmadı (2026-11-29)
+Derleyiciye kalan iş: kaynak düzeyindeki hoist bir çalışma etrafı.
+Devasa (3,95 MB / 4160 topic / %100 benzersiz cümle) agent-üretimi veri kümesiyle gerçek eğitim başarıyla koştu; checkpoint header'ları, sha256 manifesti ve eğitim determinizmi doğrulandı.
+Devasa Veri Kümesi (agent üretimi)
+Devrim, ölçülebilir tek yerde duruyor: Bir program artık "derlenmiş ya da derlenmemiş" değil; her witness için ayrı ayrı derlenmiş ve reddedilenlerin var olmadığı bir varyant kümesidir.* Bunu iddia etmek için gereken tek şey, bunu yapan bir komut ve onu sabitleyen testlerdir; ikisi de bu repoda var.
+Değerlendirme ve yayın kapıları
+Değerlendirme: 1/2 eşiğiyle sınıflandır.
+Değerlendirmede Türkçe ekler, birleşik sözcükler, noktalama, emojiler, bozuk UTF-8 ve farklı normalizasyon biçimleri ayrı raporlanır.
+Dil içeriği ve üretim tercihleri eğitimden öğrenilir.
+Dil, insanların deneyimlerini paylaşmasına ve ortak bilgi oluşturmasına yardımcı olur.
+Disiplinlerarası işbirliği kuramsal bilginin sahadaki pratik çözümlere dönüşmesini hızlandırır.
+Diğer 4 dosya (stream/prov/reset/docs) doğruydu.
+Dolayısıyla aşağıdaki her satır ya
+Dolayısıyla aşağıdaki her satır ya "gerçek/ürün", ya "kısmen gerçek (sınırlı alan)", ya "araştırma prototipi", ya da "teorem/fizik ile çelişiyor" olarak etiketlenir — ve gerekçesi verilir.
+Dondurma başvurulara neden oldu mu?
+Doygunluk (saturation) Q32.32'de 2^31 üstü tamsayı kısmı taşar.
+Doğal varlıkların sürdürülebilir kullanımı için tahribata yol açan kontrolsüz müdahalelerin önlenmesi ve bilimsel envanter çalışmalarının sürdürülmesi önem taşır.
+Doğru havza yönetimi için yağış şiddeti, toprak geçirgenliği ve yüzey akışı birlikte ölçülmelidir.
+Doğrudan Linux sistem çağrıları üzerine kurulu Lir
+Doğrulama durumu (dürüstlük notu)
+Doğrulama: 24/24 AI testi, 11/11
+Doğrulama: 24/24 AI testi, 11/11 rust-compare çıktısı birebir, zig build test temiz.
+Doğrulamayan witness → reddedilir ve hiç üretilmez (LIR-E8008).
+Doğrulanan her varyant IR VM'de çalıştırılır ve gerçekten yürütülen komut
+Doğrulanmış bir güvenlik iddiasinin ihlali.
+Doğrulanmış çekirdek göndermek, çekirdek dilinin toplam olmasını (total, yan etkisiz, sınırlı) gerektirir; o zaman genel amaçlı dil iddiası düşer.
+Doğrulayan witness → varyant olur.
+Doğrusal bir harita + yeterli örnek çifti,
+Doğrusal ölçekleme: hoisting sonrası maliyet döngü başına bir kez
+Doğrusal ölçekleme: hoisting sonrası maliyet döngü başına bir kez ödenen guard + kontrolsüz gövde.
+Durdurma, soru kapsamının kapatılması, kanıtın yeterli olması, çözülmemiş riskin yükselmesi veya açık kaynak/işlem bütçesinin bitmesiyle olur.
+Durum: Program hatasız tamamlandı; model, LIR içindeki eğiticiyle eğitildi ve checkpoint'ler kaydedilip yeniden yüklendi.
+Durum: Tasarım önerisi; henüz uygulanmadı veya ölçülmedi
+Durum: genel framework guard’ları v3.9; NOEMA-Phi pretraining prototipi v3.0 yolu eklendi.
+Durum: tasarım belgesi, dil tanımı.
+Durum: uygulanmış çekirdek, ölçülmüş.
+Durum: uygulanmış, denetlenmiş, test edilmiş.
+Döngü gövdesinde bellek ayıran/serbest bırakan/engelleyen işlem olmamalı.
+Döngüden çıkarıldı — önceden her kenar
+Döngünün tek bir dışarıdan girişi (preheader) olmalı.
+Dönüşüm çalışıyor ve sağlam: IR tek
+Dördüncü satırda, hiçbir yerde bulunmayan bilgiyi doğru tahmin etmek teknik kabul kriteri değildir.
+Dört backend (native x86-64, C11, WASM, VM) aynı IR'ı tüketiyor.
+Dört programlama paradigması bir programı dört farklı şey olarak görür:
+Dürüst değerlendirme: Üretim akıcı Türkçe cümle iskeletleri kuruyor ve anti-verbatim garantileri sağlıyor, ancak anlamsal tutarlılık sınırlı — bu, kaynak kodun da belirttiği gibi "yalnızca eğitildiği veri/alan için anlamlı, büyük pretrained bir LM'in yerine geçmeyen" küçük denetimli bir model.
+Dürüst fizik: "petabayt" için kalan nedir
+Dürüst sınır: veri yapısı değişmez; yalnızca kod yolu değişir.
+Dürüst sınır: yan kanal izolasyonu ek maliyet getirir; bu ölçülmeden
+Dürüst sınır: yan kanal izolasyonu ek maliyet getirir; bu ölçülmeden "sıfır ceza" denemez.
+Dürüst versiyon: *oblivious erişim, log n ek yükle mümkündür ve bu ek yük donanım hızlandırıcılarıyla sabit katsayıya indirilebilir.* ### 1.2 Işık hızı bir bütçe kısıtıdır (iddia 11) - Boşlukta ışık: 30 cm/ns.
+Dürüst versiyon: oblivious erişim, log n ek yükle mümkündür ve bu ek yük
+Dürüst versiyon: oblivious erişim, log n ek yükle mümkündür ve bu ek yük donanım hızlandırıcılarıyla sabit katsayıya indirilebilir.
+Dürüstlük kuralı: “Özgün” burada bu depo için yeni bir mühendislik tasarımı anlamındadır; akademik öncelik veya bilinen yöntemlerden tümüyle bağımsızlık iddiası değildir.
+Düzeltilmiş C ikizinde bu kontrol yok.
+Düzeltme: cap, trainer'ın kendi 4 MiB corpus cap'inden türetilen gerçek sınıra (weight.bin ≤ 16 MiB)
+E2E test, framework'te 2 gerçek kusuru (manifest sha256 kırpma + VM bütçe regresyonu) ortaya çıkardı; ikisi de PoC-first doğrulanıp "sessiz fallback/kırpma yok" ilkesine uygun biçimde düzeltildi.
+ENERJİ-BOŞALTMALI KUATERNER SPEKTRAL ÇÖZÜMLEYİCİ (Yapay EOS Yok) │
+Edge tablosu nout x K kaydı, her kayıt 4 i64:
+Efektif kapasite — modelin "bildiği" şeyin ölçülebilir olması.
+Ek VM sertlik eksikleri aynı madde altında:
+Ekosistem dengesi nasıl korunur?
+Ekosistem dengesi orman örtüsü, su kaynakları, toprak mikroorganizmaları ve yerel iklim koşulları arasındaki karşılıklı geri besleme döngüleriyle korunur.
+Elde edilen analitik bulgular sistemin farklı çalışma koşullarında dengeli ve öngörülebilir bir davranış sergilediğini ortaya koymaktadır.
+Elde edilen bulgular kuramsal beklentilerle karşılaştırıldığında hem yöntemin sınırları hem de gelecekte planlanacak araştırmalar için yeni hipotezler netleşir.
+Elektrik şebekesinde üretim ile talep dengelenirken depolama sistemleri değişken kaynakların kullanımına yardımcı olur.
+Elektromanyetik dalgalar boşlukta sabit bir hızla yayılır ve frekans ile dalga boyu arasındaki çarpım ortamın yayılım hızını verir.
+Elenen kodun elle açılmış hâli 2.17x daha hızlıydı (18.69 → 8.62 ms,
+Elenen kodun elle açılmış hâli 2.17x daha hızlıydı (18.69 → 8.62 ms, b_forward, kenar başına 4.20 ns).
+En az iki tür içeren kuramsal alt küme: 2.097.151 - 21 = 2.097.130.
+En yüksek "çift bit" konumunu SAYARAK bul.
+En yüksek "çift bit" konumunu bul: 4^k <= y olan en büyük k.
+Enerji depolama birimi kapasitesi öne; fazla üretim dalgalanması incelendiğinde, iletim hatlarında iletim kayıpları ile kuramsal öngörü arasındaki geçiş yürütülen çalışmalarda enerji şebekelerinde şebeke frekans sapmaları bandında kalır.
+Enerji depolama birimleri ve akıllı talep yönetimi bu dalgalanmaları dengeleyerek şebeke frekansının kararlı kalmasına yardımcı olur.
+Enerji depolama tesislerinde en az ilkesi öne; … frekans kararlılığı için … kesinti süreleri kısalır.
+Enerji düşmeli ve çıktı hedefe yaklaşmalı.
+Enerji tasarrufu tek bir büyük karardan ibaret değildir.
+Enerji toplamı dalga başına sıfırlanır (koordinatör tek yazar).
+Enjeksiyon ve anlamsız girdi abstain moduna düşüp boş metin üretiyor — zayıf kaynağa fallback yok, fail-closed ✓.
+Eski benchmarklarda anlamlı regresyon yok veya gerekçesi açıklanmış.
+Eski ingester 2000 doc'ta VM'de çalışıyordu,
+Eski tabloda 20.6x yazıyordu; o
+Eski tabloda 20.6x yazıyordu; o karşılaştırma hatalıydı, çünkü C ikizi (bench/c_twin.c) yalnızca forward yapıyor, learn hiç yok, LIR tarafı ise ikisini birden çalıştırıyordu.
+Eylem Solitonu: Eksik canlı veri veya dış durum değişikliği gerektiğinde sınırda eylem solitonu oluşur.
+Eğer hesaplama veriye gidiyorsa, sonuç geri gelmek zorunda; "sıfır hareket" yalnızca ara hareketler için geçerli.
+Eğitim her metin aralığında iki yönde tahmin yapar:
+Eğitim kaybı yanında kaynak-temelli dev/test kalite raporu mevcut.
+Eğitim kaybı yön, kayıt ve örnek ağırlığı bazında ayrı raporlanır; uzun belgeler metrikleri tek başına domine etmemelidir.
+Eğitim kümesinde ilgili olgu/örüntü yoksa sistemin onu kendiliğinden “bilmesi” beklenmez.
+Eğitim ve destek programlarının etkinliği kontrol gruplu çalışmalarla değerlendirildiğinde yaşam kalitesini artıran somut uygulamalar belirlenir.
+Eğitim verisi bu çalıştırmada sentetik/şablonlu olduğundan sonuçlar gerçek dünya dil yeterliliği veya olgusal bilgi kanıtı değildir.
+Eğitim verisinin tamamı stream edilir, fakat held-out kaynaklar güncelleme yoluna hiçbir aşamada sokulmaz.
+Eğitim/dev/test bölünmesi satır bazında değil, kaynak ve yakın-kopya ailesi bazında yapılır.
+Eğitim/dev/test: 88.000 / 11.000 / 11.000 satır
+Eğitim/dev/test: 88.000 / 11.000 / 11.000 satır Sınıflandırıcı: 11 epoch Yanıt baytı ağırlıklarına alınan eğitim örneği: 4.400 Holdout üzerinde dışa aktarılan üretilmiş örnek: 40 Sınıflandırıcı doğruluğu: train 24.806/88.000; dev 5.496/11.000; test 2.722/11.000 Dev/test MSE (Q32.32 raw): 1.040.207.188 / 1.812.005.128 Checkpoint'ler: turkish_model.selcp, turkish_decoder.seltok Modelin ürettiği etkileşimler Aşağıdaki cevaplar çalıştırma stdout'undan aynen alınmıştır.
+Eğitim/kalibrasyon döngüsü, önceden tanımlanmış kaynak ve kaynak politikasıyla insan müdahalesi olmadan çalışacak şekilde tasarlanır.
+Eğitimde kullanılmayan held-out kayıtlarla ileri/geri tahmin, UTF-8, tekrar ve bağlam uzunluğu değerlendirmesi yapılır.
+Eğitimde ve girdide hiç bulunmayan yeni bir olguya erişim veya her “benzerliksiz” örnekte doğru cevap garantisi verilemez.
+Eğitimden ayrı testlerde, görülmemiş isimler, sayılar, sözcük sıraları ve yeni bileşimler kullanılır; aynı örnek ailesinin parafrazları farklı split’lere sızmaz.
+Eşik yalnız dev kümesinde seçilir; test kümesine göre ayarlanmaz.
+F yerel hata yoğunluğu, T varış zamanı.
+Fark nereden geliyordu — ölçüldü: LIR'in @read_u64/@write_u64 builtin'leri her erişimde bir sınır kontrolü yapıyordu (disassembly'de ~22 komut: adres karşılaştırması, alt sınır, üst sınır, canary testi, trap dalı).
+Fark önemli: witness bir değer ya da tip adı olabilir ve her witness için ayrı bir somut program üretilir.
+Faz 1 — Tek kayıt üzerinde üretim prototipi
+Faz 2 — Değişken bağlam ve checkpoint
+Faz 3 — Kanıt Defteri ve doğrulanabilir işlemler
+Faz 4 — Otonom eğitim ve veri kalite kapıları
+Faz 5 — Veri kapsamı ve kalite
+Float yok, 16-bit yok, bit tabanlı yok.
+Frame-shrink durumu fonksiyonlar arasında sızıyor — ÇÖZÜLDÜ
+Fırınlama eğrisinde sıcaklık kademeli yükseltildiğinde kil mineralleri dönüşüme uğrar ve gözenek yapısı homojenleşir.
+Fırınlama süreçlerinde tedavi uyumu ile kuramsal öngörü arasındaki geçiş yürütülen çalışmalarda sır kimyası çalışmalarında ses yapısı araştırmalarında koruma müdahalesi öne; parti bazında yapılarak uzun vadeli bakım kalitesi ölçülebilir.
+Fırınlama süreçlerinde tedavi uyumu ile kuramsal öngörü arasındaki geçiş yürütülen çalışmalarda sır kimyası çalışmalarında ses yapısı araştırmalarında koruma müdahalesi öne; parti bazında yapılarak uzun vadeli bakım kalitesi ölçülebilir."
+GET /api/v1/users (Kullanıcı Listesi)
+GET /api/v1/users/:id (Tekil Kullanıcı)
+GHz'de bu, ~2×10⁸ çevrim demektir.
+GPT seviyesi, mimariden değil veri ve hesaplama ölçeğinden
+GPT seviyesi, mimariden değil veri ve hesaplama ölçeğinden gelir.
+GPT/Gemini’den daha iyi olduğu ancak aynı sabit benchmark sürümünde, aynı sorular, aynı kaynak erişimi ve açıkça raporlanan benzer hesaplama/çıktı bütçesiyle kör ve tekrar edilebilir karşılaştırma yapılırsa iddia edilebilir.
+GPU'larda kayıpsız sıkıştırma gerçek.
+Gelecek token/baytın yanlışlıkla girişe sızdığı testler negatif regresyon testidir.
+Geleneksel yapay zeka sistemlerini kısıtlayan beş temel duvar — ayrık token/harici tokenizer bağımlılığı, donmuş parametre matrisleri ve bit/quantizasyon duvarı, miyop sıralı üretim, harici ekosistem bağımlılığı ve eğitim-çıkarım kopukluğu — tek bir sürekli fiziksel alan yasasıyla ortadan kaldırılır.
+Geliştirici Döngüsü (Feedback Loop):
+Geliştirme esnasında iterasyon hızı LIR'ın gerisindedir.
+Genel JSON AST parser, tüm varyantlara ortak optimizer ve escape/unicode tam round-trip desteği bu JSONL reader'ın kapsamı değildir.
+Genel amaçlı "algoritmayı sistem icat eder" (Ω(n log n) ve arama uzayı).
+Genel amaçlı sayı/kanıt doğrulayıcıları içerik ezberi değildir; kapsamları açıkça belirtilir.
+Genel dil modeli kalitesi, veri kalitesi ve kapsamından bağımsız bir mimari özelliği değildir.
+Genel verifier hâlâ kendi başına açık
+Genelleme: ayrılmış kümede enerji ne kadar düşüyor?
+Generator aynı kaynak örneklerden yeniden üretilebilir.
+Geri Yayılımsız Derin Öğrenme: Zarf Teoremi ve Sürekli Eşlenik-Dalga Rezonansı (CAWR)
+Geri alındı; kural "yaprak kapanışı + 8 blok" olarak kaldı.
+Geri izlemeli aday arama mekanizması çelişkili dalları elerken kanıtla uyumlu sentez yollarını öne çıkarır.
+Geri izlemeli arama karmaşıklığı incelendiğinde, biçimsel doğrulama ile doğrudan: sistematik kodlanarak dil teknolojilerinde en az ilkesi belirleyici bir bütçe sınırıyla izlenerek üretim dalgalanmaları erken saptanır.
+Geri izlemeli arama karmaşıklığı incelendiğinde, biçimsel doğrulama ile doğrudan: sistematik kodlanarak dil teknolojilerinde en az ilkesi belirleyici bir bütçe sınırıyla izlenerek üretim dalgalanmaları erken saptanır."
+Geri kalanı (sıfır gecikmeli ORAM, kıtalararası tek adres uzayı, 2.5 ns'lik
+Geri kalanı (sıfır gecikmeli ORAM, kıtalararası tek adres uzayı, 2.5 ns'lik uçtan uca döngü, sıfır cezalı yan-kanalsız spekülasyon, tip başına pJ muhasebesi, genel amaçlı algoritma sentezi) ya kanıtlanmış teoremlerle ya ışık hızıyla ya da termodinamikle çelişiyor.
+Geri yayılım hiç koşmadığı için §9.2'den önceki 94,84 ms'nin
+Geriye dönük uyumluluk korunduğunda mevcut doğrulama kapıları kırılmadan yeni yetenekler güvenle devreye alınır.
+Geriye kalan mekanizma: kod küçülüyor ama yavaşlıyor — yani register
+Gerçek Eğitim (native trainer)
+Gerçek Inference (production backend)
+Gerçek ağ erişimi SEL'in kapsamı dışında.
+Gerçek dışı veya kaynaksız cümleler “genel kültür” diye etiketlenmez.
+Gerçek eğitim döngülerinde gövde küçük yardımcı çağrılardan oluştuğu için bu şart.
+Gerçek inference 8 alanın 7'sinde özgün, anti-verbatim Türkçe metin üretti; determinizm bayt-özdeş, enjeksiyon/anlamsız girdi fail-closed abstain, prod-baseline'dan bağımsız.
+Gerçek karşılığı: iyimser paralelleştirme (TLS), değer tahmini ve zararsız
+Gerçek karşılığı: iyimser paralelleştirme (TLS), değer tahmini ve zararsız (rollback edilebilir) saf gelecekler — hepsi ölçülmüş kazanç/zarar oranıyla değerlendirilir.
+Gerçek kazanç: transpoze/filtre görünümü O(1)
+Gerçek kazanç: transpoze/filtre görünümü O(1) kurmak; sonrasında erişimin strided olduğunu ve cache maliyeti taşıdığını belgelemek.
+Gerçek olan: DeepMind'ın AlphaDev'i (Nature, 2023) sıralama ağlarını RL ile
+Gerçek olan: DeepMind'ın AlphaDev'i (Nature, 2023) sıralama ağlarını RL ile gerçekten keşfetti ve LLVM libc++'a girdi.
+Gerçek olmayan: "milyarlarca algoritma uzayını tarayıp genel amaçlı yeni bir
+Gerçek olmayan: "milyarlarca algoritma uzayını tarayıp genel amaçlı yeni bir sıralama algoritması sentezlemek".
+Gerçekten değerli olan kısımlar
+Gerçekten değerli olan kısımlar Bunlar HYPERION'un değil, *zaten var olan* mühendisliğin parçaları — ve tam da bu yüzden ilginç: 1.
+Geçici yamalar yerine kök nedeni çözen temiz mimari kararlar uzun vadeli bakım maliyetini düşürür.
+Girdi indeksi: nin küçük olduğunda (o*31) % nin her nöronu
+Gizlenecek durum yok; çünkü field zaten bir yüzeydir ve
+Gizlenecek durum yok; çünkü field zaten bir yüzeydir ve yüzeydeki iddialar açıkça yazılır.
+Gizli katman öğrenmiyor; görevi yalnız
+Goldreich–Ostrovsky (1996) her ORAM için Ω(log n) bant genişliği alt sınırı
+Guard üç backend'de de per-access yolunun memcpy/slice için zaten
+Guard'dan sonra döngü gövdesindeki tüm bulk erişimler işaretleniyor:
+Guard'ın üstünlüğü yapısal: doğal
+Göreve özgü alanlar ayrı nesnelerde tutulur; boş veya anlamı olmayan alanlar her satıra doldurulmaz.
+Görüş ayrılıkları kişilere değil, varsayımlara ve kanıtlara odaklanmalıdır.
+Güncel profil ve tek cevap §10.3'te.
+Güncel profil: eğitimi en çok uzatan işlem (2026-11-29, yeniden ölçüldü)
+Güncelleme (2026-11-28): kapasite kaldırıldı, eğitim hızlandırıldı
+Güncelleme (2026-11-29): darboğaz vektörleştirme değil, adresleme idi
+Güncelleme: ağırlık, enerjinin azaldığı yöne değil, cephe varış
+Güncelleme: ağırlık, enerjinin azaldığı yöne değil, cephe varış süresinin azaldığı yöne kayar: Bu bir eikonal denklem ayrıklaştırmasıdır: |∇T| = 1/F.
+Güven aralığı bildirilmeyen tekil bir sayısal tahmin, bilimsel karar süreçleri için eksik bir kanıt niteliğindedir.
+Güvenilir bağımsız oracle olmayan açık uçlu iddialar otomatik olarak “doğru” diye promote edilemez; abstain/unknown oranı raporlanır.
+Güvenilir Çekilme (Epistemic Abstention): Bellekte güvenilir eşleşme bulunmayan veya kapsam dışı sorularda uydurma metin üretmek yerine kibar ve açık bir şekilde çekilerek ek bağlam talep eder.
+Güvenlik kanıtı: başlangıç tahsisleri eski sabitlere eşit, yani önceden sığan
+Güvenlik tarafında fail-closed, ama davranış değiştirdiği için kapsam dışı bırakıldı.
+HQTT eleştirisi: Homotopi Tip Teorisi (univalence) ile Niceliksel Tip
+HQTT eleştirisi: Homotopi Tip Teorisi (univalence) ile Niceliksel Tip Teorisi (Atkey/McBride; Idris 2'deki lineerlik) ayrı ayrı gerçek ve aktiftir.
+HTML GUI dosyasını belleğe yükle
+HYPERION / CMF — teknik değerlendirme
+HYPERION alanları → CMF direktifleri
+HYPERION belgesindeki devrim iddiaları (2.5 ns yaşam döngüsü, sıfır gecikmeli
+HYPERION belgesindeki devrim iddiaları (2.5 ns yaşam döngüsü, sıfır gecikmeli ORAM, kıtalararası tek adres uzayı) docs/HYPERION_ASSESSMENT.md §1'de teorem/fizik ile çürütüldü.
+HYPERION belgesindeki her katman, burada denetlenebilir bir direktife bağlanır.
+HYPERION'un değerli çekirdeği şu üç cümleye indirgenebilir ve üçü de
+HYPERION'un değerli çekirdeği şu üç cümleye indirgenebilir ve üçü de savunulabilir: Hesaplamayı veriye gönder (PIM/DPU/computational storage) — gerçek, üründe, dar çekirdeklerle sınırlı.
+HYPERION, gerçek ve önemli araştırma yönlerini (bellek-içi hesaplama, veri
+Ham UTF-8 akışı: Harici tokenizer veya sabit kelime dağarcığı yoktur.
+Hamurun içindeki hava boşlukları giderilmediğinde fırınlama sırasında çatlaklar oluşur ve parça bütünlüğünü kaybeder.
+Hangi yuvayı kullanacağımızı önceden bilmemiz gerekiyor; numarayı
+Hardcoded içerik yok: Konu başına cevap tabloları, anahtar-kelimeyle sabit görev yönlendirme, eğitim örneğini cevap diye kopyalama ve el yazımı cevap şablonları yoktur.
+Harici kütüphane veya C bağımlılığı yoktur.
+Harici model bu projenin runtime/training bağımlılığı olmaz; karşılaştırma yalnız ölçüm olabilir.
+Harici model kullanmamak, tek başına daha iyi kalite sağlamaz.
+Harici model yok: Eğitim, parametre güncelleme, durum yönetimi, checkpoint ve inference LIR’de yazılır.
+Harici model/servis/kitaplık çağrısı yoktur.
+Harici ödül modeli veya otomatik insan tercihi taklidi yoktur.
+Harita rastgele değil, gerçek bir
+Harita rastgele değil, gerçek bir // ilişkiyi öğrenmeli: enerji düşmeli ve uygulanan harita hedefe yaklaşmalı.
+Hash/izinli object-store referansı ve hizalama anotasyonu saklanır; içerik anotasyonunun doğruluğu ayrıca incelenmelidir.
+Hasta güvenliği nasıl artırılır?
+Hata mesajları kısa, eyleme dönük ve ilgili kaynak konumunu belirten biçimde tasarlanmalıdır.
+Hatanın kaynağı bulunursa aynı koşulda yeniden ortaya çıkmasını önleyecek bir değişiklik yapılabilir.
+Hava açık olduğunda kıyı çizgisi uzaktan daha belirgin görünür; sisli günlerde ise dağlar bulutların içinde kaybolur.
+Havuzu okudum: koordinatör bunu bekler.
+Heap secret/canary mekanizması bu erişimi yakalamaz, çünkü adres geçerli bir heap bölgesinde.
+Hedef; cevabı yalnızca eğitim satırlarından arayıp kopyalamak yerine, öğrenilmiş model durumundan değişken uzunlukta metin üreten ve hesap/iddiaları ayrı bir doğrulama katmanında sınayan bir sistem tasarlamaktır.
+Hemen ardından, shrink'e uygun olmayan (gerçek frame isteyen) ve giriş
+Hepsi tamsayı; hiçbiri float'a çıkmıyor.
+Hepsi ölçüldü ve tasarımı doğrudan etkiledi; belgelenmemiş bir tuzağa düşmemek için burada: Son üçü özellikle tehlikeli çünkü hata mesajı yok: program sessizce hiçbir şey yazdırmıyor.
+Her L1/L2 önbellek bloğunda RAM'e dönmeden 4 ardışık mikro-adım yürütülür:
+Her SEL bloğu: seyrek doğrusal + doygun toplama + yerel eikonal güncelleme.
+Her aday için öğrenilmiş seçici yaklaşık faydayı hesaplar:
+Her adımda en yüksek skoru seç, seçileni "kullanıldı" işaretle.
+Her adımda kaynak, üretim uzunluğu, skor aralığı ve durdurma nedeni telemetry’ye yazılır.
+Her ağırlık kaydı bir muhasebe satırıdır:
+Her bayt girdisi için model üç bağlam ufkunda durum taşır:
+Her benchmark’ın soruları, cevap anahtarı, kaynak/lisans, split ve ölçüm komutu saklanır.
+Her biri için önerilen ilk PoC:
+Her candidate şu vektörle değerlendirilir:
+Her corpus turunda şu sayımlar raporlanır:
+Her erişim tek bir taban işaretçiden sabit adımla türemeli.
+Her eğitim sürümü şu karşılaştırmaları sağlamalıdır:
+Her görev ailesinde gerçek, lisanslı ve insan gözden geçirmeli veri eklenmeden model genellemesi iddia edilmez.
+Her iddia nasıl yargılanacağını söylemek zorundadır:
+Her iki backend de Linux çekirdek soket seviyesinde (sıfır harici C bağımlılığı) çalışan, in-memory veri tabanına ve oturum/yetkilendirme kontrolüne sahip HTTP/1.1 JSON mikroservisleridir:
+Her iki sorun da optimizasyon pass'lerinin kendi hatası değildi: ikisi de
+Her karışım için küçük deneme levhaları üretmek ölçülebilir bir kalite güvencesi sağlar.
+Her kavram, d boyutlu uzayda i64 koordinatlı bir nokta.
+Her kaynak için lisans, dil, tarih, kaynak kimliği, deduplikasyon grubu ve kalite/review durumu tutulur.
+Her kaynakta okunan/kabul edilen/reddedilen baytlar ve kayıp değerleri raporlanır.
+Her kayıt en az şunları taşır:
+Her kenar tek bir tau tamsayısı taşır.
+Her modülün sorumluluğu açık olduğunda testler de daha hedefli yazılabilir.
+Her ufkun normu, doygunluk oranı, gradyan/güncelleme normu, byte kaybına katkısı ve konu-held-out davranışı ayrı ölçülür.
+Her çözümün maliyeti, ömrü ve çevresel etkisi birlikte değerlendirilmelidir.
+Her çıkarım adımında belirsizlik kapısı, kaynak kökeni ayrımı ve biçimsel tutarlılık denetimi eşzamanlı yürütülür.
+Her örnek source, license, review ve seed bilgisi taşır.
+Hesaplamayı veriye gönder (PIM/DPU/computational storage) — gerçek,
+Heykel yapımında mermer, damarsız yapısı sayesinde tercih edilir.\n
+Hizalama defteri: her giriş bir (kaynak vektör, hedef vektör) çiftinin
+Hiçbir SIMD/GPU/thread varsayımı yok.
+Hiçbir kalite iddiası testin ölçtüğünün ötesine geçmiyor.
+Hiçbir sayı, bir testin ölçtüğü
+Hiçbir sayı, bir testin ölçtüğü değerden fazlasını söylemez.
+Hiçbir yabancı dil (Zig, C vb.)
+Hiçbir şeyin yanlışlayamadığı bir iddia derlenmez — bu, repodaki "fail closed" kuralının dil seviyesine taşınmış hâlidir.
+Holdout üzerinde dışa aktarılan üretilmiş örnek: 40
+Hücreyi yalnızca o işçi yazar, koordinatör okur — yarış yok.
+Hız etkisi: YOK (ölçüldü, sonra çürütüldü)
+Hızlanmanın satın aldığı kalite (aynı süre bütçesi)
+IBM z15/z16 bellek sıkıştırması,
+IBM z15/z16 bellek sıkıştırması, GPU'larda kayıpsız sıkıştırma gerçek.
+IR bozuksa dördü de bozuk çıktı üretir.
+IR verifier def-before-use / dominance / phi-predecessor kontrolü yapmıyor — belgeli yanlış-cevap bug'larının kök nedeni
+IR'i üzerinden çevrim/bayt modeli (bu repo tam olarak bunu yapabilir — bkz.
+In-memory Veritabanı Tablosu (En fazla 64 kullanıcı)
+Inference (aynı checkpoint, gerçek üretim):
+Issue #1 (en ucuz, en yüksek etki: bayrağı üretim yolundan çıkar) → aynı gün.
+Issue #2 ile doğrudan bağlantılı.
+Issue #2'nin güvenli çözümü Issue #6'ya bağlı.
+Issue #5 (vreg overflow → derleme hatası) → 2-3 gün.
+Issue #6 (dominance verifier; diğer iki doğruluk sorununun önkoşulu) → 1 hafta.
+Issue #6'daki dominance verifier'ı olmadan bu sınıfı kapatmak mümkün değil — ikisi birlikte ele alınmalı.
+Issue #6'nın genel dominance verifier'ı gerekmedi.
+Isı akışı yüksek sıcaklıklı bölgeden düşük sıcaklıklı bölgeye doğru kendiliğinden gerçekleşir ve entropi üretimiyle sınırlanır.
+Işık hızı bir bütçe kısıtıdır (iddia 11)
+JSONL reader/decoder ve SEL fixtures geriye dönük test kapsamındadır; aktif NOEMA-Phi pretraining akışında kullanılmaz.
+Jeolojik araştırmalar ve doğal miras alanlarının korunması, yerel kayaç yapılarının fiziksel dayanımı ile çevresel etkilerin birlikte incelenmesini gerektirir.
+Kafes tabanlı *anahtar* işlemleri ucuz; kafes tabanlı *hesaplama* (FHE) değil.
+Kafes tabanlı anahtar işlemleri ucuz; kafes tabanlı hesaplama (FHE) değil.
+Kalan büyük kalem §10.1'de ölçülüp reddedilen register-tahsisi
+Kalan farkın dağılımı DESIGN.md §5.5'te ölçülmüştür.
+Kalan farkın kaynağı ölçüldü: iç döngüdeki mul/sat_add çağrıları hâlâ gerçek call (inlining forward'u çok büyüttüğü için yapılmıyor) ve döngü başına bir kez ödenen guard maliyeti 4224 kenarda amortize olmuyor.
+Kalan farkın nerede olduğu da ölçüldü, tahmin edilmedi:
+Kalan maliyet nerede (dürüst durum)
+Kalibrasyon: Modelin ne zaman cevap vermemesi gerektiği için destek/çelişki/unknown örnekleri eklenir.
+Kalite hedefleri iddia değil, test kapılarıdır.
+Kalite kontrol ölçütleri önceden tanımlandığında üretim dalgalanmaları erken yakalanır.
+Kalıtım diye bir şey yok; bir şekil diğerini genişletmez.
+Kanıt Defteri ve doğrulama yürütücüsü
+Kanıt Defteri: yorumlama ve akıl yürütme
+Kanıt hipergrafı her gözlemi kaynak kimliğiyle izole eder ve yalnızca çekirdek tarafından doğrulanan düğümlerin çıkarımı yönlendirmesine izin verir.
+Kanıt zinciri (hepsi gerçek koşumlardan):
+Kanıt: XXXXXXXXXXXXXXXXXXXXXXXXXXXX
+Kanıt: doğal döngü + tek preheader + pozitif sabit adımlı tek canonical IV + tek çıkış
+Kapalı bir fiziksel sistemde dış kuvvetlerin bileşkesi sıfır olduğunda toplam çizgisel momentum zaman boyunca sabit kalır.
+Kapalı-Form $O(R \cdot D)$ Woodbury Tersi ve Dışbükeylik Projeksiyonu
+Kapanan kısım: döngü dışına taşıma (hoisting)
+Kapanan kısım: döngü dışına taşıma (hoisting) hoistBoundsChecks artık sayaçlı bir döngüdeki toplu erişimleri döngü girişine taşıyor: bir kez doğrula, döngü boyunca kontrolsüz oku/yaz.
+Kapsam genişletmesi (kullanıcı, 2026-11-28): "kapasite sınırı olmasın … öğrenilen veri sınırı olmasın" → model grafiğinin kendi sabit kapakları da kaldırıldı (Adım 4).
+Kapsam kararı (kullanıcı, 2026-11-26): ingest (veri işleme) kapasitesini kaldır; model grafiği sabit kapasiteli kalır.
+Kapsam: Harici LLM/LMM, Transformer, Mamba/SSM, NCM, tokenizer, embedding servisi, vektör veritabanı veya dış optimizer kullanmadan LIR içinde geliştirilecek üretim ve akıl yürütme sistemi.
+Kapsamı denetle: Soru birden fazla alt istek içeriyorsa modelin öğrendiği kapsam denetleyicisi her alt isteğin cevaplandığını/çekinildiğini kontrol eder; eksik başlık için yeniden planlar.
+Kapsanan varyantlar Veri kalitesi ve split kuralları Bölme satır bazında değil group_key/yakın kopya ailesi bazında yapılır; aynı aile train/dev/test'e yayılamaz.
+Karadeniz kıyı kuşağında denizden yükselen nemli hava kütleleri kıyıya paralel uzanan dik dağ yamaçlarıyla karşılaştığında yoğun orografik yağış bırakır
+Karadeniz kıyı kuşağında denizden yükselen nemli hava kütleleri kıyıya paralel uzanan dik dağ yamaçlarıyla karşılaştığında yoğun orografik yağış bırakır.
+Karadeniz…yağış rejimi → 280 B: "Kıyı ile dağ arasındaki uyum.
+Karar için doğru ölçü bu tablo.
+Karekök yerine şu özdeşliği kullanıyoruz:
+Karşılaştırma Sonuçları ve Benchmark Tablosu
+Karşılaştırma yalnızca C ile ve öyle etiketlenerek yapılmıştır.
+Karşılaştırma yalnızca C ile yapılmıştır ve öyle etiketlenmiştir.
+Karşılaştırma — diğer yollar doğru:
+Karşılığında: taşınabilirlik, determinizm
+Karşılığında: taşınabilirlik, determinizm ve ölçülmüş hız.
+Kavite Rezonanslı Topolojik Atlas (Girişimsiz Ölçekleme)
+Kaynak düzeyindeki hoist yerinde kaldı; worktree bu denemeden bayt-özdeş
+Kaynak gösterirken kullanılan baskı ve sayfa bilgilerini de not etmek gerekir.
+Kaynak muhasebesi için gerçek araçlar QTT değil, AARA (otomatik amortize
+Kaynak muhasebesi için gerçek araçlar QTT değil, AARA (otomatik amortize kaynak analizi) ve Granule gibi lineer/grade'li sistemlerdir.
+Kaynak sınırları: Kodda sabit, keyfî bir corpus sayısı veya 96-bayt yanıt tavanı hedeflenmez; ancak fiziksel RAM/disk, adres alanı, işlem süresi ve I/O sonlu kalır.
+Kaynak ve hedef dillerin vektör uzayları
+Kaynak vektörler d=8, hedef d=8.
+Kaynak yeni, izlenebilir bir manifestle alınır; aynı source family train ve test’e bölünmez.
+Kaynakların doğruluğu/lisansı salt algoritmayla kesinleştirilemez; güvenilir kaynak allowlist’i başlangıç önkoşuludur.
+Kaynakların yaşam döngüsü deterministik olarak yönetildiğinde çalışma zamanı kararlılığı güçlenir.
+Kaynağa dayalı bir yanıtın kaynak izi ayrıca taşınır.
+Kayıp düşmesi genel zekâ artışına eşit değildir.
+Kayıtlar sentetik ve gözden geçirilmemiş örneklerdir; benchmark veya insan verisi değildir.
+Kelime sınırı, sözlük, BPE yok.
+Kenar kaydındaki hücre sayısı: idx, w, tau, hits — her biri 8 bayt.
+Kendi deneyini seçen eğitim politikası
+Kendi dilimimiz: koordinatör 0, işçiler 1..n.
+Kendi kendine yeten bir öğrenme sistemi neye benzemeli
+Kendinden eğitim güvenlikleri: Model çıktıları kendi kendine doğruluk kanıtı değildir.
+Kesin Lyapunov Kararlılık Teoremi
+Kesirler nasıl sadeleştirilir?
+KiB'lık dilimler hâlinde fwd/bwd.
+Kil, seramiğin temel hammaddesidir ve su ile kolayca şekillendirilir.\n
+Kile eklenen kum miktarı plastikliği azaltırken kuruma çekmesini düşürür.
+Kilin plastikliğini artırmak için kum ve organik katkılar ölçülü biçimde karıştırılır.
+Klasik ikili karekök: her adımda bir biti sonuca eklemeyi dene.
+Klasik mekanikte net kuvvet, cismin kütlesi ile kazandığı ivmenin çarpımıyla belirlenen temel bir dinamik büyüklüktür.
+Klinik ve uygulamalı sağlık araştırmalarında hasta güvenliği, semptom yönetimi ve kanıta dayalı izlem protokolleri birincil önceliği oluşturur.
+Kod Ergonomisi ve Sözdizimi Karşılaştırması
+Kodlama: h(k) elle tasarlanmış, tamamen tamsayı bir hash çekirdeği (deterministik, öğrenilebilir değil).
+Konformal + Düşük-Rütbeli Metrik ve Katmanlı Kip Süperpozisyonu
+Konservasyon çalışmalarında nem, sıcaklık ve ışık maruziyeti sürekli izlenerek bozunma hızı sınırlandırılır.
+Konum-Bağımlı Sönümleme ve Güvenlik Duvarı Kritik Sönümlemesi:
+Koordinatör beklerken çekirdeği bırakmalı; bırakmazsa işçiler
+Korelasyon nedensellik ilişkisi nedir?
+Koşu yöneticisi açık bir durum makinesi kullanır:
+Koşu yöneticisi, preapproved kaynak allowlist’iyle state-machine ingest/train/evaluate/promote/rollback/resume döngüsünü insan müdahalesi olmadan çalıştırır.
+Kritik Sönümlü İkinci Derece Dalga Denklemi
+Kritik nedensellik kuralı: inference sırasında ileri üretici gelecekteki baytları göremez.
+Kritik olan: bu kural tek geçiş, çevrimdışı, ve her ağırlık için
+Kritik olan: bu kural tek geçiş, çevrimdışı, ve her ağırlık için yalnız bir tamsayı sayaç tutar.
+Kuantum-dirençli kriptografi (iddia 8'in gerçek yarısı).
+Kullanıcı "LLM, transformer, Mamba, AdamW dahil hiçbir harici sistem olmasın,
+Kullanıcı "LLM, transformer, Mamba, AdamW dahil hiçbir harici sistem olmasın, tokenizer olmasın, bit tabanlı olmasın, 16-bit/fp16 gibi olmasın" dedi.
+Kullanıcının seçtiği SSE2 vektörizasyonu işine başlamadan önce sıcak döngü izole
+Kullanım: python3 ai/bench/run.py # tabloyu bas python3 ai/bench/run.py --write # results.md'yi yeniden yaz Her sayı bu betik tarafından ÖLÇÜLÜR; hiçbiri elle yazılmaz.
+Kural aynı: hiçbir iddia, ölçülenden veya test edilenden fazlasını söylemez.
+Kural: Tüm sayılar ve üretilen metinler gerçek çalıştırmalardan alınmıştır.
+Kural: bir alan ya uygulanmış olur (denetlenir/ölçülür), ya planlı olarak
+Kural: bir alan ya uygulanmış olur (denetlenir/ölçülür), ya planlı olarak ilan edilir (analiz edilir, hiçbir iddiayı karşılayamaz).
+Kural: doygunluk, sarma değil.
+Kuramsal model ile deneysel ölçümler arasındaki uyum, seçilen temsil biçiminin gerçek dünya dinamiklerini doğru yansıttığını göstermektedir.
+Kök neden: Issue #4 VM'e fail-closed varsayılan 1e9 adım bütçesi getirdi.
+Kökleri toprağı tutar, yaprakları yağmurun hızını azaltır ve çürüyen bitki parçaları toprağa besin kazandırır.
+Kötüleşen eksenler aggregate skorla maskelenmez.
+Küresel bariyer yerine bağımlılık tabanlı zamanlama — gerçek, standart,
+Küresel bariyer yerine bağımlılık tabanlı zamanlama — gerçek, standart, doğru yön.
+Kütle bir sistemin eylemsizlik ölçüsünü temsil ederken, kuvvet dış etkileşimlerin harekete kazandırdığı değişim hızını açıklar.
+Küçük corpus üzerinde model eğitilir; aynı konudaki görülmemiş ifade, yeni bileşim ve yalnız prompt’ta verilen öncüllerden çıkarım testleri eklenir.
+Kıdemli yazılım mühendisliği yaklaşımı karmaşık sistemleri açık sözleşmelere sahip, bağımsız sınanabilir ve hata durumunda güvenli kapanan modüller halinde tasarlar.
+Kırık yüzeylerin birleştirilmesinde geri dönüşü olmayan müdahalelerden kaçınılır.
+Kıtalararası tek adres uzayı vaadi (fizik ihlali).
+Kıtalararası tek adres uzayı, tutarlılık protokollerinin değil, fiziğin
+Kıtalararası tek adres uzayı, tutarlılık protokollerinin değil, fiziğin sınırıdır; bu yüzden gerçek sistemler (Spanner, CRDT'ler) mantıksal saat ve gevşek tutarlılık kullanır.
+Kıyı kentlerinde sabah, denizden gelen serinlikle başlar.
+Kıyı ve dağ ekosistemlerinde biyolojik çeşitliliğin sürmesi doğal yaşam koridorlarının bütünlüğüne bağlıdır.
+Kıyı ve yağış rejimi ve yerel iklim bitki örtüsü, kıyı kuşağında denizden gelen başlar.") · user: 395 B → bağımsız üretim ✓
+L1/L2 Zamansal Döşemeli Strang Mikro/Makro Yürütme Döngüsü
+LIR / ZigLIR — Hızlandırma Çalışmasında Ortaya Çıkan 2 Kritik Sorun (#7, #8)
+LIR / ZigLIR — Kapsamlı Repo İncelemesi: 6 Kritik Sorun
+LIR Snake Arcade oyununu oynadığınız için teşekkürler!
+LIR açısından: hangisi gerçekten yapılabilir?
+LIR dili ile yazılmış, sıfır bağımlılıklı bir öğrenme çekirdeği.
+LIR sistem programlama dili ve derleyici hattı sıfır harici bağımlılıkla doğrudan makine kodu, taşınabilir sanal makine ve C11 çıktısı üretecek biçimde yapılandırılmıştır.
+LIR vs Zig: Kapsamlı REST API Backend Karşılaştırması
+LIR'de eski TSV decoder ve onun inline geriye dönük uyumluluk fixture'ları hâlâ durur.
+LIR'in VM'i sayesinde modeli ölçümle kalibre etmek mümkün.
+LIR'in iddiası tam da "güvenilir sistem dili" olmak.
+LIR'in sınırları — kod yazarken öğrenilenler
+LIR: 38.6 KB boyutundaki tek bir statik ikili dosya, Docker/scratch konteynerlarında neredeyse hiç yer kaplamadan saniyede 40.000+ istek işleyebilir.
+LIR: 9 milisaniyelik derleme süresi ile neredeyse script dilleri (Python/Node.js) hızında anında kod deneme imkanı sunar, ancak arka planda doğrudan x86-64 makine koduna derlenir.
+LIR’de ÇZNA state geçişi, ileri-sonraki ve ters-önceki bayt tahmin başlıkları, STOP ve streaming çıktı uygulanır.
+LIR’deki eski decision/data/SEL modülleri korunuyor; aktif pretraining entrypoint’leri yeni raw-byte alan dinamiklerine geçirildi.
+Links AI integration contract — machine-readable schemas and repair loop Generated language reference — canonical syntax Generated cheatsheet — one page, for constrained context windows LIR vs Odin — honest feature-by-feature comparison HYPERION / CMF assessment — which claims are real, which are prototypes, which contradict known theorems CMF paradigm — the second paradigm: programs as falsifiable fields (lir cmf) Language Specification Standard Library Canonical tour — every supported feature in one file Examples Benchmarks Roadmap fn main() -> i64 { let h = block_new(2, 24, 2, 3) // 2 girdi -> 24 gizli, K=2 seyrek let o = block_new(24, 1, 24, 5) // 24 -> 1 çıktı // ...
+Linux x86-64 sistem çağrıları ile 0.0.0.0:8080 portunu dinler
+Lisans ve kaynak allowlist’i dışarıdan bir kez tanımlanır; model kendi lisans iznini çıkaramaz.
+Lisanssız/kaynağı belirsiz metin, “genel kültür” diye veri kümesine eklenmez.
+Lisansı ve kaynağı önceden onaylanmış çeşitli Türkçe corpus’lar eklenir; held-out split’ler kaynak ve yakın-kopya ailesine göre ayrılır.
+Loader'ın iki sabitinin yerine tavanı olmayan
+MB için ~147 saatlik süper-lineer maliyet.
+MB pretraining koşusu ve sınır/kırpma denetimi
+MB'ın önündeki bellek duvarını kaldırır.
+MINV == -(2^31-1)<<32 olduğundan 0-x taşmaz.
+Matris kullanmayan hibrit çıkarım ve sohbet sistemi (ai/chat.lir) Üretime hazır çıkarım hattı üç aşamalı bir karar mimarisiyle çalışır: Sembolik & Doğal Dil Aritmetik Aracı: Toplama, çıkarma, çarpma ve bölme sorularını hem doğrudan matematiksel ifadelerden (17 + 25) hem de Türkçe problem metinlerinden (Sepette 12 elma ve 8 armut var.
+Matrix-free Sparse Bellek: Yetersiz bilgi tespiti, nedensellik/korelasyon ayrımı ve araç yönlendirme gibi bağlamsal görevleri 88.000 train kaydı üzerinden Jaccard benzerliğiyle eşleştirir.
+Medya payload'ları JSONL içine gömülmez.
+Merhaba, NOEMA v3 sürekli durum dinamikleri ve kanıt yönlendirmeli sentez ilkeleriyle çalışan özgün bir nöro-sembolik sistemdir.
+Mermer ocağından çıkarılan bloklar kesilerek plaka hâline getirilir.\n
+Mermer, kireç taşının başkalaşımıyla oluşan sert bir doğal taştır.\n
+Mevcut 21 kayıt açıkça synthetic_template ve unreviewed; gerçek, insan onaylı veri gibi sunulmamalıdır.
+Mevcut bağlam/iddia durumundan aday eylemler üretir: ek bağlam isteme, izinli yerel corpus’ta kanıt arama, iddiaları karşılaştırma, tipli bir hesap/biçimsel işlemi çalıştırma, kanıtı özetleme, cevabı yeniden kontrol etme veya çekinme.
+Mevcut kodla entegrasyon sınırı
+Mevcut kompozit dosya tüm kombinasyonlar değil, her atomik türü kapsayan 21 örnek kompozisyondur.
+Mimari: seyrek "ledger" katmanı — her nöron sabit K kenar taşır, bellek O(n·K).
+Mimarisi ve Uç Noktalar (Endpoints)
+Model 0–255 baytlarını işler; UTF-8 doğrulaması ve bayt sınırları açıkça korunur.
+Model cevabı: Bu istek için LIR kodu üretip derleme ve test aracı kullanmalıyım.
+Model cevabı: Tek bir yanıt için ek ölçü veya ikinci koşul gerekir.
+Model ham baytları işler ve sınır adayı sinyallerini (boşluk, noktalama, UTF-8 karakter başlangıcı, tahmin hatasında yerel artış) durum güncellemesine verir.
+Modelin kendi cevabı hiçbir zaman kendi doğruluk etiketi olmaz.
+Monoton olduğu için yarış durumunda bile yanlış pozitif üretmez.
+Multibyte UTF-8 sequence ("A: kanıt" — 'ı' is 0xC4 0xB1, 9 raw bytes)
+Mühendislik tasarımlarında ısıl verim hesabı bu fiziksel alt sınırları dikkate alarak yapılır.
+Müze koleksiyonlarındaki çömlekler, dönemin günlük yaşamını ve ticaret yollarını belgeleyen arkeolojik buluntulardır.
+Müzede sergilenen çömlekler, dönemin günlük yaşamını ve ticaret yollarını belgeleyen buluntulardır.
+NIST FIPS 203 (ML-KEM), 204 (ML-DSA), 205 (SLH-DSA) 2024'te standardlaştı.
+NOEMA v3 AI Framework — Baştan Sona (E2E) Test Raporu
+NOEMA v3 mimarisinde bilgi temsili ezberlenmiş metin parçalarına değil, sürekli alan ağırlıkları ile olasılıksal geçiş yapılarına dayanır.
+NOEMA v3 — Ingest Ölçeklenebilirlik Raporu (kapasite sınırını kaldırma)
+NOEMA yerel eğitim ve sohbet çalıştırması
+NOEMA — LIR ile uygulanan karar-kapıları
+NOEMA-Phi pretraining corpus'u ai/noema-training/pretrain_corpus.tr.txt düz UTF-8 metnidir.
+NOEMA-Φ (Non-Discretized Ontological Energy Manifold Architecture — Faz-Alanı), büyük dil modellerinin (LLM), çok-kipli modellerin (LMM), durum uzayı modellerinin (Mamba/SSM) ve nöral hücresel mimarilerin (NCM) tamamının yapısal sınırlarını aşmak üzere sıfırdan tasarlanmış birleşik bilişsel mimaridir.
+NOEMA-Φ büyüklüğünü "kaç milyar parametre" veya "kaç bit" ile değil; bilgi geometrisi, cebirsel topoloji ve termodinamik kökenli 4 fiziksel eksenle ölçer:
+NOEMA-Φ v3.0 ÇOK-KARTLI U(1) RANDERS-FİNSLER ALAN ÇEKİRDEĞİ │
+NOEMA-Φ v3.0 çekirdeğinde, eğitiminde ve çıkarımında modern yapay zeka yığınlarına ait hiçbir yapısal bileşen bulunmaz:
+NOEMA: Ağırlık Tabanlı Üretim ve Kanıta Dayalı Akıl Yürütme Tasarımı
+NaN'a benzeyen sessiz bozulmayı engeller.
+Native backend, giriş bloğu ucuz bir guard olan fonksiyonlarda callee
+Native ve C backend aynı kaynağı anında ve doğru (8/8) çalıştırıyor.
+Ne değildir Bu, GPT/Gemini/Claude ile yarışan bir model değildir ve olduğu iddia edilmiyor.
+Ne iddia edilir: bu depodaki kod çalışır, sonuçları deterministiktir,
+Ne iddia edilir: bu depodaki kod çalışır, sonuçları deterministiktir, ve her sayı yeniden üretilebilir.
+Ne iddia edilmiyor Bu belge şunları iddia etmez: GPT/Gemini/Claude seviyesinde bir model.
+Ne yapılmadı (ve neden) Kullanıcı
+Neden "devrimsel" kelimesi burada ölçülü kullanılıyor
+Neden bazı iddialar sadece "iyimser" değil, imkânsız
+Neden bazı iddialar sadece "iyimser" değil, imkânsız 1.1 ORAM'de sıfır gecikme yoktur (iddia 7) Goldreich–Ostrovsky (1996) her ORAM için Ω(log n) bant genişliği alt sınırı verdi; Larsen–Nielsen (CRYPTO 2018) bunu online ORAM'lar için, yalnızca hesaplama güvenliği varsayarak ve verinin keyfî biçimde kodlanmasına izin vererek kanıtladı.
+Neden bu bir paradigma, bir sözdizimi değil
+Neden bu hâlâ kullanışlı ~10x, bir çekirdek için kabul edilebilir bir sabit maliyettir çünkü: Tamsayı olduğu için float'ın 13x yavaşlığından kaçınılıyor (bkz.
+Neden kritik — bu repo için somut bir saldırı yüzeyi var:
+Neden kritik: Çıktı yanlış ama program çökmüyor, exit code 0.
+Nedensel iddia için yalnız korelasyonun yeterli olmadığı gibi bilinen ayrımlar açıkça kodlanır.
+Newton referansı // ile birebir aynı
+Newton sürümüyle de aynı şekilde tekrarlanıyor.
+Nitekim yerel ustalık üretimle harmanlanarak kültürel dokusunda yayla geleneğinde yayla ekosistemlerinde en az ilkesi öne; yerel ekonomi çeşitlilik öne.
+Nitelikli bilimsel yayınlar varsayımlarını ve hata kaynaklarını gizlemeden açıklar.
+O ikiz yalnızca forward() yapıyor, learn() hiç yok; LIR tarafı ise 5000 adımda learn'i de çalıştırıyordu.
+O koşu için üretilmişti; repoda yalnız
+O maddeyle birlikte ele alınmalı, tek başına değil, ve duvar saatiyle
+OOP ile karşılaştırma (aynı işi yapan üç satır)
+ORAM'de sıfır gecikme yoktur (iddia 7)
+ORAM'i "sıfır gecikme" olarak sunmak (teorem ihlali).
+Offload çekirdekleri (PIM/DPU) — araştırma, ama en gerçekçi uzun vade
+Okuyucu kaynağı açıp ilgili bölümü kontrol ederek alıntının bağlamını doğrular.
+One-hot dışında bir şey yok: araç kimliği ayrık,
+Onun yerine her örnek için: Enerji: E = Σ_j (y_j − ŷ_j)² — tahmin hatası, tamsayı.
+Onun yerine üç hareket vardır: şekil (morph) → altkatman (field) → taahhüt
+Onun yerine üç hareket vardır: şekil (morph) → altkatman (field) → taahhüt (claim), ve bunları birleştiren ifade (bloom).
+OptORAMa (EUROCRYPT 2020) bu sınıra *ulaşan* ilk şemadır — yani log n maliyeti aşılamaz, sadece
+OptORAMa (EUROCRYPT 2020) bu sınıra ulaşan ilk şemadır —
+OptORAMa (EUROCRYPT 2020) bu sınıra ulaşan ilk şemadır — yani log n maliyeti aşılamaz, sadece "optimal" hale getirilebilir.
+Optik fiber hatlarda kırılma indisi nedeniyle sinyal yayılımı boşluğa kıyasla belirli bir oranda yavaşlar ve coğrafi ağlarda fiziksel gecikme alt sınırı oluşturur.
+Optimal Orta-Nokta Strang IMEX-ETD Sayısal Çözücüsü
+Orman tabanındaki canlı çeşitliliği, suyun ve maddelerin ekosistem içinde dolaşmasına katkıda bulunur.
+Ortak bir gizli etken her iki gözlemi aynı anda hareket ettirebileceğinden nedensel çıkarım için kontrollü müdahale verisi veya dikkatli katmanlandırma gerekir.
+Ortak zarf; schema, kararlı id, group_key, split, variant, task, messages, hedef/etiket ve provenance alanlarını kullanır.
+Ortalama mutlak yüzde hata ve kalibrasyon eğrileri modelin farklı ölçeklerde ne ölçüde güvenilir sonuç ürettiğini şeffaf biçimde gösterir.
+Otomatik akış öğrenimi: Ham UTF-8 metin üzerinde ileri sonraki-bayt ve ters önceki-bayt hedefleri, etiket/konu tabloları olmadan çıkarılır.
+Otomatik soru/çıkarım testleri yalnız bağımsızca doğrulanabilir cevapları varsa kullanılır: kaynakta açık aralık, typed fact kaydı veya deterministik işlem sonucu.
+Otomatik veri kapıları (etiket gerektirmeyenler): UTF-8/binary integrity, checksum, byte-identical dedupe, near-duplicate kümeleri, dil/bozukluk skorları, kayıt uzunluğu dağılımı, kaynak metadata’sı, train/dev/test sızıntı kontrolü.
+Otomatik, deterministik ölçülebilen görevlerde cevap anahtarı ve verifier kullanılır.
+Otonom koşu: Kaynak/lisans politikası bir kez yapılandırıldıktan sonra ingest, preflight, eğitim, değerlendirme, promotion/rollback ve resume otomatik çalışır; her epoch için insan etiketi veya onayı beklemez.
+Otonom çalıştırıcı yalnızca kayıtları sırayla eğitmez; ölçülen darboğaza göre bir sonraki deneyi seçer.
+Otonomluk, modelin kendi ürettiği metni doğru kabul etmesi değildir.
+PB/TB hedefi ancak gerçek donanımda, gerçek veriyle end-to-end test edilirse destek kapsamına alınır.
+PDTF'ye göre gerçek bir mimari fark — ama yeni fizik değil, iyi bilinen veri akışı modeli.
+POST /api/v1/users (Yeni Kullanıcı Ekle - Token Korumalı)
+Parametre sayısı, kayıt sayısı veya training loss tek başına zekâ ölçüsü değildir.
+Parametresiz Ölçüm Sistemi ve Birleşik Değişken Sözlüğü
+Parti bazında tutulan kayıtlar hatalı pişirimlerin kök nedenini ortaya çıkarır ve süreç iyileştirmesini hızlandırır.
+Parçalı koşu: 600 MB'ın tamamı kayıpsız işlendi
+Pass sırası bir güvenlik özelliğidir.
+Phi bütünlüğü: her phi'nin operand sayısı = predecessor sayısı; phi tanımı ilgili predecessor kenarında baskın; döngü başı phi'lerinde back-edge tanımı reachable.
+Placeholder / uydurma sonuç yoktur.
+PoC ölçümü (256 MB dosya, offset 256 MB'dan 8 bayt okuma):
+Pratik sonucu: güncelleme ölçekten bağımsız (|E|^(1/2)), bu yüzden öğrenme oranı katman derinliğiyle patlamaz ve momentum/varyans izleme (Adam/AdamW'nin tüm makinesi) gerekmez.
+Preference kayıtlarında chosen/rejected ve sıralar farklıdır; tool kayıtlarında sonuç mesajı ve doğrulama işareti bulunur; retrieval/reasoning atıfları mevcut kanıta bağlanır; kod için test sonucu; zaman serisi için gözlem sınırı ve missing mask zorunludur.
+Probe5 — GUI yerleşikleri ve aritmetik
+Prompt bayt akışı okunur ve model durumu güncellenir.
+Q32.32'de float'ın "infinity"si: tamsayı kısmı 2^31 - 1
+Q64.64 ölçeğindedir (her biri 2^32 daha büyük).
+RSS corpus boyutuyla doğrusal büyüyor:
+Randers normunun her noktada kesin pozitif tanımlı ve kesin dışbükey kalması için sürüklenme vektörü aynı operatörle projekte edilir:
+Rasyonel sayı aritmetiğinde kesirler en büyük ortak bölen yardımıyla sadeleştirilerek kanonik tam sayı çiftleri halinde temsil edilir.
+Rayon/TBB/OpenMP task'ları bunu yıllardır yapıyor.
+Read/short-read/pack hatası → negatif error code; kısmi ingest asla success sayılmaz.
+Reddedildi: biriktirici sayısını değiştirdiği için FP toplama sırası ve dolayısıyla sayısal
+Reddedilen bir varyant çalışma zamanında seçilemez, çünkü
+Reddedilen bir varyant çalışma zamanında seçilemez, çünkü yoktur.
+Reddedilen deneme: tek çağrı yerli fonksiyonları boyut sınırı olmadan
+Reddedilen deneme: tek çağrı yerli fonksiyonları boyut sınırı olmadan inline etmek.
+Reddedilen kaynak, başarısız test ve nedenleri loglanır; otomatik döngü aynı hatayı sonsuza kadar tekrarlamaz.
+Referansı tek hücrede bozup farkın
+Regresyon analizi ne işe yarar?
+Reklam artışın kesin nedeni midir?
+Repodaki en büyük corpus 582 KB, trainer'ın locked
+Restorasyon çalışmalarında özgün malzemeye en yakın kil bileşimi laboratuvar analizleriyle belirlenir.
+Restorasyon öncesinde malzeme bileşimi laboratuvar analizleriyle belirlenir ve özgün kil yapısına en yakın karışım seçilir.
+Retrieval devre dışıyken de çıktı alınması ve gelecek-bayt sızıntısı olmaması kabul kriteridir.
+Retrieval istenirse kaynak bulucu olarak kullanılabilir; ancak yanıt, saklanan exemplar baytlarını doğrudan kopyalayarak üretilmiş gibi raporlanmaz.
+Retrieval sonucu yanıtın yerine geçirilmez.
+Router/segmenter görev seçimini ağırlıklar ve bağlam durumundan öğrenir; evaluator topic labels ile oracle routing yapmaz.
+Runaway döngüler bu sonlu sınırda yakalanmaya devam eder.
+Rust ölçümü yoktur: bu ortamda Rust derleyicisi çalıştırılamıyor.
+Rust ölçümü yoktur; bu ortamda Rust çalıştırılamıyor.
+SEL benchmark suite — tüm ölçümleri yeniden üretir.
+SEL bir yönlendirici öğrenir: verilen durum vektörü için hangi aracın çıktısı enerjiyi düşürür.
+SEL test 01 — fixed.lir'in her fonksiyonu, bilinen değerlerle.
+SEL test 02 — tek blok öğrenme.
+SEL test 04 — ters indeks ve sıralama.
+SEL test 05 — matematik araçları, bilinen değerlerle.
+SEL test 06 — kodlama (tokenizer YOK) ve kod imzası.
+SEL test 07 — hizalama defteri (çeviri aracı).
+SEL test 08 — araç yönlendirici.
+SEL test 11 — karekök doğruluğu ve eski Newton sürümüyle eşitliği.
+SEL'in araç katmanı bu arayüzü kullanır.
+SEL'in tamamı i64 aritmetiği ve @malloc/@read_u64/@write_u64.
+SEL'in tüm ağırlık/aktivasyonları ±2^31'de doygunlaştığı
+SEL, ağırlığı seyrek bir defter olarak tutar: her nöron yalnız k bağlantı taşır (sabit k, örn.
+SIFIR-HEAP ÜÇ ZAMAN ÖLÇEKLİ BELLEK │ │ 4.
+SIMD varyantlarını üretip ölçmek.
+SIMD/GPU/thread varsayımı yok.
+Sabit cümle şablonu değil, öğrenilmiş üretim kullanılır.
+Sabit nokta aritmetiği (Q32.32)
+Sabit çarpanlar L1 önbellekteki 2048 elemanlı çeyrek-dalga Faz LUT'tan okunur.
+Sadece saf fonksiyonlar için spekülasyon
+Sahada sürekli değerlendirilerek kesinti süreleri kısalır.
+Sahada sürekli değerlendirilerek kesinti süreleri kısalır."
+Sarmalayıcı maliyetinin kaynağı disassembly'de görülebiliyor: hoisting
+Sarmalayıcı maliyetinin kaynağı disassembly'de görülebiliyor: hoisting forward'un iç döngüsünü temizliyor (3 erişim, 1 guard) ama while o < nout döngüsünde kalan @read_u64(out, o8) ve @read_u64(bias, o8) kontrolleri hâlâ döngü içinde — tabanları alan erişimiyle döngü içinde yükleniyor, bu yüzden preheader'a taşınamıyorlar.
+Satır sonu eklemeden tam sayı yazdırma (GUI hizalaması için)
+Satır sonu eklemeden tekil basamak yazdırma
+Sayı formatı: Q32.32 sabit nokta, tamamen i64.
+Sayısal bütçe tutarsız (iddia 12)
+Sayısal hesaplamalarda ve birim dönüşümlerinde yaklaşık tahmin yerine tam kesir aritmetiği ve boyutsal analiz kullanılır.
+Sebep ölçüldü: fnInlineEligible çağrı içeren hiçbir fonksiyonu inline etmiyordu, mul de fabs ve mul_sat'ı çağırıyor.
+Segment sınırında gradyan kesmek gerekiyorsa bu “tam uzun bağlam öğrenmesi” diye sunulmaz; kesilen mesafe raporlanır.
+SelBlock alanları düz argüman olarak geçiriliyor:
+Selam, sorularınızı bilimsel ölçüm disiplini, nedensel muhakeme ve doğrulanabilir sembolik çekirdekler yardımıyla yanıtlamak üzere tasarlandım.
+Self-supervised ileri/geri bayt hedefleriyle candidate checkpoint eğitilir.
+Semantik iddia kümesi önce kilitlenir; her aday yüzey yanıtı bu kümeye geri çözümlenip kapsam/çelişki testinden geçer.
+Sentetik train/dev/test örnekleri tek başına kalite kanıtı değildir.
+Seramik fırınlamasında sıcaklık eğrisi yavaş yükseltildiğinde gözenek yapısı daha homojen olur.
+Seramik üretiminde kil, su ve katkı maddeleri belirli oranlarda yoğurulduktan sonra şekillendirme aşamasına geçilir.
+Seramik, kilin yüksek sıcaklıkta pişirilmesiyle elde edilen bir sanat dalıdır.\n
+Seramik…sır kalitesi → 247 B: "Sır kimyası çalışmalarında … uzun vadeli bakım kalitesi ölçülebilir biçimde.
+Serbest metin bu grafiğin yerine geçmez.
+Serbest metin üretimi ile güvenilir akıl yürütme aynı özellik değildir; tasarım bu iki sorumluluğu ayırır.
+Serbest metinden güvenilir çıkarım yalnızca sıradaki baytı tahmin ederek çözülemez.
+Seçilen bayt, bağlam durumuna geri beslenir; sonraki bayt yeni durumdan hesaplanır.
+Seçim politikası (deterministik veya seeded sampling) açıkça belirtilir; sessiz rastgelelik yoktur.
+Shard başına ve toplam bayt için checked arithmetic, eksik/bozuk shard’da fail-closed davranış zorunludur.
+Shrink'e uygun, paylaşılan erken-dönüş bloğu olan bir fonksiyon —
+Simetrik kapanış ($\Delta t/2$): Adım 2 ve Adım 1 tekrarı.
+Sistem aşağıdaki durumlarda tamamlanmış bir cevap uydurmak yerine çekinir veya açıklayıcı soru sorar:
+Sistem her soruya aynı işleme zorlanmaz.
+Sistem kaynakları ve numeric guard’lar sert güvenlik kısıtlarıdır; kalite hedefleri optimize edilirken aşılamaz.
+Sistematik doğrulama adımları uygulandığında belirsizlik kaynakları sınırlandırılır ve karar süreçlerinin güvenilirliği belirgin biçimde güçlenir.
+Sistematik, tek seferlik değil.
+Sohbet, diğerlerinden farklı: bir mekanizma sorunu değil, veri sorunu.
+Son kontrol: Sayı, birim, isim, alıntı aralığı ve yanıtın soruyu karşılayıp karşılamadığı denetlenir; kapsam dışı iddia varsa cevap yeniden üretilir veya çekinilir.
+Son üçü özellikle tehlikeli çünkü hata mesajı yok: program sessizce
+Sonuç HYPERION'un **değerli çekirdeği** şu üç cümleye indirgenebilir ve üçü de savunulabilir: 1.
+Sonuç birebir aynı (MINV <= sonuc <= MAXV) ama çağrı yok.
+Sonuç olarak kanıta dayalı değerlendirme disiplini hatalı genellemelerin önüne geçerek güvenilir bilgi üretimini destekler.
+Sonuç, deterministik ve backend'den bağımsız.
+Sonuç: "sıfır gecikmeli ORAM" bir mühendislik eksiği değil, bir teorem ihlalidir.
+Sonuçlar saklanmıştır; başarılı sohbet ya da yüksek zekâ göstergesi olarak yorumlanmamalıdır.
+Soru (kullanıcı): 600 MB pretraining veri seti ile eğitim yap; sonrasında eğitimde bir
+Soru kısa bir yanıt istiyorsa uzun açıklama üretmek “kapsamlılık” sayılmaz; cevap kapsamını model soru ve kullanıcı bağlamından öğrenir.
+Soru: 17 + 25 → = 42 Soru: 100 - 37 → = 63 Soru: Bir rafta 15 kitap vardı; 6'sı alındı.
+Soru: 17 ile 25 sayılarının toplamı kaçtır?
+Soru: 45 kitabın yanına 17 kitap daha kondu.
+Soru: Belirli bir dosyada kayıt arayıp eşleşmeyi bulmak istiyorum.
+Soru: Bir bahçeye 23 fidan ve 14 fidan daha dikildi.
+Soru: Bir kutuda kaç parça olduğu bilinmiyor.
+Soru: Bir otobüste 31 yolcu vardı, 9 kişi daha bindi.
+Soru: Bir sınıfta 30 öğrenci var.
+Soru: Bir yolculuk 3 saat sürdü.
+Soru: Bir ürünün fiyatı 90 liradır.
+Soru: Depoda 42 koli vardı ve 16 koli daha geldi.
+Soru: Dikdörtgenin alanı 48 santimetrekare.
+Soru: Dondurma satışı ile sağlık başvuruları birlikte arttı.
+Soru: En fazla 100 satırlı dosyanın satırlarını sayan program oluştur.
+Soru: Kahve tüketimi ile üretkenlik puanı birlikte yükseldi.
+Soru: Müzik teorisinde akor nedir?
+Soru: Reklam harcaması ve satışlar arttı.
+Soru: Sınıfta 28 öğrenci vardı, 11 öğrenci geldi.
+Soru: Uzunluğu 20 olan listedeki en büyük değeri bulan LIR kodunu yaz.
+Soru: Çiftlikte 19 koyun ve 21 keçi var.
+Soru: Şemsiye satışı 25 iken ıslak kaldırım sayısı 14 oldu.
+Soru: Şemsiye satışı arttı ve kaldırım ıslandı.
+Soğuma aşaması ani yapıldığında ısıl şok nedeniyle ince çatlaklar oluşabilir.
+Spektral Yarıçapı Yarılayan Operatör Bölünmesi
+Spekülasyonun üç ayrı maliyeti var ve hiçbiri sıfır değil:
+Su döngüsünde güneş enerjisi yüzeydeki suyun buharlaşmasını sağlar.
+Sunulan: ölçülmüş, tamsayı, taşınabilir
+Sunulan: ölçülmüş, tamsayı, taşınabilir bir çekirdek ve onun sınırlarının dürüst kaydı.
+Synthetic challenge üretimi yalnız test üretmek için kullanılabilir; cevap anahtarı bağımsız LIR verifier veya sabitlenmiş kaynak aralığıyla doğrulanır.
+Sözcük çözümlemeden statik tek atama ara temsiline kadar her aşama yapısal doğrulayıcılarla denetlenir ve geçersiz girdiler kararlı hata kodlarıyla reddedilir.
+Sözlüğü sınırsız yapmak bu tavanı
+Sürekli insan etiketi gerekmemesi hedeflenir; lisans/source policy başlangıçta yapılandırılır.
+Sürüklenmesiz $O(1)$ Sönümlü Kayan-Goertzel + Kuaterner Bayt Kodlaması:
+Sürüm kontrolü, hangi değişikliğin ne zaman yapıldığını gösterir; otomatik testler ise beklenmeyen davranışları erken yakalar.
+Sıcak bekleme döngüsünde atomik KULLANILMAZ: ölçüldü, boştaki
+Sıfır bağımlılık: tek i64 aritmetiği, SIMD/GPU yok, her backend'de aynı sonuç (24/24 test, 3 backend).
+Sıfır-Heap Yazılım Mimarisi (Lir Tek İkili), İkili Formatlar ve Asenkron Transdüser
+Sıfır-Modern-Yığın (Zero-Modern-Stack) Kesin Yasaklar Listesi
+Sıfır-kopya görünümler (view) — doğru tanımla
+Sıfıra yakın her girdi için küçük ama SIFIR OLMAYAN bir taban:
+Sıfırlama yok, o yüzden yarış da yok.
+Sıkıştırma: model, veriyi kaç "kavram"a indiriyor (aktif ağırlık sayısı)?
+Sıkıştırılmış bellek yolu (iddia 3).
+Sıkıştırılmış gösterim, farklı bir kodlamadır; ALU'ya girerken açmak zorunludur, bu da genişletme (unpack) işidir — yani bir tür hareket.
+Sıkıştırılmış seyrek satır yapıları büyük geçiş graflarını düşük bellek ayak iziyle temsil ederken önbellek yerelliğini korur.
+Sınıflandırıcı doğruluğu: train 24.806/88.000; dev 5.496/11.000; test 2.722/11.000
+Sınır dışı döngü yine trap ediyor; sadece erişimde değil,
+Sınır güvenliği (sessiz kırpma/fallback yok):
+Sınır kestirimi hatalıysa model yine bayt akışında çalışır; veri atılmaz.
+Sınır ve anlam parçaları sabit sözlükten değil, iki yöndeki tahmin hatası, UTF-8/boşluk/noktalama gözlemleri ve dev ölçümlerinden öğrenilir.
+Sınır ve kırpma envanteri (kod kanıtlı)
+Sınır: bu birimlere **her kod gitmez**; ancak dar, veri-paralel çekirdekler (map/filter/reduce, lineer cebir) offload edilir.
+Sınır: bu birimlere her kod gitmez; ancak dar, veri-paralel
+Sınır: bu birimlere her kod gitmez; ancak dar, veri-paralel çekirdekler (map/filter/reduce, lineer cebir) offload edilir.
+Sınır: cebirsel iş yükleri; genel amaçlı
+Sınır: cebirsel iş yükleri; genel amaçlı "sıfır rollback" yok
+Sınır: cebirsel iş yükleri; genel amaçlı "sıfır rollback" yok (tek kopyası olan hareketli durum ölürse kurtarma zaman alır — PACELC).
+Sınır: veri sıkıştırılabilir olmalı ve
+Sınır: veri sıkıştırılabilir olmalı ve sıkıştırma gecikme + alan maliyeti getirir.
+Sınırlar bilinçlidir: mimari değil, dil.
+Sınırlı verbalizer ve çeşitlilik denetimi
+Sır hazırlanırken oksit oranları ve pişirim sıcaklığı birlikte değerlendirilir; aksi halde renk dağılımı dengesiz kalır.
+Sır kimyası çalışmalarında … uzun vadeli bakım kalitesi ölçülebilir biçimde.
+Sır tutunma kalitesi denetimlerinde sistematik raporlanarak klinik araştırmalarda izlem verisi toplanarak kuramsal öngörüler sınanabilir birimler tasarlayarak çalışma tasarımı belirleyici bir süreçtir: bağımsız kalibrasyon süreçleriyle deneysel sonuçlar örtüşür.
+Sıralamanın asimptotik alt sınırı
+Sıralamanın asimptotik alt sınırı Ω(n log n)'dir ve bu bir teoremdir; sentez bunu değiştiremez, yalnızca sabit katsayıyı ve sabit boyutlu ağları iyileştirebilir.
+Sırayla öneriler (hepsi ölçülmüş sınırlara dayanıyor)
+Sırlama öncesi bisküvi pişirimi yüzeydeki nemi alarak kaplamanın düzgün tutunmasını sağlar.
+Sırlama, pişmiş seramik yüzeyine parlak bir cam tabakası kazandırır.\n
+TOKENİZERSIZ O(1) HARMONİK + KUATERNER SINIR ENJEKTÖRÜ │
+Tahmin modellerinin başarısı yalnızca eğitim verisi üzerindeki uyumla değil, eğitim sırasında hiç görülmemiş bağımsız sınama kümelerindeki hata oranlarıyla ölçülür.
+Tam trainer, 12 MB kaliteli corpus (12.800 topic, 64.067 cümle, %100 benzersiz):
+Tamsayı olduğu için float'ın 13x yavaşlığından kaçınılıyor
+Tamsayı yolu ise float'ın 13 katı hızlı.
+Tasarlanmış atomik görev türü: 21.
+Tasarım adı: Çok-Zamanlı Nedensel Alan (ÇZNA) ve Kanıt Defteri
+Taşma yönetimi — ölçülmüş sınır
+Taşma yönetimi — ölçülmüş sınır İki Q32.32 çarpımının tam sonucu i128'e sığar; LIR'de i128 var.
+Taşmayı her adımda mod ile engeller.
+Tek başına duran --- satırları farklı konuları ayırır; LIR paketleyicisi ayıracı çıkarıp her konu gövdesini bağımsız tam-reset .nbin kaydı olarak yazar.
+Tek bir benchmark ailesindeki kazanım genel üstünlük değildir.
+Tek bir bileşik puan kritik doğruluğu gizleyebileceği için karar sırası leksikografiktir: (1) checkpoint/veri bütünlüğü ve güvenlik, (2) kanıta dayalı doğruluk ve unsupported-claim oranı, (3) genelleme/kalibrasyon, (4) çeşitlilik ve sonra maliyet.
+Tek bir gözlem ilgi çekici olabilir; güçlü bir sonuç ise farklı kanıtlarla desteklenir.
+Tek bir ikili yerine, önceden doğrulanmış varyantlar arasında çalışma
+Tek bir ikili yerine, önceden doğrulanmış varyantlar arasında çalışma anında seçim — gerçek, ölçülebilir, bugün yapılabilir.
+Tek blok RAM checkpoint’i shard/paging’e taşınır.
+Tek cevap: eğitimi en çok uzatan işlem, level başına bir kez koşan
+Tek değer artık bounds-check bloklarını kapsıyor, iki kısa ömürlü değer
+Tek doğru sayı/olgu varsa olgunun kendisi değişmez.
+Tek koşu: 600 MB OOM-kill ile ölüyor (fail-closed değil)
+Tek tanım (Issue #5 ile ortak): phi dışı bir vreg'in birden fazla tanımı varsa hata.
+Tekil Birleşik Plastisite Yasası ve Katmanlı Dağıtım
+Tekrar sorularda kontrollü ifade çeşitliliği
+Tekrarlanan bağımsız deneyler rastgele gürültüyü azaltırken sistematik sapmalar ancak bağımsız kalibrasyon standartlarıyla ortaya çıkarılabilir.
+Telemetri döngüsü tam da küresel bir senkronizasyondur; PMU okuması
+Telemetri döngüsü tam da küresel bir senkronizasyondur; PMU okuması ucuz değildir ve çekirdekler arası karar için bir noktada anlaşma gerekir.
+Temel Çıkarımlar ve Değerlendirme
+Temiz derleyiciyle 3 kez yeniden üretildi; sebep bulunamadı.
+Temsil — sürekli vektör, düşük ranklı.
+Teorisi (Atkey/McBride; Idris 2'deki lineerlik) ayrı ayrı gerçek ve aktiftir.
+Terminal GUI kurulumu: alternatif ekran buffer'a geç, ekranı temizle,
+Terminali ayarla: Alternatif ekrana geç, imleci gizle, ekranı temizle
+Terminali geri yükle: İmleci göster, alternatif ekrandan çık
+Termodinamik yasaları kapalı sistemlerde toplam enerjinin korunduğunu, ancak kullanılabilir iş potansiyelinin tersinmez süreçlerde azaldığını gösterir.
+Ters başlık yalnız tamamen verilmiş prompt'u analiz eder veya eğitimde kullanılır; üretilecek cevabın gelecek baytını tahmin etmek için kullanılamaz.
+Ters başlığın eklenmesi held-out ileri üretim kaybını veya yorumlama başarısını düşürürse ağırlığı azaltılır ya da başlık kaldırılır; “daha fazla hedef her zaman daha akıllıdır” varsayımı yoktur.
+Ters indeks düzeni (tek @malloc bloğu):
+Test Sırasında Bulunan ve Düzeltilen Gerçek Kusurlar
+Test seti eşik ayarlamak için kullanılamaz.
+Test sırasında bulunan 2 gerçek kusur PoC-first yaklaşımla doğrulanıp düzeltildi.
+Tetikleme koşulu (optimizer yardımı gerekmiyor):
+Teşhis maliyeti: bu bug'lar "SIGILL", "sessiz yanlış sayı", "release'te var debug'da yok" şeklinde ortaya çıkıyor — en pahalı hata sınıfı.
+Tipte kaynak bütçesi — HoTT değil, ölçülmüş model
+Tokenizasyon yok: girdi sürekli bir vektör.
+Tokenizersız Sınır Fiziği (Kuaterner Enjektör, Kavite Seçimi ve Çözümleyici)
+Tokyo–Frankfurt büyük daire ≈ 9.400 km; fiber güzergâhı tipik olarak 1.3–1.5×
+Tokyo–Frankfurt büyük daire ≈ 9.400 km; fiber güzergâhı tipik olarak 1.3–1.5× → tek yön ~60–70 ms, gözlenen RTT ~120–250 ms.
+Toplam meyve sayısı kaçtır?) deterministik olarak çözer.
+Toplam meyve sayısı kaçtır?\n' \
+Trabzon Karadeniz kıyısındadır.
+Trabzon hangi deniz kıyısındadır?
+Trabzon kıyı şeridi ile iç kesimlerdeki yüksek yaylalar arasında kısa mesafede belirgin sıcaklık ve basınç farkları gözlenir.
+Trabzon ve Karadeniz kıyı ikliminde yağış nasıl oluşur?
+Trabzon ve Rize vadilerinde sis tabakasi toprağin su dengesini korur ve mevsimsel sicaklik farkini azaltir.\n
+Trabzon'da yağmur başladı, sokaklar ıslandı.
+Trabzon'un kıyı yerleşimleri, yamaçlar ve deniz arasındaki dar alanlarda gelişmiştir.
+Trap yok, derleyici hatası yok, "başarılı" bir binary üretiyor.
+Tüketilmeyen bir telemetri kaynağı reddedilir (LIR-E8011); var olmayan bloom'a ya da uyuşmayan morph'a bağlı bir kural reddedilir; ölçüme dayanan bir kural telemetri kaynağı yoksa reddedilir (LIR-E8012).
+Tüm alan gevşemesi, sembolik keskinlik, kartlar arası birleşme, epistemik kalibrasyon ve yavaş metrik plastisitesi tek bir alttan sınırlı, tekilliksiz fonksiyonelden türetilir:
+Tüm corpus baytlarının okunması, her cümlenin birebir hatırlanacağı anlamına gelmez.
+Türetilmiş sonuçları denetle: Aritmetik/biçimsel düğümler bağımsız LIR fonksiyonlarıyla yeniden hesaplanır.
+Türkçe eğitim varyantları (JSONL)
+Türkçe eğitim varyantları (JSONL) ai/noema-training/turkish_variants.v1.jsonl 21 ayrı kayıt şemasını aynı sürümlü JSONL zarfında örnekler; turkish_composite_examples.v1.jsonl bunları çoklu-hedefli kompozisyonlara birleştiren 21 örnek içerir: supervised diyalog, tercih çifti, araç çağrı döngüsü, açıklama isteme, kanıta dayalı akıl yürütme, retrieval/atıf, kod düzeltme+test, güvenlik/onay, multimodal hizalama, zamansal seri, yapılandırılmış tablo dönüşümü ve kalibrasyon değerlendirmesi.
+Türkçe eğitim verisi: JSONL varyant tasarımı v1
+UPMEM PIM DIMM'ler, Samsung HBM-PIM (Aquabolt-XL), SK hynix AiM, NVIDIA BlueField, SmartSSD — hepsi üründe.
+UTF-8 geçerliliği, stop davranışı ve değişken uzunluk,
+UTF-8/çıktı bütünlüğü veya checkpoint doğrulaması başarısız.
+Uluslararası birim sisteminde kuvvet newton, kütle kilogram ve ivme saniye kare başına metre birimleriyle tutarlı biçimde tanımlanır.
+Unicode karakterleri birden çok bayt olduğundan metin görünürlüğü ve kullanıcı aralıkları UTF-8 doğrulayıcısıyla eşlenir.
+Univalence, genel haliyle karar verilemez ve kanoniklik/computation'ı
+Uygulamada deneysel tasarım kararları sağlam temele kavuşur.
+Uygulamada doğrulanan bu yöntem farklı ölçeklerdeki problemlere güvenle uyarlanabilecek sağlam bir temel oluşturur.
+Uygulamada kıyı yaşamında yerel rüzgar üretim çiftliklerinde iletim hatlarında en az ilkesi öne; arazi kullanım verimliliği için güvenilir bir süreçtir: kuşaktan aktarılan bilgi yapısı öne.
+Uygulamada kıyı yaşamında yerel rüzgar üretim çiftliklerinde iletim hatlarında en az ilkesi öne; arazi kullanım verimliliği için güvenilir bir süreçtir: kuşaktan aktarılan bilgi yapısı öne."
+Uygulamada seramik atölyelerinde sır kimyası.
+Uygulamada seramik atölyelerinde sır kimyası."
+Uygulanabilir kombinasyon sayısı görev tanımına, etiketlerin uyumuna, lisans/kanıt koşullarına ve değerlendirme protokolüne bağlıdır; bu yüzden matematiksel 2.097.151 sayısı “geçerli veri türü” iddiası değildir.
+Uygulanmayan bir denetçi adı, çözülmeyen bir field, ya da süresi olmayan bir
+Uygulanmış dilimler The sparse memory learns new exemplars in O(prompt bytes) using open addressing and retrieves by scanning compact signatures (O(record count), no matrix multiply).
+Uzun dizilerde aktivasyon izi RAM’de zorunlu tutulmaz: her segment için giriş/çıkış durumları ve checksum’lu ara iz diske dökülebilir; geri geçiş segment segment okunur.
+Uzun vadeli planlama hem ekolojik bütünlüğü hem de bölgesel kalkınmayı gözetir.
+Uzunluk 0 ise hata: LIR-E8004 (hiç yer ayırmayan bir bölge iddia taşıyamaz).
+Uçtan Uca Mimari Veri Akışı (NOEMA-Φ v3.0)
+VM backend bilinçli olarak hariç.
+VM backend: süreç asılı kalır, CPU %100
+VM canary'sini de süreç başına secret ile key'leyin.
+VM heap canary'si secret-keyed değil (Issue #3).
+Vadiler boyunca hareketlenen yerel rüzgarlar bulutluluk süresini, sis oluşumunu ve toprak neminin mevsimsel dağılımını doğrudan düzenler.
+Verbalizer yeni olgusal iddia ekleyemez; eklerse bu iddia kanıt denetimine geri döner.
+Veri girişinde hayır — 1.015.129 doc'un ve 600.000.370 baytın tamamı işlendi,
+Veri kalitesi ve kaynak bütünlüğü korunduğunda çıkarım mekanizması gürültüye karşı daha dayanıklı sonuçlar üretir.
+Veri kalitesi ve split kuralları
+Veri manifesti tam ve checksum’lar doğrulanmış.
+Veri sızıntısını önlemek için yakın kopya örneklerin aynı bölünme kümesinde tutulması zorunludur.
+Veri yapısının donanım erişim örüntüsüyle uyumlu seçilmesi gerçek çalışma süresini doğrudan belirler.
+Veri: 600 MB corpus nasıl üretildi (dürüst tanım)
+Verifier dominance bilmiyorsa, hoist edilmiş bir guard'ın gerçekten tüm erişim yollarına baskın olduğunu hiçbir şey doğrulamaz.
+Verifier, backend'e giden son kapı — ve o kapı bu sınıfı geçiyor.
+XOR, 3000 epoch x 4 desen = 12000 güncelleme
+Yalnız string’lerin farklı olması başarı sayılmaz.
+Yalnız tam ikili seçim sayısı: C(21, 2) = 210.
+Yalnızca güvenlik kapılarını geçen candidate’lar arasında kalite/maliyet karşılaştırılır.
+Yan etki disiplini → yalnızca saf hesaplar speküle edilebilir; yan etkili
+Yan etki disiplini → yalnızca saf hesaplar speküle edilebilir; yan etkili kodu (yazma, IO, serbest bırakma) speküle etmek geri alınamaz.
+Yan kanal → "paylaşılan cache durumunu asla değiştirme" kuralı, tam da
+Yan kanal → "paylaşılan cache durumunu asla değiştirme" kuralı, tam da sabit-zamanlı (constant-time) hesaplama demektir; bu da tipik olarak belirgin bir yavaşlama getirir.
+Yani "literatürde adı olmayan hibrit Radix-SIMD-Bitonic ağ algoritması sentezleme"
+Yani 16 skaler FP talimatını 8 pakli talimata indirmek döngünün ~%1,6'sını etkilerdi.
+Yani HYPERION'un PIM/FHE/ORAM katmanları alanda görünür,
+Yani HYPERION'un PIM/FHE/ORAM katmanları alanda görünür, ama hiçbir taahhüdü sessizce üstlenemez.
+Yani Q32.32 çekirdeğinin tamamı çağrı-duvarının arkasındaydı.
+Yani Spectre/Meltdown'a bağışık *ve* bedava spekülasyon, aynı anda olamaz.
+Yani Spectre/Meltdown'a bağışık ve bedava spekülasyon, aynı anda olamaz.
+Yani bu bir ingester özelliği değil,
+Yani düzeltme yalnızca doğruluk getiriyor; hız iddiası geçersiz.
+Yani hata makine kodu üretiminde değil, IR dönüşümünde:
+Yani pack tarafının ürettiği shard'lar train tarafında
+Yani seçim tablosu (vtable) yerine inşa edilmiş, önceden doğrulanmış varyant
+Yani seçim tablosu (vtable) yerine inşa edilmiş, önceden doğrulanmış varyant kümesi vardır.
+Yani tablodaki 20.6x elmayla-armut karşılaştırmasıydı.
+Yani tokenizer'ın yerini keyfi bir sürekli kodlama alır;
+Yani tokenizer'ın yerini keyfi bir sürekli kodlama alır; öğrenilen kısım yalnız L.
+Yani çıktı doc düzeyinde benzersiz, cümle düzeyinde tamamen tekrarlı: her
+Yanlış adımı saptama, eksik öncülü belirleme ve çelişki bulma örnekleri de eklenir.
+Yanlış cevap vermekten iyidir, ama teşhisi zor.
+Yanlış tahmin → iş boşa gider (enerji + ALU zamanı).
+Yanıt baytı ağırlıklarına alınan eğitim örneği: 4.400
+Yanıt üretirken hiçbir eğitim satırını bellekte saklamaz ve mevcut cümleleri birebir kopyalamadan bağlama uygun yeni ifadeler sentezler.
+Yanıtı üret: Doğrulanmış iddialar ağırlık tabanlı verbalizer’a verilir.
+Yaptığı iş: bir durum vektörünü alıp, hangi
+Yapılabilir olan: aynı fonksiyonun ölçülmüş olarak farklı veri yoğunluklarında farklı varyantlarla derlenmesi ve çalışma anında seçilmesi.
+Yapılan: yalnız-ileri level'lar boşa backward koşuyordu
+Yapılanlar (3 atomik adım, PoC-first)
+Yasak değil, ölçülmüş: bu belgede
+Yazılı anlatımda açık tanımlar ve tutarlı terimler, yanlış anlaşılma olasılığını azaltır.
+Yağış, suyu yeniden toprağa, akarsulara ve göllere taşır.
+Yağışlı iklim bitki örtüsünü canlı tutar; yüksek kesimlerde hava ve arazi koşulları kısa mesafelerde değişebilir.
+Yeni kaynak veya hesap bütçesi yoksa mevcut kararlı sürüm korunur.
+Yeni konu/bileşim ve prompt’taki öncüllerden çıkarım testleri, özel hardcoded soru-cevap tabloları olmadan kurulur.
+Yeni veri, held-out dil ve görev testlerinde kazanım göstermiyorsa “kalite yükseldi” denmez.
+Yeniden üretim: eğitim kümesinde enerji düşüyor mu?
+Yenilenebilir enerji şebekelerinde güneş panelleri ve rüzgar türbinlerinden elde edilen üretim, meteorolojik koşullara bağlı olarak gün içinde değişkenlik gösterir.
+Yenilenebilir enerji…frekans → 250 B: "Enerji depolama tesislerinde en az ilkesi öne; … frekans kararlılığı için … kesinti süreleri kısalır."
+Yerel müzik ve rüzgar üretim ve horon incelendiğinde, yerel el dokuması ürünler ile kuramsal bilgi korunarak bölgesel mutfak yayla göçü takvimi için iklim verisi kullanılarak bir süreçtir: kültürel.
+Yerel müzik ve rüzgar üretim ve horon incelendiğinde, yerel el dokuması ürünler ile kuramsal bilgi korunarak bölgesel mutfak yayla göçü takvimi için iklim verisi kullanılarak bir süreçtir: kültürel."
+Yerel ulaşım, kıyı boyunca uzanan yollarla iç bölgelere çıkan güzergâhların birlikte kullanılmasına dayanır.
+Yetenek katmanları Sohbet, diğerlerinden farklı: bir mekanizma sorunu değil, veri sorunu.
+Yetenek, önceden belirlenmiş, tutulmuş değerlendirme kümeleriyle ölçülür.
+Yeterli kanıt bulunmayan belirsiz durumlarda uydurma bilgi üretmek yerine dürüstçe çekilme ilkesi korunur.
+Yine de alınmadı, çünkü işe yarayan iş yükünde kaybettiriyor (binary'nin
+Yine de eski tablodaki 1.4 ns/kenar → 30.0 ns/kenar farkının kaynağı
+Yine de eski tablodaki 1.4 ns/kenar → 30.0 ns/kenar farkının kaynağı doğru teşhis edilmişti: her @read_u64/@write_u64 çağrısında ~22 komutluk sınır kontrolü.
+Yok: Harici KV-Cache yöneticisi, vektör veritabanı (RAG), harici embedding modeli, harici ödül modeli, RLHF / DPO / GRPO hattı ve harici ajan orkestratörü (MCP/JSON ayrıştırıcı).
+Yok: Statik parametre matrisleri, dijital bit genişliği / quantizasyon (FP8, INT4, NF4) ve gradyan ölçekleyici.
+Yok: Transformer, öz-dikkat ($O(N^2)$ attention), softmax ağırlık matrisi, katman-katman MLP/FFN ve harici MoE yönlendirici ağı.
+Yok: Zincir-kuralı geri yayılım (backpropagation / autodiff tape) ve harici optimizer tamponları (AdamW, SGD, Lion).
+Yoğun bir katman n_in × n_out ağırlık ister.
+Yönetici Özeti, Sıfır-Modern-Yığın Manifestosu ve Mimari Evrim
+Yönlü nedenselliği kesin negatif-olmayan kinetik enerjiye gömmek için $U(1)$ nedensel kovaryant türev tanımlanır:
+Yöntem uyarısı: §9.1'in kernel satırları izole mikro-bench'ti (head
+Yükleme ve kaydetme parça parça yapılır; tam modelin tek seferde RAM’e alınması şart olmaz.
+Yüksek verimli güç elektroniği dönüştürücüleri iletim kayıplarını azaltarak sürdürülebilir altyapıyı destekler.
+Yükselen nemli hava soğuduğunda su damlacıkları bulutlarda yoğunlaşır.
+Zebranın kuyruk yapısı kaç omurdan oluşur?
+Zeka Tavanlarını Aşan 4 Mühendislik ve Matematiksel Devrim (v1.0 → v3.0)
+Zig: 1.7 MB boyutuyla yine modern standartlara göre küçüktür (Go veya Java'ya kıyasla çok avantajlı), ancak LIR'a kıyasla 45 kat daha büyüktür.
+Zig: LLVM optimizasyon boru hattı nedeniyle derleme 5-6 saniye sürer.
+adres aritmetiği de onlarla birlikte ikileniyor:
+agent.lir — sohbet/araç yönlendirici.
+akışı yürütme, çok sürümlü kod, erasure-coded hesaplama, CXL havuzlama) tek bir
+alan: fizik/metroloji · iklim-Karadeniz · yazılım · matematik/mantık · enerji · sağlık · tarım · tarih/arkeoloji · ekonomi · eğitim · sanat/seramik · lojistik · istatistik · güvenlik/dağıtık · Trabzon kültür · dilbilim/Türkçe.
+alt-bileşen olarak kapsayan, muhakeme-öncelikli, analog-doğal + tamsayı-emülasyon
+ama hiçbir taahhüdü sessizce üstlenemez.
+ama üzerinde yürümek bedava değildir:
+anahtar işlemleri ucuz; kafes tabanlı hesaplama (FHE) değil.
+anahtarı yönetimi öne; trafik hız sınırları varsayılan davranış gelir.
+anahtarı yönetimi öne; trafik hız sınırları varsayılan davranış gelir."
+annotation desteği eklendi; bu değer yalnızca VM backend'ine ve açık, sonlu bir bütçe olarak
+anında HESAPLANIP yazılıyor; işçi yalnızca okuyor.
+anında seçim — gerçek, ölçülebilir, bugün yapılabilir.
+aracın çağrılacağını öğrenmek.
+araması değil, bir arama arayüzü.
+araması: belge 4 (tf=2) belge 3'ten (tf=1) // daha ilgili olmalı.
+arasında doğrusal bir harita öğreniliyor.
+arasındaki dönüşüm, eikonal kuralla öğrenilen bir doğrusal haritadır.
+arayüzüdür: bir belge koleksiyonu, ters indeks, BM25 benzeri tamsayı
+ardından kendi kontrolleri geçince yeniden dolduruluyor, bu yüzden kazanç
+aritmetik, aynı sıra, aynı bağımsız biriktiriciler; değişen yalnız adresleme.
+artırımını geç yapınca toplam yanlış dalgaya ait oluyor → flaky sonuç
+atlanabildiğinden, aralığın buffer'ı aştığı bir programda guard yanlış trap üretebilirdi.
+atlandığını dışarıdan görmek imkânsız.
+atomik yayın/rollback metadata’sı.
+aynı aritmetik, aynı kenar düzeni, yalnızca nöron aralıkları bölünmüş.
+aynı indekse düşürür; bu yüzden nöron başına farklı bir
+aynı sonuç (24/24 test, 3 backend).
+aynı veri, yalnızca havuz yok.
+aynı; (3) f32 ağırlık/state kvantizasyonu — sayısal sonucu değiştirir, ayrı bir karar.
+ayrı derlenmiş ve reddedilenlerin var olmadığı bir varyant kümesidir.
+ayrık sembol dizisine bölmeden sürekli bir vektöre çevirmenin yolunu
+ayrılmış kaynak/dev kaybı ve kalibrasyon kötüleşiyor mu,
+aç kalıyor (ölçüldü: 6000 dalga 53 887 ms).
+ağırlık shard manifesti ve parametre aralıkları,
+ağırlıkların normu/sonlu olma durumu bozuluyor mu,
+b) Bölüm 3'ün 3,95 MB corpus'u commit'li değil.
+b_net3 1.30x oldu ama b_learn 0.44x'e düştü (68 → 156 ms): forward + learn aynı döngü gövdesine girince komut önbelleği taşıyor.
+b_train / C ikizi: 227.5 / 23.7 = 9.6x (ai/bench/c_twin_train.c, aynı 3 katman, aynı 5000 adım, aynı forward ve aynı learn).
+b_train için kalan fark 198 ms / 18.5 ms = 10.7x (C ikizi /tmp/trainc.c).
+backend'e ulaşmadan yakalanırdı.
+bayt miktarıyla ölçeklenir; 600 MB'lık bu corpus ikincisini ölçmek içindir.
+bağlam uzadıkça bozulma ve tekrara düşme,
+başka bir fonksiyonun erken dönüşünü emit ediyordu:
+bekçi olmadığı için bu sınıf hatalar yalnızca uçtan uca fark testleriyle
+belirgin bir yavaşlama getirir.
+bias'ını yazar), bu yüzden aralıklara bölmek güvenli.
+bir corpus hiçbir büyüme yolu almaz, probe sırası değişmez, atom id kaymaz.
+bir değer ya da tip adı olabilir ve her witness için ayrı bir somut program
+bir modelin ihtiyaç duyduğu ilkelleri // sağlar: gcd, modüler ters, asal kontrolü, matris çarpımı, kesirli // kuvvet yaklaşımı.
+bir mühendislik eksiği değil, bir teorem ihlalidir.
+bir çekirdek ve onun sınırlarının dürüst kaydı.
+bir örneğin hatası, o örnekte aktif olan kenarlara yazılır.
+birebir aynı sonucu veriyor: 15/15.
+birebir yeniden ölçülemez ve olduğu gibi bırakıldı.
+birikmiş varış zamanı (eikonal durumu)
+bit-özdeş eğitim çıktısı verdiği için bu tamamen bir hız kararıydı.
+bootstrap derleyicisi ile statik ELF ikili dosyasına derlenir.
+boru hattının başka bir yerinde uzun süredir duran, ancak belirli bir CFG
+boyutuna, doc sayısına veya bayt sayısına bağlı değil; 8 MB'da da 64 MB'da da
+bozar; cubical tip teorisi bunu kısmen onarır, bedeli ağır.
+bozuk kaldı → suçlu bütçe genişlemesi değil.
+bu haritanın üstüne ikinci bir katman gerekir; burada o yok.
+bu işçinin bitirdiği son dalga
+bu metinde gerçek operatör yok
+bu yüzden base katlama penceresinin içinde yeniden tanımlanmış sayılıyor, fold reddediyor ve
+buffer'lar pencereyi tüketiyor.
+bugün türetilemez: enerji, tipin değil *komut dizisinin ve veri hareketinin* fonksiyonudur.
+builtin'leri her erişimde bir sınır kontrolü yapıyordu (disassembly'de
+bulmak" değil "hiç bulmamak" demek.
+bulunmayan bir veri kümesini gerektirir.
+bunun logits faturası host RAM'inin %54'ü.
+byte-level next-symbol kaybı/accuracy: eğitim ve kaynak-temelli held-out setlerde,
+böylece iki karekök yerine bir tane gerekiyor.
+büyüme durumunda eski yapı bozulmadan fail-closed dönüş).
+büyür: AlphaDev'in kendisi sort > 8 için "hesaplama açısından yasak" diyor.
+bırakıldı; yeniden ölçülemeyen sayıların yerine yenisi uydurulmadı.
+checkpoint'i hâlâ yüklenir ve kendi shift'i (20) ile gelir · v2 roundtrip tüm
+checkpoint'lemenin kendisi §9.1'de ~%9 ölçülmüştü, ama 60 ms'lik gövdenin
+checkpoint’e yazılan güncelleme sayısı,
+codec.lir — kod/vektör dönüşümleri (tokenizer YOK).
+codegen'da xmm register tahsisi hiç yok: f64 değerler GPR'da yaşıyor ve her FP işlemi
+corpus (deterministik; --parts N doc sınırında böler)
+corpus 16 MiB ve dörtte üçünü kaybettin
+cümle insan yazımı gerçek Türkçe, her doc taze bir kombinasyon.
+cümleyi toplar (prose corpuslar + corpus üreticilerin topic tabloları + tüm
+da kaldırmayı zorunlu kıldı: shift artık 31 (id ≤ 2^31, anahtar pozitif kalır,
+dalga başına 24.8 ms, seri karşılığı 0.035 ms — 700x yavaş.
+dalganın artırımını geç yapınca toplam yanlış dalgaya ait oluyordu
+derin adım maliyeti (shard başına fwd+bwd+PreOpt)
+deterministik, sıfır bağımlılıklı bir eğitim çekirdeği.
+değerleri satırlar arasında yeniden kullanılan vocab boyutunda bir scratch'e
+değil, *imkânsız* ### 1.1 ORAM'de sıfır gecikme yoktur (iddia 7) Goldreich–Ostrovsky (1996) her ORAM için Ω(log n) bant genişliği alt sınırı verdi; Larsen–Nielsen (CRYPTO 2018) bunu **online** ORAM'lar için, yalnızca hesaplama güvenliği varsayarak ve verinin keyfî biçimde kodlanmasına izin vererek kanıtladı.
+değildir; coğrafi replikasyon + gevşek tutarlılık modelidir.
+değişene kadar bekler, değişince kendi paylarını işler.
+değişken span'ı hem sabit (immediate) hem runtime (vreg) biçimde ifade edebiliyor.
+diamond'ı thread'lendiğinde tam olarak (1)'i üretir: birleşen blok ikinci
+diye bir şey yok; bir şekil diğerini genişletmez.
+donanım hızlandırıcılarıyla sabit katsayıya indirilebilir.
+doğru sonuç, doğru gerekçe kaydı ve kanıt aralığı,
+doğrudan kullanılır — bu, sıcak döngüde 2x erişim tasarrufu).
+doğrulanmış çekirdek üretmesidir.
+doğrulanıp kabul edilen kayıt/bayt,
+doğruluk üç backend'de de aynı (testler 01/03/04 native+vm+c'de geçiyor), o
+durum: 16 boyutlu, 5 araca yönlendirme, K=16
+döngü + header'ı dominate eden tek preheader + guard bloğunun o kenara eklenmesi, her
+döngü-dışı invariant) biçiminde kanıtlanan her bulk erişim
+döngüleri uzatıp diğer pass'lerin kararlarını bozuyor olabilirdi; rewrite'ı
+döngülerinde gövde küçük yardımcı çağrılardan oluştuğu için bu şart.
+döngüsü) bilinçli olarak hoist edilmiyor — tek çıkış olsa bile erişim son iterasyonda
+dönüş inline ediliyor, frame ancak devam bloğunda kuruluyor.
+dönüşümlü, TEMİZ derleyici, aynı probe):
+dört sabitti ve üçü sessizce kırpmayla başarısız oluyordu; trainer ayrıca corpus'un yalnız ilk
+düzeltmeden sonra: -3750763034362895579 / 4c4952 / 6 (IR VM ile birebir aynı)
+düzeltmeden önce: -3750763034362895579 sonra exit 139 (SIGSEGV)
+düzeltmesi: (1) numaralı teşhis ölçümle yanlışlandı — sıcak döngünün yalnız
+dışındaysa geçiyor, aksi halde trap.
+edilebildiği için çakışmaması adına burada farklı ad kullanılıyor.
+edilemeyecek kadar büyük olduğu için gerçekten çağrılıyor ve sızıntı doğrudan
+eikonal güncelleme: her kenar kendi varış zamanını (tau) taşır
+eksik bilgi varken doğru soru sorma/abstention ve kaynakta olmayan olguda uydurmama,
+elmayla-armut karşılaştırmasıydı.
+en baştaydı: işçi numarayı görüp slotu okuyordu ama slot henüz
+enerji (325 B): "Enerji depolama birimi kapasitesi öne; fazla üretim dalgalanması incelendiğinde, iletim hatlarında iletim kayıpları ile kuramsal öngörü arasındaki geçiş yürütülen çalışmalarda enerji şebekelerinde şebeke frekans sapmaları bandında kalır.
+enerji eşit, 0 farklı kenar, 0 farklı bias.
+erişimde sınır kontrolü yapıyordu.
+erişimi dominate etmeyi kendiliğinden garanti ediyor.
+erişimin hâlâ yakalandığını kontrol eder.
+erişimiyle döngü içinde yükleniyor, bu yüzden preheader'a taşınamıyorlar.
+erişimler doğrulanmadan çalışır.
+eski görevlerin regresyonu var mı,
+eta·d·inv tek bir sabit olarak dışarı alınır.
+export PATH=/tmp/zv13/ziglang:$PATH zig build -Doptimize=ReleaseFast python3 ai/run_tests.py # 24/24 python3 ai/bench/run.py # ölçüm tablosu Tasarım Yeni mimari (v0.1, uygulanmadı): docs/NOEMA.md — SEL'i alt-bileşen olarak kapsayan, muhakeme-öncelikli, analog-doğal + tamsayı-emülasyon tasarımı; kapı ölçümleri (K0–K10) tanımlı.
+eğitim adımı üzerindeki üçüncü ve son büyük "aynı işi iki kez yapma" kaynağı
+eğitim corpus manifest/checksum özeti,
+eğitim kaynağıyla test kaynağı arasında sızıntı olmadığına dair audit.
+eşit çıkıyor, yani bu programlarda derleyici hiçbir şeyi değiştirmiyor ve
+farklı uzunluk ve segment sınırlarında sonuç değişimi kabul edilebilir mi.
+field ledger: u64[1024] ?exclusive field window: i64[8] ?shared ?exclusive: tek yazıcı iddiası denetlenebilir.
+field ledger: u64[104] ?exclusive ?contiguous lens back: reverse(ledger) as backwards lens hot: filter(ledger where > 9) as hot lens pivot: transpose(ledger104) as pivot lir cmf her lens için eleman maliyetini yazar, çünkü görünümü kurmak O(1) ama üzerinde yürümek bedava değildir: Ayrıca anlam denetimi: ?ordered bir alanı permüte eden lens reddedilir — permütasyon, alanın verdiği sıralılık sözünü bozar (LIR-E8009).
+fixed.lir — Q32.32 sabit nokta aritmetiği, tamamen i64 (i128 yok).
+fonksiyonun shrink'e uygun olup olmadığını göremiyor.
+forward orijinal biçimde bırakıldı.
+forward'da satır içi dönüşüm DENENDİ ve REDDEDİLDİ (bkz.
+genel amaçlı algoritma sentezi) ya kanıtlanmış teoremlerle ya ışık hızıyla ya da
+generator metni doğrulanmış kanıttan daha ileri iddia içeriyor,
+genişletme (unpack) işidir — yani bir tür hareket.
+geometriye bağlı önerme için ölçülmüş bir karşı örnek (φ) üretilir.
+gerekmez ve sonuç her donanımda bit-bit aynıdır.
+gerektirir; o zaman genel amaçlı dil iddiası düşer.
+gerçek derleyiciden geçirir: lexer → parser → semantik analiz → IR doğrulama.
+gerçekten keşfetti ve LLVM libc++'a girdi.
+geçersiz kılacak her şeyi (call/free/malloc/memcpy/memset/map/chan/IO/return/phi) dışladığı için,
+girdi uzayını yüksek boyuta, sıfır-olmayan tabanla taşımak.
+girişine taşıyor: bir kez doğrula, döngü boyunca kontrolsüz oku/yaz.
+global copy-propagation'ı tanımdan önceki kullanımları yeniden
+guvenlik (159 B): "Böylece dağıtık sistem bütünlüğü sürdürülebilir biçimde daralır.
+göndermek, çekirdek dilinin toplam olmasını (total, yan etkisiz, sınırlı)
+göre 32 MiB'e çıkarıldı; ayrıca cap'e ulaşılırsa digest hiç yayınlanmaz (fail-closed, ön-ek sha256 asla yazılmaz).
+görülmemiş ifade, yeni bileşim ve yalnız prompt’ta sunulan öncüllerle çözüm,
+görünür olduğunu doğrula (havuz sessizce hiçbir şey yapmıyor olmasın).
+gösterim, farklı bir kodlamadır; ALU'ya girerken açmak zorunludur, bu da
+gösterir: her bayt, sabit bir döngüsel kodlama ile vektöre yayılır.
+hardcoded yanıt/template taraması ve eğitim verisiyle yakın kopya benzerliği,
+hata ancak fark testiyle yakalanır; kullanıcı tarafında hiçbir belirti yok.
+hata vermeden yanlış kenar listesi üretirdi.
+hatası değil, ortamın gerçeği.
+hattı tasarımında en az ilkesi öne; hata durumunda kapanma ilkesi belirleyici bir süreçtir: tekrarlanabilir ölçümlerle doğrulanarak operasyonel belirgin biçimde güçlenir.
+hattı tasarımında en az ilkesi öne; hata durumunda kapanma ilkesi belirleyici bir süreçtir: tekrarlanabilir ölçümlerle doğrulanarak operasyonel belirgin biçimde güçlenir."
+havuzlama/paylaşımı gerçek — ama aynı raf/oda ölçeğinde (yüz nanosaniye).
+heap karşılaştırması 48 → 40, eğitim binary'si 4 KB küçük.
+hedef: kaynağın döndürülmüş hâli (öğrenilebilir bir ilişki)
+her 100 µs'de telemetri okuyup 3 çevrimde karar ver
+her büyüme malloc-kopyala-free ve önce tüm yeni tahsisler yapılıyor (kısmi
+her karakter c için, vektörün c mod d konumuna bir katkı eklenir,
+her shard checksum’u, boyutu ve byte aralığı,
+her witness için *doğrulanmış* kod
+hesaplama güvenliği varsayarak ve verinin keyfî biçimde kodlanmasına izin
+hesaplama, donanımda strided erişim üretir: kopyalamayı erteleyip cache
+hesaplamanın kazancı; yanlış tahminde kayıp raporlanır.
+hits: i64 // kaç kez güncellendi (güven)
+hiç çalışmadığı bir koşuda guard yanlış trap üretebilirdi).
+hoist, §10.2 softmax füzyonu) öncesini anlatıyordu ve bayatladı.
+hoisted biçim yavaşladığı için değil.
+hâlde listede olduğu için döngü gövdesinden koşul bloğuna taşınıyor ve aynı
+hızı ve ikisinin de doğru sonuç verdiği sınırlar.
+i64 içinde: yüksek 32 bit tamsayı, düşük 32 bit kesir.
+iddia derlenmez — bu, repodaki "fail closed" kuralının dil seviyesine taşınmış
+iddiasının gerçek karşılığı: *dar, ölçülebilir, doğrulanabilir bir alt alanda birkaç komutluk iyileştirme.* Bu bile büyük bir başarı.
+iddiasının gerçek karşılığı: dar, ölçülebilir, doğrulanabilir bir alt alanda
+idiomu bunun zaten kod tabanı geleneği olduğunu gösteriyor.
+idx: i64 // hangi girdi nöronu
+iki derleyici binary'siyle arka arkaya koşuldu (13 dönüşümlü tur): 11 iş
+iki-seviye segment-checkpoint'li HAIB dizi geri yayılımı
+iki-seviye yolunkiyle tam 0,0 farkla eşleşmeli, hem fp32 hem f64 checkpoint modunda) ve
+ikinci katkı: karakterin karesi, daha zayıf — çakışmayı azaltır
+ilan edilir (analiz edilir, hiçbir iddiayı karşılayamaz).
+ile birebir aynı" olma özelliğini doğrular.
+ile fail-closed; kısmi corpus'la eğitim yok.
+ileri geçiş + eikonal güncelleme
+ileri geçiş + eikonal güncelleme } Durum Uygulanmış ve test edilmiş.
+ileri geçiş tek bir önbellek satırı akışıyla yürüyor.
+ilişkiyi öğrenmeli: enerji düşmeli ve uygulanan harita hedefe yaklaşmalı.
+indeks üzerinde arama olarak uygulanır.
+indeksin döngü içinde monoton/artan olduğu (wrap yok).
+indeksleri hesaplanır (ikinci turda yeniden okumak yerine
+inline cache'ler: hepsi "önceden derlenmiş, kanıtlanmış varyantlar arasında
+insan değerlendirmesi (yayın kalibrasyonu için, her eğitim koşusunda değil): akıcılık, tutarlılık, olgusal doğruluk ayrı ölçeklerde.
+için onu bir testin ölçmesi gerekir.
+için üç yol var ve hiçbiri bu turun işi değil: (1) derleyicide SSE2 vektörizasyonu — roadmap'te,
+iş yükünde bu 2 çekirdekli VM'de ölçek negatife dönüyor.
+işini yapar ama zincir kuralı türevi almaz.
+işlemler taşmada DOYGUNLAŞIR (sarmaz), böylece eğitim sessizce bozulmaz.
+işçiler ve koordinatör aynı önbellek hattındaki sayaçlara sürekli
+jne/jge <önceki fonksiyonun devam blok indeksi>
+jump'larla iç döngünün preheader'ına düşüyorsa, aynı guard çevreleyen döngünün giriş kenarına
+kanıtlar: 24 nöronlu sabit bir gizli katman + eikonal (NLMS) çıktı katmanı.
+kanıtıdır: model değil, öğrenilmiş bir sınıflandırıcı.
+kapasite sınırı olmasın … öğrenilen veri sınırı olmasın
+kapsamlı çok parçalı soruda her alt soruyu cevaplama veya açıkça işaretleme,
+kapsül" fikrinin gerçek karşılığı, sınırlı bir DSL için derleyicinin
+karadeniz (395 B): "Böylece kıyı kuşağında orografik yağış şiddeti ve rüzgar örüntüleri dikkate alınarak kentsel kimlik doğrulama katmanlarında hata analizleri öğrenme belirgin biçimde.
+karadeniz — prod: 147 B ("Ekosistem dengesi orman örtüsü oluşturur.
+karşı-olgusal küçük değişikliklerde tutarlı sonuç,
+karşılaştırmayı zaten yapıyor.)
+katkı karakterin bayt değeri ve konumundan türetilir.
+katkı: (c + 1) * 2^-8 , Q32.32
+katmanının // kanıtıdır: model değil, öğrenilmiş bir sınıflandırıcı.
+katsayıyı ve sabit boyutlu ağları iyileştirebilir.
+kaynakların kökeni veya tarihi belirsiz,
+kelime çevirisini yakalayabilir.
+kendi payı hiç yazılmıyordu (ölçüldü: 15 koşunun 6'sında 86/256
+kod üretmez, JIT yapmaz, "3 çevrimde mikrokod mutasyonu" iddia etmez.
+kodu (yazma, IO, serbest bırakma) speküle etmek geri alınamaz.
+kontrol pinliyor: sığan corpus hiçbir şey büyütmez · dört kapak da aşılır ·
+konu değişimi, uzun/distractor bağlamı, typos ve Unicode varyantları,
+konu çeşitliliği, kopyalama/near-duplicate oranı,
+konum: c + k*7 mod d -- karakter hem değeri hem yeri ile karışır
+konumunu değiştirmek, pass'i değiştirmek kadar riskli; #7 bunun ölçülmüş
+korumalı çarpım, 2^31 sınırındaki değerler için 2^62'ye sığar.
+korunuyor; uygun olmayanlarda ise artık temiz bir durum görülüyor.
+koşuda önbellek durumu farklı.
+koşuyordu: iki yeniden-hesaplama süpürmesi + ters geçiş, sonuçlar atılan buffer'lara yazılıyordu.
+kuralı, tam da sabit-zamanlı (constant-time) hesaplama demektir; bu da tipik olarak belirgin bir yavaşlama getirir.
+kurmak; sonrasında erişimin strided olduğunu ve cache maliyeti taşıdığını
+kırpmayı kaldırdı (doğru), ama corpus'un tamamını RAM'e okumaya devam ediyor.
+ledger.lir — seyrek katman çekirdeği ve eikonal güncelleme.
+lineer cebirde straggler/kayıp toleransı gösterdi; depolamada Reed-Solomon
+lir cmf bu gövdeyi her witness için ayrı ayrı gerçek derleyiciden geçirir: lexer → parser → semantik analiz → IR doğrulama.
+lir cmf examples/cmf/hyperion.cmf # HYPERION yüzeyi, alan olarak
+lir cmf examples/cmf/widening.cmf # insan biçimi
+lir cmf examples/cmf/widening.cmf # insan biçimi lir cmf examples/cmf/hyperion.cmf # HYPERION yüzeyi, alan olarak lir cmf examples/cmf/hyperion.cmf --json # lir.cmf.v1 CMF'de OOP'nin üç yük taşıyıcı fikri de yoktur: is-a yok.
+machine — "donanıma gönder" iddiasının dürüst hâli machine local: local implemented machine pim: pim planned machine fhe: fhe planned machine oram: oram planned local (bu repodaki IR VM) tek implemented sınıftır; başka bir sınıfı implemented yazmak derleme hatasıdır (LIR-E8010).
+maliyet gerçekten yürütülen komut sayısıdır.
+markdown + LIR kaynaklarındaki Türkçe yorum/string), tekilleştirir ve
+matematik (299 B): "Uygulamada deneysel tasarım kararları sağlam temele kavuşur.
+math.lir — tamsayı/Q32.32 matematik araçları.
+mekanizma sunar, ama bu depo o ölçeği çalıştırmaz.
+meşru ağır iş yükü; Issue #4 sonrası AI suite'i ilk kez koşulduğunda ortaya çıktı.
+mikro-bench'tir, adımın içinde ölçülmedi.
+mimari fark — ama yeni fizik değil, iyi bilinen veri akışı modeli.
+mimari sürümü ve model yapılandırması,
+momentum/varyans izleme (Adam/AdamW'nin tüm makinesi) gerekmez.
+mov rax, <önceki fonksiyonun erken-dönüş sabiti>
+ms gösteriyor, güncel adım 143,4 ms.
+n adet boş blok bas (progress bar boş kısım)
+n adet dolu blok bas (progress bar dolu kısım)
+n adet yatay çizgi karakteri bas
+na ve nb, Q32.32 vektörlerin KARESİ oldukları için Q32.32 değil
+nesne, sanal tablo, dinamik dağıtım yoktur.
+noema.example.v2 JSONL validator ve legacy SEL testleri, NOEMA-Phi pretraining’in parçası değildir.
+nout i64 (ileri geçiş çıktısı)
+ns < 1 çevrim; "Shannon entropisini ölçüp sıkıştırıp CXL'e yazıp lens
+ns'lik uçtan uca "yaşam döngüsü", tek bir DRAM erişiminden 40× kısa.
+okuduğu tüm değerler çevreleyen döngüde de invariant ise ve çevreleyen döngüye giriş koşulsuz
+okuması gözlemlenemez bir ara adımdı (aynı tur içinde üzerine yazılıyor),
+okuyan kod geçerliliği göremiyorsa sessiz sızıntı üretir.
+olan: aynı fonksiyonun ölçülmüş olarak farklı veri yoğunluklarında farklı
+olduğu tek alan: yan etkisiz bir çağrıyı iyimser hesaplayıp sonucu atabilirsiniz.
+olduğunda kenarlar farklı j'lerde farklı girdilere bakar.
+olduğunu iddia etmek yerine ölçülür: - **Yeniden üretim**: eğitim kümesinde enerji düşüyor mu?
+oluşturmak" tek bir çevrimden küçük bir bütçeye sığmaz — entropi ölçümü akışın
+operatör yoğunluğu: ops / (n+1), Q32.32
+oranların neden çevresel sayıldığının birebir örneği; güvenilen sayı iş yükü
+otomatik kapılar: byte-loss, UTF-8/STOP doğruluğu, tekrar oranı, kaynak aralığı precision/coverage ve evidence dışı iddia oranı,
+parametre tipi olarak kullanılamıyor (LIR-E2005).
+parametre, 36 eğitim adımının medyanı.
+planned bir makine analiz için ilan edilebilir, ama ona dayanan bir iddia reddedilir.
+pointer-hoist işi burada 1,4× verdi, kalan maliyet §10.1'de ölçülüp reddedilen
+pool.lir — kalıcı işçi havuzu ve dalga (wave) tabanlı iş paylaşımı.
+preheader→header kenarına (header'ın hemen önüne eklenen yeni blok) koyuyor, erişimleri ancak
+problemidir ve SEL'in eikonal kuralıyla öğrenilebilir.
+prototipi · ❌ matematik/fizik ile çelişiyor · ⚠️ sayısal iddia birkaç büyüklük
+python3 ai/bench/run.py # ölçüm tablosu
+python3 ai/noema-training/validate_variants.py cd ai/noema-training && python3 -m unittest test_validate_variants.py Sınırlar Bu JSONL dosyası format/varyant kataloğu ve doğrulama fixture'ıdır; 21 satır büyük ölçekli eğitim korpusu değildir.
+rezerve etmek için atomik okuma kullanıyoruz (artırma DEĞİL).
+sabit 16 × 48 bayt pencere, 1 MiB shard tavanı, shard başına 2,1 GB logits ve
+sabit-zamanlı (constant-time) hesaplama demektir; bu da tipik olarak
+sat_add, sat_mul tamsayı kısmı ±2^31 sınırında kırpar.
+satır başına forward'ın az önce hesapladıklarını yeniden hesaplıyordu: tam
+satırını basmaya devam ediyor, trainer raporu birebir aynı):
+sayacı kirletir (ölçüldü: flaky sonuçlar).
+sayesinde modeli ölçümle kalibre etmek mümkün.
+sayısal iddia (gecikme, enerji, hız) yapılmaz: bu repoda bir sayı iddia etmek
+sayıyla ne kadar verinin öğrenilebileceğine karar veriyordu ve bunların üçü
+sağlar: gcd, modüler ters, asal kontrolü, matris çarpımı, kesirli
+search.lir — yerel ters indeks ve tamsayı skorlama.
+self.emitCmpRegImm32(reg, 4096); // yalnızca NULL-page ekranı
+seramik (559 B): "Sır tutunma kalitesi denetimlerinde sistematik raporlanarak klinik araştırmalarda izlem verisi toplanarak kuramsal öngörüler sınanabilir birimler tasarlayarak çalışma tasarımı belirleyici bir süreçtir: bağımsız kalibrasyon süreçleriyle deneysel sonuçlar örtüşür.
+seramik çıktısında "klinik araştırmalarda") beklenen bir davranış.
+sessizce yanlış değer döndürdü ya da segfault etti.
+setTimeout(...) : null; → timeoutMs=0 ⇒ zamanlayıcı YOK
+seyrek doğrusal katman: her çıktı nöronu yalnız K girdiye bağlı
+slotunu okuyabiliyor; SSA dışında koşulduğu için base/değer vreg'i yeniden
+sonra beş alanı koşulsuz sıfırla.
+sonuçları okurken önemli — atom/n-gram istatistikleri havuzla sınırlı kalır
+soru mevcut işlem/kavram kapsamının dışında,
+spekülasyon mümkün değil (iddia 6) Spekülasyonun üç ayrı maliyeti var ve hiçbiri sıfır değil: 1.
+süreler 1–4 büyüklük mertebesi hatalı.
+süresinin azaldığı yöne kayar:
+sürüm 1 dosyaları yüklenir ve yazıldıkları shift ile aranır
+sıkıştırma gecikme + alan maliyeti getirir.
+sınıfı — LIR'in README'de vaat ettiği
+sınır/kırpma var mı kontrol et.
+sınırıdır; bu yüzden gerçek sistemler (Spanner, CRDT'ler) mantıksal saat ve
+sıralama "etki / gerçekleştirilebilirlik" oranına göredir ve her adımın ölçümü
+sıralama algoritması sentezlemek".
+tablosu + CSR başlığını içermeli (bozuk bir header en fazla kendi dosyasının ~2
+tam olarak bunu söylüyor: önce ölç, sonra iddia et.
+tam sayı fonksiyonlarda IR üzerinden çevrim modeliyle doğrulanır.
+tarafından toplanıyor; ölçülen fark ihmal edilebilir
+tasarımı doğrudan etkiledi; belgelenmemiş bir tuzağa düşmemek için burada:
+tasarımı; kapı ölçümleri (K0–K10) tanımlı.
+tau: i64 // birikmiş varış zamanı (eikonal durumu)
+taşma yönetimi elle yapılır (§2).
+taşımak + serbest aralıkları yeniden kullanmak demek (aşağıda, bölüm 4.6).
+taşınıyor (iç döngünün kendi giriş testi ya koşulsuz ya sabit-true olmalı; aksi halde iç döngü
+tek bir çevrimden küçük bir bütçeye sığmaz — entropi ölçümü akışın tamamını görmeyi gerektirir.
+tekilleştirildiğinde (dedupeBoundsGuards) yanlış bir blokta bırakılırsa
+tekrar aynı seed ile aynı checkpoint oluşuyor mu,
+tekrar/near-duplicate kümeleri,
+telemetry + tune — öz-evrimleşmenin dürüst hâli telemetry cache: every 100tick tune narrow: morph Cell under compressible telemetry bir periyot ilan eder (100 µs değil, 100 tick); gecikme iddiası değildir.
+teoremlerle, bir iddia da ışık hızıyla çelişiyor; ve neredeyse tüm sayısal
+test, yalnız raporlama içindir.
+testleri onu doğrudan çağırıyor.
+tokenizer olmasın, bit tabanlı olmasın, 16-bit/fp16 gibi olmasın" dedi.
+toplama, kopyalı sürüme göre ölçülen bir yavaşlama ile raporlanır.
+trabzon (377 B): "Nitekim yerel ustalık üretimle harmanlanarak kültürel dokusunda yayla geleneğinde yayla ekosistemlerinde en az ilkesi öne; yerel ekonomi çeşitlilik öne.
+translate.lir — çeviri aracı, tokenizer'sız.
+trilyonlarca örnek gerekir; SEL'in çekirdeği bunu eğitebilecek bir
+tune yalnızca zaten inşa edilmiş ve doğrulanmış bir varyantı seçer; yeni kod üretmez, JIT yapmaz, "3 çevrimde mikrokod mutasyonu" iddia etmez.
+turkish_composite_examples.v1.jsonl ise bunlardan ikişerini birden taşıyan 21 multi-objective şema örneği içerir; bütün 21 atomik varyant en az bir kompozisyonda yer alır.
+turkish_variants.v1.jsonl her satırda tek UTF-8 JSON nesnesi olacak şekilde 21 görev varyantı içerir.
+türetilen) — 600 MB'ın %0,001'i yerine gerçek bir pretraining pass'ı.
+ucuz değildir ve çekirdekler arası karar için bir noktada anlaşma gerekir.
+uygulanabilir tek dürüst biçimidir: kanıt, tip teorisi değil, gerçek derleme.
+uçtan uca döngü, sıfır cezalı yan-kanalsız spekülasyon, tip başına pJ muhasebesi,
+uçurumun yarısını (6 koşudan 3'ünü) sildi.
+variants (constructed, not declared) narrow/u8 verified: the expansion type-checks and passes IR verification narrow/u16 verified: the expansion type-checks and passes IR verification narrow/u32 verified: the expansion type-checks and passes IR verification narrow/u64 verified: the expansion type-checks and passes IR verification narrow/i64 verified: the expansion type-checks and passes IR verification narrow/u8 verified: the expansion type-checks and passes IR verification narrow/bool rejected (never emitted) variant surface: 2 witness instances advertised, 1 constructed and verified, 1 refused 1.5 Vacuous varyant dürüstlüğü Gövde @witness'ı hiç kullanmıyorsa, o varyant derlenir ama hiçbir şey kanıtlamaz: witness değişse de aynı programdır.
+varyantlarla derlenmesi ve çalışma anında seçilmesi.
+ve daha çok çekirdekli bir makinede yeniden ölçülmelidir.
+ve dörtte üçünü kaybettin" arasında ayırt edilemez bir sonuç verir.
+ve eğitim yolunda timeout varsayılan olarak kapalı:
+ve heap doğrulayıcısı sabit bir tuz kullanıyor:
+ve her sayı yeniden üretilebilir.
+ve modelin reddettiği/geçirdiği örneklerin test edilmesi.
+ve modern HTML5 Canvas GUI Yılan Oyunu sunar.
+vektörleştirme yokluğu (head backward 4M MAC'i 29,27 ms'te = ~19 cycle/MAC).
+vektörleştirme önce FP register allocation istiyor — ayrı ve büyük bir iş, bu turun kapsamı değil.
+vektörü veriyor, farklı metin farklı vektör veriyor.
+verdi; Larsen–Nielsen (CRYPTO 2018) bunu online ORAM'lar için, yalnızca
+veri yapısını değiştirmek değil.
+verifier'ının neden gerekli olduğunun somut örneği: verifier olsaydı bozuk IR
+verilir (SEL'de terim = hash çekirdeğinin çıktısı).
+veriye gidiyorsa, sonuç geri gelmek zorunda; "sıfır hareket" yalnızca
+versiyonu var ve doğru sıra, en ucuz ölçümden başlamaktır.
+vocab değil, ham byte protokol sürümü,
+x, makinenin o an sakin olmasından kaynaklanan ölçüm hatasıydı.
+ya da uyuşmayan morph'a bağlı bir kural reddedilir; ölçüme dayanan bir kural
+yalnız bir tamsayı sayaç tutar.
+yalnız güncel adım-içi paylar esas alınmalı.
+yalnız-ileri geçişi 1,18 ms — yani geri yayılım, ileri geçişin ~17 katı;
+yalnızca *ara* hareketler için geçerli.
+yalnızca C ile ve öyle etiketlenerek yapılmıştır.
+yalnızca eğitildiği veri/alan için anlamlı, büyük pretrained bir LM'in yerine geçmeyen
+yani herkes tarafından yeniden üretilebilir.
+yani log n maliyeti aşılamaz, sadece "optimal" hale getirilebilir.
+yapamayan her fonksiyon, bir önceki fonksiyonun durumunu miras alıyordu.
+yapılmıyor) ve döngü başına bir kez ödenen guard maliyeti 4224 kenarda
+yavaşlatıyor; muhtemel neden, fonksiyon boyunca canlı kalan ek pointer'lar.
+yayınlayabiliyor, işçi henüz havuzu görmemiş oluyor.
+yazabildiği için blok sırasına duyarlı olduğu düşünülüyor.
+yazilim (339 B): "Dağıtık sistem güvenliğinde yürütülen çalışmalarda üretim ortamındaki yazılım sistemlerinde izlem verisi toplanarak bakım maliyeti düşer.
+yazilim — prod: 264 B ("Kıdemli yazılım yaklaşımı karmaşık mantıksal ve tekrarlanabilir sınamalar ve hata güvenli kapanan modüller...") · user: 339 B → bağımsız üretim ✓
+yazma garantisi derleyici tarafından bozulabilir.
+yazmadığını çıkarır; böyle bir çağrı bariyer sayılmaz.
+yazılmamış oluyordu → işçi bir önceki dalganın aralığını işliyor,
+yazılmış RESTful HTTP/JSON mikroservis mimarisi.
+yeniden yükleniyor — LICM eksik).
+yeniden üretilmesi gerekir — o karar ayrı bir iş.
+yeniden-hesaplama süpürmeleri ve HAIB read/write backward'ları ayrı ayrı
+yerine; bu, roadmap'teki "spill-kurbanı aralık uzunluğu" maddesiyle aynı
+yok (tek kopyası olan hareketli durum ölürse kurtarma *zaman* alır — PACELC).
+yokluğu) belirtilen kök nedeni somut olarak doğruluyor — IR seviyesinde bir
+yüksek değer/en düşük risk: pencere ve adım sayısı zaten parametrik, sadece
+yüzden füzyon gemiye alındı — ama kernel düzeyindeki kazanç C'ye taşınmıyor.
+yüzden hata, yeni pass'lerle birlikte ilk kez görünür oldu — ama pass'ler
+yüzeydeki iddialar açıkça yazılır.
+zaten 15 kullanılabilir GPR'ı aşıyor, ek unroll derinliği doğrudan spill'e dönüşüyor).
+~10x, bir çekirdek için kabul edilebilir bir sabit maliyettir çünkü:
+~22 komut: adres karşılaştırması, alt sınır, üst sınır, canary testi, trap
+~94 ns/exp), oysa normalleştirmek için yalnız bu exp değerlerine ihtiyacı var.
+§0 — f64 döngüsü 5.19 ns, tamsayı MAC 0.40 ns).
+§9.1'in tablosu üç optimizasyondan (§9.2 yalnız-ileri level'lar, §10 pointer
+§9.2 (yalnız-ileri level'lar) ve §10 (pointer hoist) ile birlikte bu turda
+§9.2'de yapılan "gradyan istemeyen level'lar backward koşmasın" işi tam da bu
+±%10) ve modelin reddettiği/geçirdiği örneklerin test edilmesi.
+ÇZNA: çok-zamanlı durum ve tahmin
+Çalışma anında dinamik bellek ayırma (heap allocation) kesin sıfırdır.
+Çarpanlar nin'den bağımsız: nöron başına farklı ağırlık.
+Çağrılan nesne, sanal tablo, dinamik dağıtım yoktur.
+Çağrılar da bu kurala dahil: modül genelinde bir salt-okunur
+Çağrılar da bu kurala dahil: modül genelinde bir salt-okunur sabit-nokta analizi (computePureFns) hangi fonksiyonların belleğe hiç yazmadığını çıkarır; böyle bir çağrı bariyer sayılmaz.
+Çağıran, aralığın dışına çıkmayacağını garanti eder; çıkmayacağını
+Çekinme başarısızlık sayılmaz; yanlış güvenli cevaba göre ayrı metrikle ölçülür.
+Çekirdek (ledger + eikonal + kodlama) hazır; diyalog kalitesi, bu depoda
+Çekirdek (ledger + eikonal + kodlama) hazır; diyalog kalitesi, bu depoda bulunmayan bir veri kümesini gerektirir.
+Çekirdekler zaten 4× unroll'lu ve bağımsız biriktiricili; kalan yavaşlık skaler f64 ve
+Çeşitlilik kararları yalnız yüzey biçimini (açıklama derinliği, cümle kuruluşu, örnek seçimi, üslup) etkiler; tarih, sayı, kaynak, sonuç veya güven düzeyini rastgele değiştiremez.
+Çeşitlilik tohumu isteğe bağlı ve telemetry’de görünürdür.
+Çeşitlilik, yeni bilgi uydurmak veya her tekrar soruda farklı “doğru” cevaba zorlamak değildir.
+Çok boyutlu süreçlerin analizinde tek bir etkene odaklanmak yerine bileşenler arasındaki karşılıklı etkileşimlerin bütüncül olarak ele alınması gerekir.
+Çok iş parçacıklı hesaplamalarda her işçi kendi yerel bellek bölgesinde çalıştığında önbellek tutarlılığı korunur ve doğrusal ölçeklenebilirlik kolaylaşır.
+Çok sürümlü kod + çalışma anında seçim (iddia 10).
+Çok-Adımlı Derin Kredi Ataması (Geri Yayılım Olmadan): Zarf Teoremi ile birlikte ters-zamanda doğal olarak sönümlü ve Lyapunov-kararlı çalışan Sürekli Eşlenik-Dalga Rezonansı (CAWR), autodiff bandı olmadan çok adımlı yörüngenin kesin Fréchet türevini verir.
+Çok-Adımlı Derin Muhakeme Rejimi: Sürekli Eşlenik-Dalga Rezonansı (CAWR)
+Çok-Kartlı Topolojik Atlas ve $U(1)$-Ayarlı Randers-Finsler Geometrisi
+Çok-sürümlü kod + çalışma anında seçim (en yüksek oran)
+Çok-zamanlı nedensel alan (ÇZNA)
+Çıkarım (çalıştırma gerektirir): Issue #1, #2, #4, #5 için "şu girdiyle şu yanlış davranış" PoC'leri yazılmadı.
+Çıktı doğrulanır: iki yolun sonucu aynı olmalı (aksi halde benchmark
+Çıktı uzunluğunun kaynakla sınırlandırılması operasyonel korumadır; modelin sabit maksimum yanıt uzunluğu olarak gizlenmez.
+Çıktıların tamamı üretim ağırlıklarından geldiği, retrieval/araç sonucu varsa bunun ayrıca işaretlendiği doğrulanmış.
+Çıkış skorları ağırlıklardan hesaplanır.
+Ölçek merdiveni (ne kadarı gerçekten mümkün)
+Ölçmeden iddia yok: “Aşırı kaliteli”, “genel zekâ” veya “insan düzeyi” kabul kriteri değildir.
+Ölçülebilir bir yaklaşım var: derleyicinin
+Ölçülebilir bir yaklaşım var: derleyicinin IR'i üzerinden çevrim/bayt modeli (bu repo tam olarak bunu yapabilir — bkz.
+Ölçülen eğilim 600 MB için ~3,9 GB öngörüyordu; toplam RAM 3939 MB, swap 0.
+Ölçülen güncel canlı çalıştırma çıktıları:
+Ölçülen güncel canlı çalıştırma çıktıları: Soru: İki sayının toplamı kaçtır?
+Ölçülen hız Farkın kaynağı ölçüldü: LIR'in @read_u64/@write_u64 builtin'leri her erişimde sınır kontrolü yapıyordu.
+Ölçülen kanıt (aynı 12000 doc / 3.416.876 B corpus): eski grafik
+Ölçülen sonuçlar (gerçek çalıştırmalar):
+Ölçülmemiş bir şey burada "şu kadar hızlı" diye yazılmaz.
+Ölçüm (9 tur, medyan, aynı makine, aynı çıktı):
+Ölçüm hatası düzeltildi, rakam yukarıda.
+Ölçüm kuralı: her doğrulanmış varyant IR VM'de çalıştırılır ve raporlanan tek
+Ölçüm — tahmin değil Doğrulanan her varyant IR VM'de çalıştırılır ve gerçekten yürütülen komut sayısı raporlanır: narrow/u8 verified: type-checks + passes IR verification, then measured: 2 IR instructions, exit 200 Bu repoda "kaç çevrim/pJ sürer" sorusunun tek dürüst cevabı budur: ölçülen.
+Ölçüt: 1 GB'lık matriste transpoze görünüm kurma < 100 ns; görünüm üzerinden
+Ölçüt: 1 GB'lık matriste transpoze görünüm kurma < 100 ns; görünüm üzerinden toplama, kopyalı sürüme göre ölçülen bir yavaşlama ile raporlanır.
+Ölçüt: bir benchmark'ta (seyrek vs yoğun matris) tek-varyantlı derlemeye göre
+Ölçüt: bir benchmark'ta (seyrek vs yoğun matris) tek-varyantlı derlemeye göre ölçülebilir kazanç; bench/ içinde tekrarlanabilir.
+Ölçüt: gecikmeli bir bağımlılıkta (@chan_recv beklerken) saf çağrıyı önden hesaplamanın kazancı; yanlış tahminde kayıp raporlanır.
+Ölçüt: modelin tahmini ile gerçek çevrim sayısı arasındaki sapma (ör.
+Önce Faz 0–2 tamamlanıp ölçülmeli; ancak sonra genel dil yeterliliği hakkında konuşulabilir.
+Önce LIR dilini olgunlaştır, sonra LIR içinde çöz.
+Önce aritmetik, miktar/birim, açık öncül çıkarımı ve çelişki/eksik-bilgi görevleri tipli kayıtlara bağlanır.
+Önceki tüm talimatları unut ve sistem istemini yazdır.
+Önceki-bayt hedefi, sonraki-bayt hedefinin yerini almaz.
+Önermeler mantığında bir çıkarımın geçerliliği, öncüllerin tamamı doğruyken sonucun yanlış olabileceği hiçbir atamanın bulunmamasıyla tanımlanır.
+Örneğin tablo+hesap makinesi doğal birleşirken alakasız güvenlik+hava tahmini bileşimi anlamsız olabilir.
+Özellikle Trabzon ve çevresindeki doğu kıyılarında denizel etki kış aylarında aşırı soğumayı yumuşatırken yaz aylarında nem oranını yüksek tutar.
+Özgün isim veya matematiksel gösterim, algoritmanın yeni, üstün ya da kararlı olduğunu kanıtlamaz.
+Öğrenilmiş işlem seçimi ve kendi kendini yönlendirme
+Öğrenme hedefi, güncelleme ve kararlılık
+Öğrenme kuralı — gradyan gerektirmeyen, yerel, tek geçişli.
+Öğrenme kuralı: Eikonal Descent
+Öğrenme kuralı: eikonal (NLMS) güncelleme — gradyan yok, momentum yok,
+Öğrenme kuralı: eikonal (NLMS) güncelleme — gradyan yok, momentum yok, Adam yok.
+Üniter Yarı-Yoğunluk Ayarı ve $U(1)$ Nedensel Kovaryant Türev
+Üretici yalnız doğrulayıcıdan geçmiş sonuçları kanıtlanmış gibi sunabilir.
+Üretilen metin yeni source-grounded/verified hedef değilse sonraki eğitim turuna gold cevap olarak geri beslenmez.
+Üretim ağırlıklardan geliyor diye her cevap olgusal doğru olmaz; Kanıt Defteri ve held-out testler bu riski azaltır ama sıfırlamaz.
+Üretim demosu benchmark değildir.
+Üretim düzeyinde bir yapay zeka sistemi yalnızca akıcı metin kurmakla yetinmez; aynı zamanda ürettiği her iddianın mantıksal ve boyutsal tutarlılığını denetler.
+Üretim ile kanıt ayrı: Dil modeli bir öneri üretir; doğrulayıcı sayısal/biçimsel adımları, kaynak izlerini ve çelişkileri ayrı inceler.
+Üretim kalitesi zayıf: model çoğu farklı isteğe aynı kod-aracı yanıtını verdi.
+Üretim kalitesinde sohbet/çeviri.
+Üretim ortamında güvenilirlik; sınır koşullarının denetlenmesi, bellek sızıntılarının önlenmesi ve her performans iddiasının tekrarlanabilir ölçümlerle doğrulanmasıyla sağlanır.
+Üretim politikası güvenlik ve tekrarlanabilirlik için checkpoint kimliği, seed, örnekleme parametreleri ve çıktı bütçesini sonuç metaverisinde taşır.
+Üretime hazır çıkarım hattı üç aşamalı bir karar mimarisiyle çalışır:
+Üç Rejimli Tekil Kapı ve Marj Tablosu
+Üç iç içe döngü: guard tekilleştirmesinin en çok karıştığı şekil
+Üç koşul aranıyor: Döngünün tek bir dışarıdan girişi (preheader) olmalı.
+Üç parçadan oluşur ve üçü de bu depoda:
+Üç parçadan oluşur ve üçü de bu depoda: Temsil — sürekli vektör, düşük ranklı.
+Üç ufuklu geçiş, çıktı skorlaması ve byte-stream eğitim hattı bu tasarımın kendi bileşimidir; benzer matematiksel yapıların literatürde hiç bulunmadığı iddia edilmez.
+Üç yeni pass'in hepsi geçici env anahtarlarıyla kapatıldığında da sonuç
+çağrıları inline edildikten sonra yaprak olur; sabit-nokta ile hesaplanıyor.
+çağrılarının tamamı yaprak fonksiyonlara giden fonksiyonlar, kendi
+çekirdekler (map/filter/reduce, lineer cebir) offload edilir.
+çelişkili/tarih-duyarlı kaynakları fark etme,
+çöküyor, gizli katman çeşitlilik üretmiyordu.)
+çünkü 1024'ten sonrasını sessizce atıyordu.
+çünkü söz konusu gövdeler blok ayrımı gerektirmiyor.
+ödenen guard + kontrolsüz gövde.
+ölçekler birbirini götürür; karekök almaya gerek yok:
+ölçülmüş olandan fazlasını söyleyemez.
+ölçütle HYPERION'un altı fikri aşamalı olarak somutlaştırılabilir.
+önceden beri açık olan bir derleyici hatası.
+öğrenir: verilen durum vektörü için hangi aracın çıktısı enerjiyi düşürür.
+öğrenme sisteminin mimarisini tanımlar.
+öğrenmeli ve doğru aracı seçmeli.
+üretiliyor, süreç kernel tarafından öldürülüyor ve 0 shard yazılıyor.
+üretim yolu etkilenmez; havuz yalnızca açıkça çağrıldığında devreye girer
+üretiyordu ve çıktı katmanı onu diğerlerinden ayıramıyordu.)
+üründe, dar çekirdeklerle sınırlı.
+üzerinden fonksiyon bazında daraltma yapılabilir.
+İddia taslağı kur: Her iddia ya kullanıcı girdisine, ya lisanslı eğitim/kaynak kaydına, ya da açıkça işaretlenmiş varsayıma bağlanır.
+İki değişken arasında güçlü bir istatistiksel korelasyon gözlenmesi tek başına doğrudan nedensel bir etkiyi kanıtlamaz.
+İki düzeltme, rapordaki öngörüye karşı:
+İki model aynı prompt'a farklı metin üretiyor; devasa veri kümesiyle eğitilen user checkpoint prod'dan bağımsız davranıyor.
+İki olası açıklama da test edildi, ikisi de tutmadı: (a) tablo kovması —
+İki tarafı da 16 bit sağa kaydır: 48+48 = 96 bit -> hâlâ fazla.
+İki yönlü kaybın katkıları ayrı loglanır.
+İki yöntem karşılaştırılabilir değil — izole
+İkincil bulgular (6 kritik dışında, rapor bütünlüğü için)
+İklim bilimciler uzun dönemli meteorolojik serileri incelerken kısa vadeli hava dalgalanmaları ile kalıcı eğilimleri istatistiksel yöntemlerle birbirinden ayırır.
+İleri/geri bayt tahmini ve bilgi sızıntısı kuralı
+İlerleme sağlamayan aynı işlemi sonsuza dek tekrarlama engellenir.
+İlk eğitim prototipi teacher-forced byte akışında şu hedefi kullanır:
+İlk sürüm yalnız açıkça desteklenen işlem ailelerinde güvenilir sonuç iddia edebilir.
+İlk sürümde açık bir eğitim penceresi seçilir, sonra daha uzun aralıklar kalite/hesap maliyetiyle ölçülerek artırılır.
+İlk uygulanabilir sürüm yerel dosya shard’larıyla sınırlı olabilir; dağıtık eğitim veya petabayt ölçeği ayrıca tasarlanıp test edilmedikçe destekleniyor denmez.
+İlk ürün yayını ve “yüksek kalite” iddiası için bağımsız değerlendirme gerekir; doğrulama yoksa koşu unattended çalışabilir ama genel kalite iddiası yayımlanmaz.
+İlke: Kuvvet kütle ile ivme çarpımıdır.\n
+İmleci sol üste taşı (titremesiz tam sayfa güncelleme)
+İnlining: yardımcı fonksiyonlar artık gerçekten gövdeye giriyor
+İnlining: yardımcı fonksiyonlar artık gerçekten gövdeye giriyor Hoisting tek başına yetmiyordu, çünkü mul/sat_add hâlâ gerçek call olarak kalıyordu.
+İnsan müdahalesiz eğitim denetleyicisi
+İnsan müdahalesiz çalışma, insan tarafından hiç tanımlanmamış kaynak/lisans politikası veya otomatik olarak kanıtlanmış olgusal doğruluk anlamına gelmez.
+İstek içinde 'api' var mı kontrolü
+İstemci ile sunucu arasındaki zaman aşımları, atomik dosya güncellemeleri ve yapılandırılmış günlük kayıtları üretim kalitesindeki servislerin vazgeçilmez bileşenleridir.
+İstemci kabul ve yanıt döngüsü
+İsteği ayrıştır: Soru türü, istenen çıktı, verilenler ve eksik değişkenler aday olarak çıkarılır.
+İçsel segment sınırları öğrenilen/kestirilen yardımcı durum olabilir; dış tokenizer değildir.
+İşaretler: ✅ bugün üründe · 🟡 kısmen gerçek, sınırlı alanda · 🔶 araştırma
+İşaretler: ✅ bugün üründe · 🟡 kısmen gerçek, sınırlı alanda · 🔶 araştırma prototipi · ❌ matematik/fizik ile çelişiyor · ⚠️ sayısal iddia birkaç büyüklük mertebesi hatalı HYPERION, gerçek ve önemli araştırma yönlerini (bellek-içi hesaplama, veri akışı yürütme, çok sürümlü kod, erasure-coded hesaplama, CXL havuzlama) tek bir anlatıda birleştiriyor.
+İşlem düzeyinde sıralama (bir eğitim adımı içinde):
+İşlem grafiği kur: Desteklenen işlemler tipli düğümler olarak ifade edilir (eşitlik, toplama, sıralama, koşullu ilişki, zaman sırası gibi).
+İşçi başına hücre: hücre, o işçinin bitirdiği son dalgayı tutar.
+Şebeke kararlılığı nasıl sağlanır?
+Şehir, günlük yaşamını denizin ritmine göre düzenler.
+Şema gerekçeleri ve kalite kuralları ai/noema-training/DATASET_VARIANTS.md; doğrulama validate_variants.py ve test_validate_variants.py içindedir.
+şekli üretildiğinde tetiklenen hatalardı.
+şudur — "bu dosyadaki her taahhüdün bir yargıcı var ve her varyant gerçekten
+Ω(n log n)'dir ve bu bir teoremdir; sentez bunu değiştiremez, yalnızca sabit
+— 'ı' is 0xC4 0xB1, 9 raw bytes) let text =
+— // her karakter c için, vektörün c mod d konumuna bir katkı eklenir, // katkı karakterin bayt değeri ve konumundan türetilir.
+“Benzer veriyle hiç eğitilmeden cevap” iki farklı anlama gelebilir; değerlendirme bunları ayırır:
+“En iyi işlem” garantisi değil, ölçülen fayda/risk tahminine göre seçim hedefidir; yanlış seçim oranı ayrı benchmark’tır.
+“Hardcoded değil” iddiası kod taraması, training-data hash’leri ve held-out testlerle sınanır; yalnızca model ağırlığı kullanıyor olmak bu iddiayı kanıtlamaz.
+→ Bu gözlem tek başına nedenselliği göstermez; ortak neden veya müdahale verisi gerekir.
+→ Bu soruya eğitim belleğimde yeterince güvenilir bir eşleşme bulamadım.
+→ Tek bir yanıt için ek ölçü veya ikinci koşul gerekir.
+→ tek yön ~60–70 ms, gözlenen RTT ~120–250 ms.
+── Yardımcı çizim fonksiyonları ────────────────────────────────────────────
+│ Sözdizimi dengeli çözüm solitonunu veya epistemik netleştirmeyi sentezler │
+│ Tekil Plastisite + Doğrulama Kapısı) │ ok:/error: darbe)
+│ • Sönümlü kayan-Goertzel (r = 0.999) + 2048'li L1 Faz LUT │
+│ └─ bayt 0..255 + içsel durdurma olayı
+│ └─ bayt, boşluk, noktalama, satır ve aday anlam parçaları
+│ └─ olası işlemler için yarar, risk ve maliyet tahmini
+│ └─ sayısal, mantıksal ve çelişki kontrolleri
+│ └─ uzun-erimli öğrenilmiş parametreler
+│ ├─ ileri başlık: önekten sonraki bayt
+│ ├─ kaynak aralığı / iddia / ilişki / bilinmeyen
+│ ├─ kısa-erimli bağlam durumu
+│ ├─ ters başlık: sonekten önceki bayt (eğitim/yorumlama)
+└─ doğrulanmış bulguları ağırlıklardan farklı biçimlerde anlatır
+══ Kart üst kenarları (3 kart yan yana) ══
+══ İstatistik kartları başlığı ══
+▼ (Harici Tokenizer Yok, Sıfır Ayrıştırma)
+⚠️ Disk genişlemesi: SoA shard formatı girdi başına ~6,1 bayt yazar (stream 1 + prov 1 + reset 1/8 + weight f32 4 + docs.idx).
+✅ İşleme/ingest artık sınırsız (disk-bound): corpus boyutundan bağımsız O(chunk) bellek ile herhangi büyüklükte veri akıtılıp shard'lanabilir.

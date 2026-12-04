@@ -1,0 +1,62 @@
+// REGRESSION GUARD (was: minimal repro of a native -O1/-O2 miscompile). FIXED
+// 2026-11-26 in src/bootstrap/ir_codegen.zig; this file now passes on every
+// backend and optimization level and is kept so a future change to the
+// mul+add -> lea fusion cannot silently reintroduce the bug.
+//
+// Original symptom: an array access whose index is `CONST + NON_POW2_SCALE *
+// loop_var` (here offs[5 + 3*k]) silently dropped the multiplied term on the
+// native backend at -O1/-O2. Every iteration wrote the SAME slot (offset
+// CONST), with NO trap and NO diagnostic - a silent miscompile.
+//
+//   before fix (native -O1, -O2):  o5=3 o8=0 o11=0   (all stores land on offs[5])
+//   correct (vm, c, native -O0, and native -O1/-O2 AFTER the fix): o5=1 o8=2 o11=3
+//
+// ROOT CAUSE (confirmed from the emitted asm and the IR): NOT a general
+// "loop-carried multiply address binding" fault but an inconsistency between
+// the PLAN and the EMISSION of the `mul(3,5,9) + add imm -> lea` fusion in
+// ir_codegen.zig.
+//   * Planning (allocRegsForFn live-range scan) marked vreg_fused_skip[mul.dest]
+//     whenever a mul-by-{3,5,9} was followed by an add-immediate, checking ONLY
+//     def_cnt[mul.dest] == 1 - it never checked whether anything ELSE read the
+//     multiply. That suppressed the multiply's live range, so it got no register.
+//   * Emission (compileIRInst) fired the lea fusion ONLY when the add was the
+//     multiply's LAST use (next.dest == mul.dest, or vreg_last_use[mul.dest] ==
+//     cur_pos + 1).
+//   * Here v11 = mul v57, v5 (=3*k) has TWO readers: v12 = add v11, v8 (the
+//     address) AND v18 = add v11, v56 (an overflow/bounds guard). Planning
+//     skipped v11's live range (def_cnt==1); emission refused the fusion (last
+//     use is v18 at cur_pos+3, not the add at cur_pos+1) and fell back to a
+//     separate mul+add - but v11 had no home register. asm:
+//         mov rax,r8 ; lea rax,[rax+rax*2]   ; 3*k into scratch rax, then DEAD
+//         xor r9d,r9d ; add r9,0x5           ; v12 = 0 + 5  (3*k LOST)
+//     so the address collapsed to offs[5] every iteration.
+//
+// FIX: the planning skip now requires mul_fuse_use_cnt[mul.dest] == 1 (counted
+// once per function via countVregUses), i.e. the fused add is the multiply's
+// ONLY reader. With a single use, vreg_last_use[mul.dest] is the add's position
+// (cur_pos+1) and emission fuses, so suppressing the live range is sound; with
+// more than one use the skip is NOT taken, the multiply gets a register, and the
+// separate mul+add is emitted correctly. This is a general correctness fix: it
+// removes a silent miscompile affecting ANY native -O1/-O2 array access of the
+// form `arr[const + {3,5,9} * loop_var]`, not just the noema_v3 depth loops.
+//
+// Run on each backend to confirm (all must print o5=1 o8=2 o11=3):
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=vm
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=c
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=native
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O0 -o /tmp/r && /tmp/r
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O1 -o /tmp/r && /tmp/r
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O2 -o /tmp/r && /tmp/r
+fn main() -> i64 {
+    let offs = @malloc(40 * 8) as *i64
+    var k: i64 = 0
+    while k < 3 {
+        offs[5 + 3 * k] = k + 1
+        k = k + 1
+    }
+    print("o5=") printInt(offs[5])
+    print(" o8=") printInt(offs[8])
+    print(" o11=") printInt(offs[11])
+    print("\n")
+    return 0
+}

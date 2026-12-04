@@ -1,0 +1,96 @@
+// Does "let s = Struct { ... }" inside a loop retain heap memory?
+// mode 1 = 3-field struct, mode 2 = 7-field struct, mode 3 = 17-field struct,
+// mode 4 = control (no struct construction), mode 5 = struct built once OUTSIDE
+// the loop and only passed/used inside.
+struct SlA {
+    p: *f64
+    q: *f64
+    r: *f64
+}
+struct SlB {
+    a: *f64
+    b: *f64
+    c: *f64
+    d: *f64
+    e: *f64
+    f: *f64
+    g: *f64
+}
+struct SlC {
+    a1: *f64
+    a2: *f64
+    a3: *f64
+    a4: *f64
+    a5: *f64
+    a6: *f64
+    a7: *f64
+    a8: *f64
+    a9: *f64
+    a10: *f64
+    a11: *f64
+    a12: *f64
+    a13: *f64
+    a14: *f64
+    a15: *f64
+    a16: *f64
+    a17: *f64
+}
+
+fn parse_nonneg(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    var mode: i64 = 1
+    var iters: i64 = 200000
+    if argc >= 2 { mode = parse_nonneg(@argv(1), 1) }
+    if argc >= 3 { iters = parse_nonneg(@argv(2), 200000) }
+    let buf = @malloc(8 * 8) as *f64
+    var z: i64 = 0
+    while z < 8 { buf[z] = z as f64 z = z + 1 }
+    let pre = SlB { a: buf, b: buf, c: buf, d: buf, e: buf, f: buf, g: buf }
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < iters {
+        if mode == 1 {
+            let s = SlA { p: buf, q: buf, r: buf }
+            acc = acc + s.p[0] + s.q[1] + s.r[2]
+        }
+        if mode == 2 {
+            let s = SlB { a: buf, b: buf, c: buf, d: buf, e: buf, f: buf, g: buf }
+            acc = acc + s.a[0] + s.g[1] + s.d[2]
+        }
+        if mode == 3 {
+            let s = SlC {
+                a1: buf, a2: buf, a3: buf, a4: buf, a5: buf, a6: buf, a7: buf, a8: buf,
+                a9: buf, a10: buf, a11: buf, a12: buf, a13: buf, a14: buf, a15: buf,
+                a16: buf, a17: buf
+            }
+            acc = acc + s.a1[0] + s.a17[1] + s.a9[2]
+        }
+        if mode == 4 {
+            acc = acc + buf[0] + buf[1] + buf[2]
+        }
+        if mode == 5 {
+            acc = acc + pre.a[0] + pre.g[1] + pre.d[2]
+        }
+        k = k + 1
+    }
+    print("SL_MODE=") printInt(mode)
+    print(" SL_ITERS=") printInt(iters)
+    print(" SL_ACC=") printFloat(acc)
+    println("")
+    @free(buf as *u8)
+    return 0
+}
