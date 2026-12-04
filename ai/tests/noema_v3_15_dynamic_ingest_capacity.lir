@@ -1,0 +1,137 @@
+// backends: native, c
+// NOEMA v3 Phase 15: ingest capacity is dynamic, not four fixed constants.
+//
+// The graph ingester used to decide how much of a corpus the model was allowed
+// to learn with NV3_SYN_MAX_ATOMS=24576, NV3_SYN_MAX_ARENA=384 KiB,
+// NV3_SYN_MAX_TOKS=131072 and NV3_SYN_MAX_TOPICS=1024, and three of the four
+// failed *silently*: a full vocabulary made intern_atom return -1 and the
+// tokenizer's `if wid >= 0` simply did not emit the word; a full token stream
+// stopped the document loop; a full topic index stopped recording documents. A
+// 12000-document corpus trained on 1024 of them - 8.5% - and reported ok=1.
+//
+// This test pins the replacement on the same 12000-document corpus the old caps
+// truncated. Measured before the change: atoms=10256, topics=1024,
+// arena=152812. After: atoms=120016, topics=12000, arena=1928972, with
+// ingest_loss=0 - nothing dropped, and ingest_flags=31 says all five structures
+// (atom tables, arena, intern hash table, token stream, document index) grew.
+//
+// It also pins the compatibility half of the change: the initial allocations are
+// exactly the old constants, so a corpus that fit before takes no growth path
+// and produces a byte-identical graph (verified against the pre-change ingester:
+// identical stdout and identical .nv3g, md5 194d00fdcf8aab180674408f860a851b).
+// Check 1 is that claim - a 40-document corpus must report ingest_flags=0.
+//
+// And it pins the format bump that unbounding the vocabulary forced: bigram and
+// trigram edges are counted under a key of (src << SHIFT) | dst, which at the old
+// SHIFT=20 silently capped the vocabulary at 2^20 atoms. SHIFT is now 31 and is
+// carried in gh[28], written as checkpoint version 2. Version 1 files still load
+// and are searched with the shift they were written with - check 5 loads the
+// committed production graph, which is v1.
+//
+// The VM backend is excluded on purpose. Its heap is a 1 GiB virtual address
+// window (HEAP_BASE 0x4000_0000 .. ARRAY_TAG 0x8000_0000) that @free does not
+// reclaim, so a corpus large enough to outgrow the old caps exhausts the window
+// on per-word temporary buffers alone: measured, 1500 documents run and 2000 die
+// with error.OutOfMemory, while the *old* ingester survived 2000 documents only
+// because it silently threw away everything past document 1024. That is a VM
+// allocator property, not an ingester one; native and C run this same source
+// correctly. Widening the window means moving ARRAY_TAG/MAP_TAG/CHAN_TAG and
+// reusing freed ranges - see ai/SCALABILITY_REPORT.md.
+
+import "../src/noema_v3/noema_v3_nv3g.lir"
+
+fn put_str(buf: *u8, cur: i64, s: string) -> i64 {
+    let n = @string_len(s)
+    let sp = s.ptr as *u8
+    var i: i64 = 0
+    while i < n { @write_u8(@ptr_add(buf, cur + i), @read_u8(@ptr_add(sp, i))) i = i + 1 }
+    return cur + n
+}
+
+fn put_i64(buf: *u8, cur: i64, v: i64) -> i64 {
+    let tmp = @malloc(24) as *u8
+    var n: i64 = 0
+    var x = v
+    if x == 0 { @write_u8(tmp, 48) n = 1 }
+    while x > 0 { @write_u8(@ptr_add(tmp, n), (48 + (x % 10)) as u8) n = n + 1 x = x / 10 }
+    var i: i64 = 0
+    while i < n { @write_u8(@ptr_add(buf, cur + i), @read_u8(@ptr_add(tmp, n - 1 - i))) i = i + 1 }
+    @free(tmp)
+    return cur + n
+}
+
+// n_docs documents, each with ten corpus-unique words so the vocabulary grows
+// with the document count instead of repeating a fixed one.
+fn build_corpus(n_docs: i64, cap: i64, out_len: *i64) -> *u8 {
+    let buf = @malloc(cap)
+    var cur: i64 = 0
+    var d: i64 = 0
+    while d < n_docs {
+        if d > 0 { cur = put_str(buf, cur, "\n<veriayrimi>\n") }
+        var w: i64 = 0
+        while w < 10 {
+            cur = put_str(buf, cur, "ozgunkelime")
+            cur = put_i64(buf, cur, (d * 10) + w)
+            cur = put_str(buf, cur, " ")
+            w = w + 1
+        }
+        cur = put_str(buf, cur, "ortak desen burada bulunur ve cumle boylece biter.")
+        cur = put_str(buf, cur, " ikinci tumce de ayni bicimde uretilir ve kapanir.")
+        d = d + 1
+    }
+    out_len[0] = cur
+    return buf
+}
+
+fn main() -> i64 {
+    let box = @malloc(16) as *i64
+    box[0] = 0
+
+    // Check 1 - a corpus that fit under the old caps grows nothing at all.
+    let small = build_corpus(40, 200000, box)
+    let gs = nv3_syn_build_from_utf8(small, box[0])
+    let c1 = if gs[0] == 1 and gs[26] == 0 and gs[27] == 0 and gs[5] == 40 { 1 } else { 0 }
+    println("P15_SMALL_CORPUS_GROWS_NOTHING=" + @int_to_string(c1))
+    nv3_syn_graph_free(gs)
+    @free(small)
+
+    // Checks 2-4 - every old cap exceeded, on one corpus, with nothing lost.
+    box[0] = 0
+    let big = build_corpus(12000, 6000000, box)
+    let gb = nv3_syn_build_from_utf8(big, box[0])
+    let c2 = if gb[5] >= 12000 and gb[1] > 24576 and gb[2] > 393216 { 1 } else { 0 }
+    println("P15_ATOM_ARENA_TOPIC_CAPS_EXCEEDED=" + @int_to_string(c2))
+    // The token cap. gh[3] cannot stand in for the token count - it is the number
+    // of *unique* bigrams after dedup, not the length of the stream - so this
+    // reads the growth flag instead, which is exact: the stream only doubles when
+    // it is asked to hold more than its initial NV3_SYN_INIT_TOKS = 131072 tokens.
+    // The old document loop's own condition stopped ingesting at that point, and
+    // the topic count in check 2 being complete is what says it no longer does.
+    let c3 = if (gb[26] & NV3_SYN_ING_GREW_TOKS) != 0 { 1 } else { 0 }
+    println("P15_TOKEN_CAP_EXCEEDED=" + @int_to_string(c3))
+    let c4 = if gb[27] == 0 and gb[26] == 31 { 1 } else { 0 }
+    println("P15_NOTHING_DROPPED_ALL_GREW=" + @int_to_string(c4))
+
+    // Check 6 - a v2 graph survives a save/load roundtrip with every count and
+    // its own packing shift intact.
+    let _sv = nv3_syn_save_nv3g(gb, "/tmp/nv3_p15_big.nv3g")
+    let gr = nv3_syn_load_nv3g("/tmp/nv3_p15_big.nv3g")
+    let c6 = if gr[0] == 1 and gr[1] == gb[1] and gr[5] == gb[5] and gr[4] == gb[4] and gr[28] == 31 { 1 } else { 0 }
+    println("P15_V2_ROUNDTRIP=" + @int_to_string(c6))
+    nv3_syn_graph_free(gr)
+    nv3_syn_graph_free(gb)
+    @free(big)
+
+    // Check 5 - the committed production graph is version 1 and must still load,
+    // carrying the shift it was written with so its trigram keys are searched
+    // correctly rather than silently missing.
+    let gp = nv3_syn_load_nv3g("ai/noema_v3/checkpoints/noema_v3_prod.nv3g")
+    let c5 = if gp[0] == 1 and gp[28] == 20 and gp[1] == 1371 and gp[5] == 54 { 1 } else { 0 }
+    println("P15_V1_CHECKPOINT_STILL_LOADS=" + @int_to_string(c5))
+    nv3_syn_graph_free(gp)
+
+    @free(box as *u8)
+    let all_ok = if c1 == 1 and c2 == 1 and c3 == 1 and c4 == 1 and c5 == 1 and c6 == 1 { 1 } else { 0 }
+    println(if all_ok == 1 { "ALL_PASS" } else { "SOME_FAILED" })
+    return if all_ok == 1 { 0 } else { 1 }
+}

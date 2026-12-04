@@ -1,0 +1,150 @@
+name: CI & Deployment Pipeline
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - name: Run Unit Tests (Debug)
+        run: zig build test
+
+      - name: Run Unit Tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe
+
+      - name: Run Unit Tests (ReleaseFast)
+        run: zig build test -Doptimize=ReleaseFast
+
+      - name: Build LIR Compiler (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Test LIR Compiler
+        run: |
+          ./zig-out/bin/lir version
+          ./zig-out/bin/lir build tests/fixtures/test.lir -o hello_test
+          ./hello_test
+          ./zig-out/bin/lir build tests/fixtures/test_str.lir -o str_test
+          ./str_test
+          ./zig-out/bin/lir build tests/fixtures/test_arr.lir -o array_test
+          ./array_test
+          ./zig-out/bin/lir build tests/fixtures/test_complex.lir -o complex_test
+          ./complex_test
+          ./zig-out/bin/lir build tests/fixtures/test_concat.lir -o concat_test
+          ./concat_test
+          ./zig-out/bin/lir build examples/features-demo.lir -o features_test
+          ./features_test
+          # Regression: stack allocation must cover >64 virtual registers.
+          ./zig-out/bin/lir build examples/stack-pressure.lir -o stack_pressure_test
+          test "$(./stack_pressure_test)" = "47"
+          # Invalid source must fail compilation rather than produce a partial executable.
+          printf '%s\n' 'fn main() { let x = "unterminated }' > invalid_string.lir
+          if ./zig-out/bin/lir build invalid_string.lir -o invalid_string_out; then
+            echo "ERROR: unterminated string unexpectedly compiled"
+            exit 1
+          fi
+          printf '%s\n' 'fn main() { let x = 9223372036854775808 }' > invalid_integer.lir
+          if ./zig-out/bin/lir build invalid_integer.lir -o invalid_integer_out; then
+            echo "ERROR: out-of-range integer unexpectedly compiled"
+            exit 1
+          fi
+          printf '%s\n' 'fn main() { let x = $ }' > invalid_character.lir
+          if ./zig-out/bin/lir build invalid_character.lir -o invalid_character_out; then
+            echo "ERROR: unknown character unexpectedly compiled"
+            exit 1
+          fi
+
+      - name: Generated docs are up to date
+        run: |
+          ./zig-out/bin/lir lang --markdown > /tmp/LANGUAGE_REFERENCE.md
+          diff -u docs/LANGUAGE_REFERENCE.md /tmp/LANGUAGE_REFERENCE.md
+          ./zig-out/bin/lir lang --cheatsheet > /tmp/CHEATSHEET.md
+          diff -u docs/CHEATSHEET.md /tmp/CHEATSHEET.md
+
+      - name: Setup Node for WASI execution tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: CLI regression tests
+        run: python3 tests/cli_test.py ./zig-out/bin/lir
+
+      - name: Backend and optimization parity tests
+        run: python3 tests/backend_test.py ./zig-out/bin/lir
+
+      - name: Core language and pattern type-safety tests
+        run: python3 tests/core_test.py ./zig-out/bin/lir
+
+      - name: Named and optional argument tests
+        run: python3 tests/call_test.py ./zig-out/bin/lir
+
+      - name: Manifest project workflow tests
+        run: python3 tests/project_test.py ./zig-out/bin/lir
+
+      - name: AI/tooling machine-contract tests
+        run: python3 tests/ai_test.py ./zig-out/bin/lir
+
+      - name: NOEMA v3 Phase 0 audit
+        run: python3 ai/noema_v3/phase0_audit.py
+
+      - name: NOEMA v3 Phase 1 audit
+        run: python3 ai/noema_v3/phase1_audit.py
+
+      - name: NOEMA v3 Phase 2 audit
+        run: python3 ai/noema_v3/phase2_audit.py
+
+      - name: NOEMA v3 Phase 3 audit
+        run: python3 ai/noema_v3/phase3_audit.py
+
+      - name: NOEMA v3 Phase 4 audit
+        run: python3 ai/noema_v3/phase4_audit.py
+
+      - name: NOEMA v3 Phase 5 audit
+        run: python3 ai/noema_v3/phase5_audit.py
+
+      - name: NOEMA v3 Phase 6 audit
+        run: python3 ai/noema_v3/phase6_audit.py
+
+      - name: NOEMA v3 Phase 7 audit
+        run: python3 ai/noema_v3/phase7_audit.py
+
+      - name: NOEMA v3 Phase 8 audit
+        run: python3 ai/noema_v3/phase8_audit.py
+
+      - name: NOEMA v3 Phase 9 audit
+        run: python3 ai/noema_v3/phase9_audit.py
+
+      - name: NOEMA v3 Phase 10 production audit
+        run: python3 ai/noema_v3/phase10_prod_audit.py
+
+      - name: NOEMA v3 chat server smoke test
+        run: python3 ai/noema_v3/server_smoke.py
+
+      # Measures the rendered UI in a real browser (CSP interactions, contrast, occlusion).
+      # Reports SKIP when no Chromium is available instead of failing a run it could not measure.
+      - name: NOEMA v3 UI audit
+        run: python3 ai/noema_v3/ui_audit.py
+
+      - name: Browser Wasm host conformance and execution
+        run: python3 tests/browser_test.py ./zig-out/bin/lir
+
+      - name: Smoke-test performance benchmark harness
+        run: python3 bench/bench.py ./zig-out/bin/lir tests/fixtures/test.lir --repeats 3
+
+      - name: Upload LIR Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: lir-linux-x86_64
+          path: zig-out/bin/lir

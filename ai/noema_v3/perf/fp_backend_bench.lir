@@ -1,0 +1,109 @@
+// Permanent microbench for f64 code generation quality, used to A/B the native
+// backend against the C backend (which is gcc -O2 underneath).
+//
+// Why this file exists: the native emitter used to hold every f64 value as a
+// bit pattern in a GPR vreg and move it into xmm0/xmm1 for each arithmetic
+// instruction, so one add cost three movq. On this loop that put native at
+// 2.5x the C backend for the same arithmetic. The f64 SSE register cache in
+// src/bootstrap/ir_codegen.zig (fp_xmm / xmm4..xmm15) is what closes part of
+// that gap, and this file is the measurement that says by how much.
+//
+// The shape is deliberate: pure floating point, no I/O inside the timed region,
+// two loop-carried f64 accumulators, four distinct literal factors, and one
+// conditional rescale so the loop has a branch. That is the same mix the noema_v3
+// training kernels are made of, without their memory traffic, so it isolates
+// arithmetic codegen from allocator and bounds-check behaviour.
+//
+// Timing is taken inside the program with @time_ns, so process startup noise is
+// not part of the number. The host has 2 cores and no turbo headroom to speak
+// of; wall-clock spread between rounds is still a few percent, so compare
+// medians of paired rounds (alternate the binaries within a round), never two
+// single runs.
+//
+// Build and run, both backends, same source:
+//   ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 -o /tmp/fpb_native
+//   ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 --backend=c -o /tmp/fpb_c
+//   /tmp/fpb_native ; /tmp/fpb_c
+//
+// Keys printed: FPB_ACC the accumulator, full printed precision. Must be
+// 1524786305.042896 on every backend: the four backends share IR and IEEE-754
+// semantics, so any difference here is a codegen bug, not a rounding choice.
+// FPB_CHK trunc(FPB_ACC), the self-check value. FPB_RESULT is FAIL and the
+// process exits 1 if it is not 1524786305. FPB_MS milliseconds for
+// work(30000): 30000 outer iterations x 64 inner. FPB_RESULT OK / FAIL.
+//
+// Measured on this host (Xeon, 2 cores, zig 0.13). The first three rows are
+// the medians of 7 paired rounds from the sessions that landed them; the last
+// two are medians of 15 paired rounds, each round the minimum of 15 runs of
+// each binary, pinned to one core (README.md has the protocol and the raw
+// spread):
+//
+//   | build                              | FPB_MS | vs C  | step   |
+//   | native, f64 in GPR vregs (before)  | 11.830 | 2.20x | -      |
+//   | native + f64 SSE register cache    |  8.889 | 1.66x | 1.331x |
+//   | native + fused compare-and-branch  |  8.503 | 1.58x | 1.045x |
+//   | native + pinned loop constants     |  8.382 | 1.60x | 0.998x |
+//   | native + loop-carried phi webs     |  4.504 | 1.17x | 1.857x |
+//   | C backend, gcc -O2                 |  5.250 | 1.00x | -      |
+//
+// Every row prints FPB_ACC=1524786305.042896 and FPB_RESULT=OK: all four steps
+// changed instruction selection and never arithmetic. LIR_NO_FP_XMM=1,
+// LIR_NO_FP_PIN=1 and LIR_NO_FP_WEB=1 switch the last three off without a
+// rebuild, and with all three set the binary is byte-identical to the pre-
+// cache compiler's output, so neighbouring rows are a clean A/B. Four
+// interleaved binaries are noisier than two - a dedicated 11-round A/B of the
+// fusion step alone gives 8.547 -> 8.362 ms, 1.022x, faster in 10 of 11 rounds
+// - so read this table as the shape of the progress and re-measure any single
+// step against one other binary.
+//
+// The pinned-constants row is a lesson rather than a win. Taking the four
+// literal loads out of the inner loop made it 17% shorter (24 instructions to
+// 20) and measured nothing at all: 0.998x, a hair slower, and consistently so
+// under every protocol tried. Those loads were never on the dependency chain,
+// so the loop ran at the same pace with fewer instructions. What the chain is
+// made of is the two loop-carried values, and that is the last row.
+//
+// The gap this header used to describe is closed. gcc -O2 hoists the four
+// literal factors into xmm3..xmm6 outside the loop and keeps both accumulators
+// in xmm across the back edge, reaching 11 instructions per iteration; native
+// now reaches 10 with one store, and is 1.17x faster than the C backend on
+// this loop. The accumulators are no longer shuttled: a loop-carried f64
+// arrives as a web of vregs tied together by the copies that lower the phi,
+// the web gets one reserved SSE register. The single-definition guard that used
+// to keep a loop-carried value out of the cache is still there: it was lifted
+// by teaching the copy path about webs, not by deleting the check. Disassembly,
+// protocol and the traps are in README.md.
+
+fn work(n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        var x: f64 = (i as f64) * 0.5
+        var j: i64 = 0
+        while j < 64 {
+            x = x * 1.0000001 + 0.25
+            if x > 1000.0 { x = x * 0.5 }
+            s = s + x
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn main() -> i64 {
+    let t0 = @time_ns()
+    let acc = work(30000)
+    let t1 = @time_ns()
+    let dt = (t1 - t0) as i64
+    let chk = acc as i64
+    print("FPB_ACC=") printFloat(acc) println("")
+    print("FPB_CHK=") printInt(chk) println("")
+    print("FPB_MS=") printFloat((dt as f64) / 1000000.0) println("")
+    if chk != 1524786305 {
+        print("FPB_RESULT=FAIL") println("")
+        return 1
+    }
+    print("FPB_RESULT=OK") println("")
+    return 0
+}

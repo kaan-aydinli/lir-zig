@@ -1,0 +1,120 @@
+// NOEMA v3 prompt->response harness over a trained NPG-v3 checkpoint.
+//
+// Loads the checkpoint into a trainer at the PRODUCTION base shape
+// (NV3_P6_* in noema_v3_ground_promote.lir: d_model=12 d_k=8 d_h=20 conv_k=3,
+// coarse 16 / fine 4 => 8828 params, 70712-byte .npg3), then runs the real
+// weight-driven inference path nv3_trainer_generate_utf8_valid (the same
+// generator the phase-9 bench pins) and reports the response bytes plus the
+// generator metrics:
+//   MET nll  = mean negative log-likelihood of the selected bytes (nats/byte)
+//   MET ent  = normalized predictive entropy in [0,1]
+//   MET prob = mean probability the model assigned to the byte it selected
+//
+// NOTE: ai/noema_v3_infer_cli.lir hardcodes the small TEST shape (d_model=6),
+// so it fail-closes on production checkpoints (n_params mismatch). This
+// harness is the production-shape equivalent for prompt/response inspection.
+//
+// Usage:
+//   prompt_response <ckpt.npg3> <prompt_utf8> <gen_len> [prov]
+//     prov defaults to 1 (NOEMA_V3_PROV_USER_INPUT)
+// Output lines: STATUS=..., GEN_BYTES=..., MET nll=... ent=... prob=...,
+//   RESPONSE_RAW=<bytes as generated>, RESPONSE_HEX=<same bytes in hex>
+
+import "../../src/noema_v3/noema_v3_trainer.lir"
+
+fn pr_parse_nonneg(s: string, dflt: i64) -> i64 {
+    let n = @string_len(s)
+    if n == 0 { return dflt }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return dflt }
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+fn pr_hex_byte(val: i64) {
+    let digits = "0123456789abcdef"
+    let ptr = digits.ptr as *u8
+    @write(1, @ptr_add(ptr, (val >> 4) & 15), 1)
+    @write(1, @ptr_add(ptr, val & 15), 1)
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    if argc < 4 {
+        println("STATUS=usage_error")
+        return 1
+    }
+    let ckpt = @argv(1)
+    let prompt = @argv(2)
+    let gen_len = pr_parse_nonneg(@argv(3), 96)
+    var prov: i64 = 1
+    if argc >= 5 { prov = pr_parse_nonneg(@argv(4), 1) }
+    if gen_len <= 0 or gen_len > 4096 {
+        println("STATUS=bad_gen_len")
+        return 1
+    }
+
+    let tr = nv3_trainer_create(Nv3TrainerCfg {
+        d_model: 12, d_k: 8, d_h: 20, conv_k: 3,
+        coarse_ckpt: 16, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 42,
+        n_levels: NV3_DEFAULT_N_LEVELS
+    })
+    let loaded = nv3_trainer_load_npg(tr, ckpt)
+    if loaded != 1 {
+        nv3_trainer_free(tr)
+        println("STATUS=load_fail_fail_closed")
+        return 1
+    }
+
+    let plen = @string_len(prompt)
+    if plen <= 0 {
+        nv3_trainer_free(tr)
+        println("STATUS=empty_prompt")
+        return 1
+    }
+    let pu8 = @malloc(plen)
+    let pprov = @malloc(plen * 8) as *i64
+    var i: i64 = 0
+    while i < plen {
+        @write_u8(@ptr_add(pu8, i), (@string_char_at(prompt, i) & 255) as u8)
+        pprov[i] = prov
+        i = i + 1
+    }
+
+    let gbuf = @malloc(gen_len)
+    let gmet = @malloc(3 * 8) as *f64
+    let ngen = nv3_trainer_generate_utf8_valid(tr, pu8, pprov, plen, gen_len, gbuf, gmet)
+
+    print("STATUS=ok")
+    print(" GEN_BYTES=") printInt(ngen) println("")
+    print("MET nll=") printFloat(gmet[0])
+    print(" ent=") printFloat(gmet[1])
+    print(" prob=") printFloat(gmet[2]) println("")
+
+    print("RESPONSE_RAW=")
+    var j: i64 = 0
+    while j < ngen {
+        @write(1, @ptr_add(gbuf, j), 1)
+        j = j + 1
+    }
+    println("")
+    print("RESPONSE_HEX=")
+    j = 0
+    while j < ngen {
+        pr_hex_byte((@read_u8(@ptr_add(gbuf, j)) as i64) & 255)
+        j = j + 1
+    }
+    println("")
+
+    @free(gmet as *u8)
+    @free(gbuf as *u8)
+    @free(pprov as *u8)
+    @free(pu8 as *u8)
+    nv3_trainer_free(tr)
+    return 0
+}

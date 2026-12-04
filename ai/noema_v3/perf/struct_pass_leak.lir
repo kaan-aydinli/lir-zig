@@ -1,0 +1,44 @@
+struct P3 {
+    a: *f64
+    b: *f64
+    c: *f64
+}
+
+fn use_it(p: P3, n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        s = s + p.a[i] + p.b[i] * p.c[i]
+        i = i + 1
+    }
+    return s
+}
+
+fn use_void(p: P3, out: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        out[i] = p.a[i] + p.b[i]
+        i = i + 1
+    }
+}
+
+fn main() -> i64 {
+    let buf = @malloc(64 * 8) as *f64
+    let ob = @malloc(64 * 8) as *f64
+    var z: i64 = 0
+    while z < 64 { buf[z] = z as f64 ob[z] = 0.0 z = z + 1 }
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < 200000 {
+        let q = P3 { a: buf, b: buf, c: buf }
+        acc = acc + use_it(q, 12)
+        let r = P3 { a: buf, b: buf, c: ob }
+        use_void(r, ob, 12)
+        k = k + 1
+    }
+    print("PS_ACC=") printFloat(acc)
+    println("")
+    @free(buf as *u8)
+    @free(ob as *u8)
+    return 0
+}

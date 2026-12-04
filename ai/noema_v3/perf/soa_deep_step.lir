@@ -1,0 +1,235 @@
+// Cost probe for ONE deep training step (forward + backward + PreOpt apply) over
+// a packed SoA shard directory, at the base model shape.
+//
+// Why this file exists: `ai/noema_v3_upload_trainer.lir` ingests an arbitrarily
+// large corpus (streaming, document-boundary safe, ingest_loss=0) but its deep
+// NPG-v3 training loop is hard-wired to `target_steps = 16` windows of
+// `win_len = 48` bytes, so 768 bytes of a 600 MB corpus reach the model. The
+// path that does train on real shard volume is `nv3_trainer_run_soa`, and its
+// cost per byte decides whether training on a large corpus is feasible at all.
+// This file measures exactly that, per shard, instead of guessing.
+//
+// It also exposes the memory wall: `nv3_trainer_run_soa` materialises
+// `logits = t_len * NV3_VOCAB_UTF8 * 8` bytes (NV3_VOCAB_UTF8 = 256), so a full
+// 1 MiB shard asks for ~2.1 GB of RAM for logits alone. SOA_BYTE_STEPS is t_len,
+// so the allocation this step requested is SOA_BYTE_STEPS * 2048 bytes.
+//
+// Usage:
+//   ./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 \
+//       --backend=native -o /tmp/soa_deep_step
+//   /tmp/soa_deep_step <shard_dir> [steps] [chunk_rows] [step_per_chunk] [max_rows]
+//
+//   chunk_rows = 0 (default) -> the historical whole-shard path, nv3_trainer_run_soa,
+//                               one logits block of t_len * 2048 bytes.
+//   chunk_rows > 0            -> nv3_trainer_run_soa_chunked, logits sliced to
+//                               chunk_rows * 2048 bytes. chunk_rows >= t_len is a
+//                               single slice and must reproduce the whole-shard
+//                               numbers exactly; that is the equivalence gate.
+//   step_per_chunk = 1 (default) -> one optimizer step per slice, which is what makes
+//                                   SOA_BPB_FIRST vs SOA_BPB_LAST show learning inside
+//                                   a single shard. 0 accumulates all slices into one
+//                                   step, so both report the same weights.
+//
+// Keys printed (one SOA_STEP_MS line per step):
+//   SOA_STEP_MS        wall time of that step, forward+backward+apply
+//   SOA_STEPS / SOA_TOTAL_MS
+//   SOA_OK / SOA_ERR   metrics.ok / metrics.error_code of the last step
+//   SOA_READ_DOCS / SOA_ACCEPTED_DOCS / SOA_REJECTED_DOCS
+//   SOA_BYTE_STEPS     t_len actually trained, i.e. shard stream bytes - 1
+//   SOA_LOSS_NATS / SOA_BPB
+//   SOA_TOTAL_PARAMS   base shape d_model=12 d_k=8 d_h=20 conv_k=3
+//   SOA_RESULT         OK / FAIL (exit code 1 on FAIL)
+// Chunked mode only, all from the last step:
+//   SOA_CHUNK_ROWS / SOA_SLICES / SOA_BAD_SLICES / SOA_STEPS_APPLIED
+//   SOA_LOGITS_BYTES   the sliced readout allocation (whole-shard mode: the full one)
+//   SOA_CLIPPED_STEPS / SOA_SKIPPED_NONFINITE_STEPS   clipping telemetry
+//   SOA_GRAD_NORM_SQ / SOA_CLIP_SCALE                 of the final optimizer step
+//   SOA_BPB_FIRST / SOA_BPB_LAST / SOA_SURPRISE_MEAN  scaled back from *1e6
+//   SOA_SHARD_ROWS / SOA_ROWS_UNTRAINED  what the max_rows budget left on the table
+//
+//   max_rows = 0 (default) -> train the whole shard. max_rows > 0 caps the corpus
+//   rows trained, which is how a caller bounds one deep pass by TIME instead of
+//   letting a 1 MiB shard decide the wall clock; SOA_ROWS_UNTRAINED reports the rest.
+
+import "../../src/noema_v3/noema_v3_trainer.lir"
+
+fn parse_pos_int_or(s: string, fallback: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fallback }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fallback }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return if v > 0 { v } else { fallback }
+}
+
+fn parse_nonneg_int_or(s: string, fallback: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fallback }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fallback }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    let dir = if argc >= 2 { @argv(1) } else { "ai/noema_v3/corpus_locked/train_soa" }
+    var nsteps: i64 = 1
+    if argc >= 3 { nsteps = parse_pos_int_or(@argv(2), 1) }
+    if nsteps > 64 { nsteps = 64 }
+    // 0 keeps the historical whole-shard path bit-for-bit.
+    var chunk_rows: i64 = 0
+    if argc >= 4 { chunk_rows = parse_nonneg_int_or(@argv(3), 0) }
+    var step_per_chunk: i64 = 1
+    if argc >= 5 { step_per_chunk = parse_nonneg_int_or(@argv(4), 1) }
+    if step_per_chunk > 1 { step_per_chunk = 1 }
+    var max_rows: i64 = 0
+    if argc >= 6 { max_rows = parse_nonneg_int_or(@argv(5), 0) }
+
+    // Telemetry sinks live outside the step loop: allocation inside a loop is
+    // rejected outright (LIR-E3004).
+    let cstats = @malloc(16 * 8) as *i64
+    let ctele = @malloc(4 * 8) as *f64
+    var zi: i64 = 0
+    while zi < 16 {
+        cstats[zi] = 0
+        zi = zi + 1
+    }
+    var zj: i64 = 0
+    while zj < 4 {
+        ctele[zj] = 0.0
+        zj = zj + 1
+    }
+
+    let tcfg = Nv3TrainerCfg {
+        d_model: 12, d_k: 8, d_h: 20, conv_k: 3,
+        coarse_ckpt: 16, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 20261125,
+        n_levels: NV3_DEFAULT_N_LEVELS
+    }
+    let tr = nv3_trainer_create(tcfg)
+
+    var last_ok: i64 = 0
+    var last_err: i64 = 0
+    var last_read: i64 = 0
+    var last_acc: i64 = 0
+    var last_rej: i64 = 0
+    var last_byte_steps: i64 = 0
+    var last_loss: f64 = 0.0
+    var last_bpb: f64 = 0.0
+    var total_ms: f64 = 0.0
+    var st: i64 = 0
+    while st < nsteps {
+        let t0 = @time_ns()
+        let ctl = Nv3ChunkCtl {
+            chunk_rows: chunk_rows, step_per_chunk: step_per_chunk,
+            max_rows: max_rows, stats: cstats, tele: ctele
+        }
+        let m = if chunk_rows > 0 {
+            nv3_trainer_run_soa_chunked(tr, dir, 1, 0.015, 2.0, ctl)
+        } else {
+            nv3_trainer_run_soa(tr, dir, 1, 0.015, 2.0)
+        }
+        let ms = ((@time_ns() - t0) as f64) / 1000000.0
+        total_ms = total_ms + ms
+        print("SOA_STEP_MS=")
+        printFloat(ms)
+        println("")
+        last_ok = m.ok
+        last_err = m.error_code
+        last_read = m.read_docs
+        last_acc = m.accepted_docs
+        last_rej = m.rejected_docs
+        last_byte_steps = m.byte_steps
+        last_loss = m.loss_nats
+        last_bpb = m.bpb
+        if m.ok != 1 { st = nsteps }
+        st = st + 1
+    }
+
+    println("SOA_DEEP_STEP_V1")
+    print("SOA_STEPS=")
+    printInt(nsteps)
+    print("SOA_TOTAL_MS=")
+    printFloat(total_ms)
+    println("")
+    print("SOA_OK=")
+    printInt(last_ok)
+    print("SOA_ERR=")
+    printInt(last_err)
+    print("SOA_READ_DOCS=")
+    printInt(last_read)
+    print("SOA_ACCEPTED_DOCS=")
+    printInt(last_acc)
+    print("SOA_REJECTED_DOCS=")
+    printInt(last_rej)
+    print("SOA_BYTE_STEPS=")
+    printInt(last_byte_steps)
+    print("SOA_LOSS_NATS=")
+    printFloat(last_loss)
+    println("")
+    print("SOA_BPB=")
+    printFloat(last_bpb)
+    println("")
+    print("SOA_TOTAL_PARAMS=")
+    printInt(tr.total_params)
+    print("SOA_RESULT=")
+    if last_ok == 1 {
+        println("OK")
+    } else {
+        println("FAIL")
+    }
+    if chunk_rows > 0 {
+        print("SOA_CHUNK_ROWS=")
+        printInt(cstats[1])
+        print("SOA_SLICES=")
+        printInt(cstats[0])
+        print("SOA_BAD_SLICES=")
+        printInt(cstats[3])
+        print("SOA_STEPS_APPLIED=")
+        printInt(cstats[6])
+        print("SOA_LOGITS_BYTES=")
+        printInt(cstats[11])
+        print("SOA_CLIPPED_STEPS=")
+        printInt(cstats[4])
+        print("SOA_SKIPPED_NONFINITE_STEPS=")
+        printInt(cstats[5])
+        print("SOA_GRAD_NORM_SQ=")
+        printFloat(ctele[0])
+        println("")
+        print("SOA_CLIP_SCALE=")
+        printFloat(ctele[1])
+        println("")
+        print("SOA_BPB_FIRST=")
+        printFloat((cstats[7] as f64) / 1000000.0)
+        println("")
+        print("SOA_BPB_LAST=")
+        printFloat((cstats[8] as f64) / 1000000.0)
+        println("")
+        print("SOA_SURPRISE_MEAN=")
+        printFloat((cstats[10] as f64) / 1000000.0)
+        println("")
+        print("SOA_SHARD_ROWS=")
+        printInt(cstats[13])
+        print("SOA_ROWS_UNTRAINED=")
+        printInt(cstats[12])
+    } else {
+        print("SOA_CHUNK_ROWS=")
+        printInt(0)
+        print("SOA_LOGITS_BYTES=")
+        printInt(last_byte_steps * 2048)
+    }
+    @free(cstats as *u8)
+    @free(ctele as *u8)
+    nv3_trainer_free(tr)
+    return if last_ok == 1 { 0 } else { 1 }
+}

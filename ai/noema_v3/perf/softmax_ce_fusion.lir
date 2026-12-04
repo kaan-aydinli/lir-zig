@@ -1,0 +1,109 @@
+// Permanent microbench for the fused softmax cross-entropy kernel.
+//
+// nv3_softmax_ce_backward recomputed what nv3_softmax_ce_forward had just
+// computed: a full max pass over the row and a full nv3_exp pass, 256 exps per
+// row, before it could normalise. nv3_softmax_ce_fwd_bwd does both jobs in one
+// row sweep, parking the exp values in a vocab-sized scratch instead of writing
+// them into dlogits and reading them back.
+//
+// This file pins the two properties that make that acceptable:
+//
+//   FUSE_MISMATCH=0   the fused kernel returns exactly the same loss and fills
+//                     dlogits with exactly the same values as forward followed
+//                     by backward, element by element.
+//   FUSE_MS_*         paired timing over many repetitions, which is far less
+//                     noisy than timing a whole training run.
+//
+// Run:
+//   ./zig-out/bin/lir run ai/noema_v3/perf/softmax_ce_fusion.lir --backend=native
+// Exit code is 1 if the two paths ever disagree.
+
+import "../../src/noema_v3/noema_v3_kernels.lir"
+
+fn main() -> i64 {
+    let rows: i64 = 645
+    let vocab: i64 = 256
+    let cells = rows * vocab
+
+    let logits = @malloc(cells * 8) as *f64
+    let targets = @malloc(rows * 8) as *i64
+    let weights = @malloc(rows * 8) as *f64
+    let dl_a = @malloc(cells * 8) as *f64
+    let dl_b = @malloc(cells * 8) as *f64
+
+    // Deterministic fill. Every third row gets weight 0 so the skip path is
+    // exercised too, and the logits span a range that makes nv3_exp do real
+    // work rather than sitting in its clamps.
+    var i: i64 = 0
+    while i < cells {
+        logits[i] = (((i * 2654435761) % 20000) as f64) / 1000.0 - 10.0
+        i = i + 1
+    }
+    i = 0
+    while i < rows {
+        targets[i] = (i * 37) % vocab
+        if i % 3 == 0 { weights[i] = 0.0 } else { weights[i] = 1.0 }
+        i = i + 1
+    }
+
+    // ---- bit identity over 40 accumulating passes ----
+    var loss_a: f64 = 0.0
+    var loss_b: f64 = 0.0
+    var r: i64 = 0
+    while r < 40 {
+        loss_a = nv3_softmax_ce_forward(logits, targets, weights, rows, vocab)
+        nv3_softmax_ce_backward(1.0, logits, targets, weights, dl_a, rows, vocab)
+        loss_b = nv3_softmax_ce_fwd_bwd(1.0, logits, targets, weights, dl_b, rows, vocab)
+        r = r + 1
+    }
+    var bad: i64 = 0
+    if loss_a != loss_b { bad = bad + 1 }
+    i = 0
+    while i < cells {
+        if dl_a[i] != dl_b[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    print("FUSE_MISMATCH=") printInt(bad) println("")
+    print("FUSE_CELLS_COMPARED=") printInt(cells + 1) println("")
+    print("FUSE_LOSS=") printFloat(loss_a) println("")
+
+    // ---- paired timing, alternating so drift hits both shapes ----
+    let reps: i64 = 30
+    var ms_a: f64 = 0.0
+    var ms_b: f64 = 0.0
+    var round: i64 = 0
+    while round < 7 {
+        var t0 = @time_ns()
+        r = 0
+        while r < reps {
+            loss_a = nv3_softmax_ce_forward(logits, targets, weights, rows, vocab)
+            nv3_softmax_ce_backward(1.0, logits, targets, weights, dl_a, rows, vocab)
+            r = r + 1
+        }
+        ms_a = ms_a + ((@time_ns() - t0) as f64) / 1000000.0
+        t0 = @time_ns()
+        r = 0
+        while r < reps {
+            loss_b = nv3_softmax_ce_fwd_bwd(1.0, logits, targets, weights, dl_b, rows, vocab)
+            r = r + 1
+        }
+        ms_b = ms_b + ((@time_ns() - t0) as f64) / 1000000.0
+        round = round + 1
+    }
+    print("FUSE_MS_SEPARATE=") printFloat(ms_a / 7.0) println("")
+    print("FUSE_MS_FUSED=") printFloat(ms_b / 7.0) println("")
+    if ms_b > 0.0 { print("FUSE_RATIO=") printFloat(ms_a / ms_b) println("") }
+
+    @free(logits as *u8)
+    @free(targets as *u8)
+    @free(weights as *u8)
+    @free(dl_a as *u8)
+    @free(dl_b as *u8)
+
+    if bad > 0 {
+        println("FUSE_RESULT=FAIL")
+        return 1
+    }
+    println("FUSE_RESULT=OK")
+    return 0
+}

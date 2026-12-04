@@ -1,0 +1,121 @@
+// Nesting / lifetime-overlap probe. Sizes mirror nv3_ek_hnb_top_fwd_bwd exactly:
+//   outer holds 5 fwd buffers (61920, 103200x3, 61920) + 10 bwd buffers
+//   (dlogits 1320960, 61920x2, and seven small 96/1920/160) for the whole call,
+//   while the inner callee allocates+frees 672 B on every one of 645 rows.
+// mode 1 = full nesting (mirrors top_fwd_bwd), mode 2 = inner only (flat),
+// mode 3 = outer buffers only, no inner calls.
+fn parse_nonneg(s: string, fb: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fb }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fb }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn np_inner(x: *f64, out: *f64, n: i64) -> f64 {
+    let a = @malloc(20 * 8) as *f64
+    let b = @malloc(20 * 8) as *f64
+    let c = @malloc(20 * 8) as *f64
+    let d = @malloc(12 * 8) as *f64
+    let e = @malloc(12 * 8) as *f64
+    var i: i64 = 0
+    var s: f64 = 0.0
+    while i < 20 {
+        a[i] = x[i] * 1.5 b[i] = x[i] + 0.25 c[i] = a[i] * b[i]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        d[i] = c[i] * 2.0 e[i] = d[i] + c[i + 8] out[i] = out[i] + d[i] + e[i]
+        s = s + out[i]
+        i = i + 1
+    }
+    @free(a as *u8) @free(b as *u8) @free(c as *u8) @free(d as *u8) @free(e as *u8)
+    return s
+}
+
+fn np_outer(rows: i64, mode: i64, xin: *f64, xout: *f64) -> f64 {
+    let norm1_seq = @malloc(rows * 12 * 8) as *f64
+    let gate_sw = @malloc(rows * 20 * 8) as *f64
+    let up_sw = @malloc(rows * 20 * 8) as *f64
+    let hid_sw = @malloc(rows * 20 * 8) as *f64
+    let top_seq = @malloc(rows * 12 * 8) as *f64
+    let dlogits = @malloc(rows * 256 * 8) as *f64
+    let dtop_seq = @malloc(rows * 12 * 8) as *f64
+    let dnorm1_seq = @malloc(rows * 12 * 8) as *f64
+    let s_dx = @malloc(12 * 8) as *f64
+    let s_dwg = @malloc(12 * 20 * 8) as *f64
+    let s_dbg = @malloc(20 * 8) as *f64
+    let s_dwu = @malloc(12 * 20 * 8) as *f64
+    let s_dbu = @malloc(20 * 8) as *f64
+    let s_dwo = @malloc(20 * 12 * 8) as *f64
+    let s_dbo = @malloc(12 * 8) as *f64
+    let ex = @malloc(256 * 8) as *f64
+    var t: i64 = 0
+    var acc: f64 = 0.0
+    while t < rows {
+        norm1_seq[t] = xin[t] dlogits[t] = xin[t] * 0.5
+        if mode != 3 {
+            acc = acc + np_inner(gate_sw, top_seq, 12)
+            acc = acc + np_inner(up_sw, dtop_seq, 12)
+        }
+        t = t + 1
+    }
+    acc = acc + ex[0] + s_dx[0] + s_dwg[0] + s_dbg[0] + s_dwu[0] + s_dbu[0] + s_dwo[0] + s_dbo[0]
+    acc = acc + hid_sw[0] + dnorm1_seq[0] + dlogits[0] + norm1_seq[0] + top_seq[0]
+    @free(s_dx as *u8) @free(s_dwg as *u8) @free(s_dbg as *u8) @free(s_dwu as *u8)
+    @free(s_dbu as *u8) @free(s_dwo as *u8) @free(s_dbo as *u8)
+    @free(dlogits as *u8) @free(dtop_seq as *u8) @free(dnorm1_seq as *u8)
+    @free(ex as *u8)
+    @free(norm1_seq as *u8) @free(gate_sw as *u8) @free(up_sw as *u8)
+    @free(hid_sw as *u8) @free(top_seq as *u8)
+    return acc
+}
+
+fn np_flat(rows: i64, xin: *f64, xout: *f64) -> f64 {
+    var t: i64 = 0
+    var acc: f64 = 0.0
+    while t < rows {
+        acc = acc + np_inner(xin, xout, 12)
+        acc = acc + np_inner(xin, xout, 12)
+        t = t + 1
+    }
+    return acc
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    var mode: i64 = 1
+    var iters: i64 = 1
+    var rows: i64 = 645
+    if argc >= 2 { mode = parse_nonneg(@argv(1), 1) }
+    if argc >= 3 { iters = parse_nonneg(@argv(2), 1) }
+    if argc >= 4 { rows = parse_nonneg(@argv(3), 645) }    let xin = @malloc(rows * 20 * 8) as *f64
+    let xout = @malloc(rows * 12 * 8) as *f64
+    var i: i64 = 0
+    while i < rows * 20 { xin[i] = 0.5 i = i + 1 }
+    i = 0
+    while i < rows * 12 { xout[i] = 0.0 i = i + 1 }
+    var acc: f64 = 0.0
+    var k: i64 = 0
+    while k < iters {
+        if mode == 1 { acc = acc + np_outer(rows, 1, xin, xout) }
+        if mode == 2 { acc = acc + np_flat(rows, xin, xout) }
+        if mode == 3 { acc = acc + np_outer(rows, 3, xin, xout) }
+        k = k + 1
+    }
+    print("NP_MODE=") printInt(mode)
+    print(" NP_ITERS=") printInt(iters)
+    print(" NP_ROWS=") printInt(rows)
+    print(" NP_ACC=") printFloat(acc)
+    println("")
+    @free(xin as *u8)
+    @free(xout as *u8)
+    return 0
+}

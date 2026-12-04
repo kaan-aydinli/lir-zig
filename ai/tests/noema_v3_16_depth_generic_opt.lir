@@ -1,0 +1,268 @@
+// NOEMA v3 Test 16: Depth-generic optimizer (apply_grads) regression pin.
+//   1) At the default depth the nv3_sl_* layout helpers reproduce the NV3_SL_*
+//      constants exactly (30 slices, 12 router scalars) - the pin that keeps the
+//      depth-generic walk bit-exact for n_levels == 3.
+//   2) At depth 4 the optimizer updates the level-3 WK/WV triples in FULL (Muon
+//      matrix steps over d x dk / d x d), and leaves zero-grad wd=0 diagonal
+//      slices (router scalars, head bias) untouched. Before the depth-generic
+//      fix, apply_grads walked the hardcoded 30-slice depth-3 layout at ANY
+//      depth: level-3 matrices were never updated as matrices, the router slice
+//      received a d x dk matrix step (writing past its 17-wide slot into its
+//      neighbours), and slices beyond 29 were never touched at all.
+//   3) At depth 5 every one of the 38 slices trains: a full-grad step moves at
+//      least one parameter in every slice, including the SwiGLU/head slices that
+//      live beyond the depth-3 constant range.
+//
+// All checks run on the pure optimizer path (nv3_trainer_create +
+// nv3_trainer_apply_grads) with synthetic gradients: no corpus, no SOA, no
+// checkpoint I/O. The default-depth numerics themselves are pinned end-to-end by
+// tests 05/07/12 and the locked SOA_BPB=7.987905 shard. Parameter/grad/offs
+// access uses the native-safe @ptr_add + [0] shape documented in nv3_sl_p
+// (imported struct types cannot be user-function parameters, so the accessors
+// are written inline).
+
+import "../src/noema_v3/noema_v3_trainer.lir"
+
+fn depth_opt_gate(name: string, cond: i64) -> i64 {
+    print("DEPTH_OPT_CHECK test=")
+    print(name)
+    if cond != 0 {
+        println(" pass=1")
+        return 1
+    }
+    println(" pass=0")
+    return 0
+}
+
+// Check 1: at n = 3 the depth helpers reproduce the locked NV3_SL_* constants.
+fn test_depth3_layout_matches_constants() -> i64 {
+    var ok: i64 = 1
+    if nv3_num_slices(3) != NV3_NUM_SLICES { ok = 0 }
+    if nv3_num_slices(3) != 30 { ok = 0 }
+    if nv3_router_scalars(3) != 12 { ok = 0 }
+    if nv3_sl_lvl_wk(0) != NV3_SL_L0_WK { ok = 0 }
+    if nv3_sl_lvl_wv(0) != NV3_SL_L0_WV { ok = 0 }
+    if nv3_sl_lvl_wq(1) != NV3_SL_L1_WQ { ok = 0 }
+    if nv3_sl_lvl_wk(2) != NV3_SL_L2_WK { ok = 0 }
+    if nv3_sl_lvl_wq(2) != NV3_SL_L2_WQ { ok = 0 }
+    if nv3_sl_router_sc(3) != NV3_SL_ROUTER_SC { ok = 0 }
+    if nv3_sl_router_u(3, 1) != NV3_SL_ROUTER_U1 { ok = 0 }
+    if nv3_sl_router_u(3, 2) != NV3_SL_ROUTER_U2 { ok = 0 }
+    if nv3_sl_rev_wk(3) != NV3_SL_REV_WK { ok = 0 }
+    if nv3_sl_rev_wout(3) != NV3_SL_REV_WOUT { ok = 0 }
+    if nv3_sl_rms1_g(3) != NV3_SL_RMS1_G { ok = 0 }
+    if nv3_sl_sw_wg(3) != NV3_SL_SW_WG { ok = 0 }
+    if nv3_sl_sw_bg(3) != NV3_SL_SW_BG { ok = 0 }
+    if nv3_sl_sw_wo(3) != NV3_SL_SW_WO { ok = 0 }
+    if nv3_sl_sw_bo(3) != NV3_SL_SW_BO { ok = 0 }
+    if nv3_sl_head_w(3) != NV3_SL_HEAD_W { ok = 0 }
+    if nv3_sl_head_b(3) != NV3_SL_HEAD_B { ok = 0 }
+    return depth_opt_gate("depth3_layout_matches_constants", ok)
+}
+
+// Check 2: at depth 4 the deep-level matrices train and wd=0 zero-grad diagonal
+// slices stay EXACTLY put (they are the canaries for wrong-offset writes).
+fn test_depth4_optimizer_updates_deep_levels() -> i64 {
+    let tcfg = Nv3TrainerCfg {
+        d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 202612,
+        n_levels: 4
+    }
+    let tr = nv3_trainer_create(tcfg)
+    var ok: i64 = 1
+
+    // Layout sentinel: offs[num_slices] == total_params.
+    let sent_op = @ptr_add(tr.offs as *u8, nv3_num_slices(4) * 8) as *i64
+    if sent_op[0] != tr.total_params { ok = 0 }
+
+    let d: i64 = 6
+    let dk: i64 = 4
+    let wk3_op = @ptr_add(tr.offs as *u8, nv3_sl_lvl_wk(3) * 8) as *i64
+    let wv3_op = @ptr_add(tr.offs as *u8, nv3_sl_lvl_wv(3) * 8) as *i64
+    let wk3_off = wk3_op[0]
+    let wv3_off = wv3_op[0]
+
+    // Inject gradients ONLY into the level-3 WK (d x dk = 24) and WV (d x d = 36).
+    var i: i64 = 0
+    while i < d * dk {
+        let gp = @ptr_add(tr.grads as *u8, (wk3_off + i) * 8) as *f64
+        gp[0] = 0.01 * (((i % 5) + 1) as f64) - 0.02
+        i = i + 1
+    }
+    i = 0
+    while i < d * d {
+        let gp2 = @ptr_add(tr.grads as *u8, (wv3_off + i) * 8) as *f64
+        gp2[0] = 0.02 * (((i % 7) + 1) as f64) - 0.05
+        i = i + 1
+    }
+
+    // Snapshot the canaries: router scalars (slice 17 at n=4, width 5n-3 = 17,
+    // wd = 0 diagonal) and the head bias (slice 33, width 256, wd = 0 diagonal).
+    let rsc_op = @ptr_add(tr.offs as *u8, nv3_sl_router_sc(4) * 8) as *i64
+    let hb_op = @ptr_add(tr.offs as *u8, nv3_sl_head_b(4) * 8) as *i64
+    let rsc_off = rsc_op[0]
+    let hb_off = hb_op[0]
+    let rsc_n = nv3_router_scalars(4)
+    let rsc_before = @malloc(rsc_n * 8) as *f64
+    let hb_before = @malloc(32 * 8) as *f64
+    i = 0
+    while i < rsc_n {
+        let pp = @ptr_add(tr.params as *u8, (rsc_off + i) * 8) as *f64
+        rsc_before[i] = pp[0]
+        i = i + 1
+    }
+    i = 0
+    while i < 32 {
+        var hidx = i
+        if i >= 16 { hidx = NV3_VOCAB_UTF8 - 32 + i }
+        let pp2 = @ptr_add(tr.params as *u8, (hb_off + hidx) * 8) as *f64
+        hb_before[i] = pp2[0]
+        i = i + 1
+    }
+    let wk3l_p = @ptr_add(tr.params as *u8, (wk3_off + d * dk - 1) * 8) as *f64
+    let wv3l_p = @ptr_add(tr.params as *u8, (wv3_off + d * d - 1) * 8) as *f64
+    let wv3m_p = @ptr_add(tr.params as *u8, (wv3_off + 20) * 8) as *f64
+    let wk3_last_before = wk3l_p[0]
+    let wv3_last_before = wv3l_p[0]
+    let wv3_mid_before = wv3m_p[0]
+
+    // One optimizer step, clip threshold far above the injected norm (no clip).
+    let ap = nv3_trainer_apply_grads(tr, 0.05, 1000000.0)
+    if ap != 1 { ok = 0 }
+    if tr.step_box[0] != 1 { ok = 0 }
+    if nv3_all_finite(tr.params, tr.total_params) == 0 { ok = 0 }
+
+    // Deep-level matrices moved - including their LAST elements, which the
+    // hardcoded depth-3 walk never reached (it treated slice 15 as a length-d
+    // router u-vector and slice 14 as a 12-wide router diagonal).
+    if wk3l_p[0] == wk3_last_before { ok = 0 }
+    if wv3l_p[0] == wv3_last_before { ok = 0 }
+    if wv3m_p[0] == wv3_mid_before { ok = 0 }
+
+    // Canaries unchanged: zero grad + wd=0 diagonal means bit-identical values.
+    // Pre-fix, slice 17 received the REV_WK d x dk matrix step (weight decay +
+    // orthogonalized garbage from out-of-slice grads), mutating every scalar.
+    i = 0
+    while i < rsc_n {
+        let pp3 = @ptr_add(tr.params as *u8, (rsc_off + i) * 8) as *f64
+        if pp3[0] != rsc_before[i] { ok = 0 }
+        i = i + 1
+    }
+    i = 0
+    while i < 32 {
+        var hidx2 = i
+        if i >= 16 { hidx2 = NV3_VOCAB_UTF8 - 32 + i }
+        let pp4 = @ptr_add(tr.params as *u8, (hb_off + hidx2) * 8) as *f64
+        if pp4[0] != hb_before[i] { ok = 0 }
+        i = i + 1
+    }
+
+    @free(rsc_before as *u8)
+    @free(hb_before as *u8)
+    nv3_trainer_free(tr)
+    return depth_opt_gate("depth4_optimizer_updates_deep_levels", ok)
+}
+
+// Check 3: at depth 5 every slice trains - including SwiGLU/head slices 30..37
+// that lie beyond the depth-3 constant range and were never visited pre-fix.
+fn test_depth5_all_slices_train() -> i64 {
+    let tcfg = Nv3TrainerCfg {
+        d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 202613,
+        n_levels: 5
+    }
+    let tr = nv3_trainer_create(tcfg)
+    var ok: i64 = 1
+    let nsl = nv3_num_slices(5)   // 38
+    if nsl != 38 { ok = 0 }
+    let sent_op = @ptr_add(tr.offs as *u8, nsl * 8) as *i64
+    if sent_op[0] != tr.total_params { ok = 0 }
+
+    // Deterministic all-positive gradient over every parameter.
+    var i: i64 = 0
+    while i < tr.total_params {
+        let gp = @ptr_add(tr.grads as *u8, i * 8) as *f64
+        gp[0] = 0.001 * (((i % 7) + 1) as f64)
+        i = i + 1
+    }
+
+    // Snapshot each slice's first element.
+    let before = @malloc(nsl * 8) as *f64
+    var sl: i64 = 0
+    while sl < nsl {
+        let so = @ptr_add(tr.offs as *u8, sl * 8) as *i64
+        let pp = @ptr_add(tr.params as *u8, so[0] * 8) as *f64
+        before[sl] = pp[0]
+        sl = sl + 1
+    }
+
+    let ap = nv3_trainer_apply_grads(tr, 0.05, 1000000.0)
+    if ap != 1 { ok = 0 }
+    if nv3_all_finite(tr.params, tr.total_params) == 0 { ok = 0 }
+
+    // Every slice must have moved at its first element: diagonal slices get an
+    // Adam step (nonzero grad => nonzero update), matrix slices get decay plus an
+    // orthogonalized Muon step.
+    sl = 0
+    while sl < nsl {
+        let so2 = @ptr_add(tr.offs as *u8, sl * 8) as *i64
+        let pp2 = @ptr_add(tr.params as *u8, so2[0] * 8) as *f64
+        if pp2[0] == before[sl] { ok = 0 }
+        sl = sl + 1
+    }
+
+    @free(before as *u8)
+    nv3_trainer_free(tr)
+    return depth_opt_gate("depth5_all_slices_train", ok)
+}
+
+// Check 4: end-to-end pin that a DEEPER model actually learns: depth-4
+// forward+backward+depth-generic optimizer over the locked SoA fixture must
+// descend (train-step bpb evaluation drops), mirroring the depth-3 descent pin
+// in test 05. Honest measurement note: this check alone does NOT falsify the
+// pre-fix hardcoded walk - the pre-fix trainer still descended here because
+// levels 0-2 and the head trained (as a mangled hybrid, with level-3 frozen
+// and the router slice corrupted); the sharp pre-fix falsifiers are checks 2
+// and 3. This check protects the INTEGRATED depth-4 pipeline (fwd + bwd +
+// depth-generic optimizer + descent) against future regressions.
+fn test_depth4_end_to_end_bpb_descent() -> i64 {
+    let tcfg = Nv3TrainerCfg {
+        d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 202614,
+        n_levels: 4
+    }
+    let tr = nv3_trainer_create(tcfg)
+    var ok: i64 = 1
+
+    let init = nv3_trainer_run_soa(tr, "ai/noema_v3/fixtures/soa_shard_sample", 0, 0.0, 1.0)
+    if init.ok != 1 { ok = 0 }
+
+    var step: i64 = 1
+    while step <= 6 {
+        let lr = nv3_preopt_lr(step, 1, 8, 0.04, 0.005)
+        let st = nv3_trainer_run_soa(tr, "ai/noema_v3/fixtures/soa_shard_sample", 1, lr, 128.0)
+        if st.ok != 1 { ok = 0 }
+        step = step + 1
+    }
+
+    let fin = nv3_trainer_run_soa(tr, "ai/noema_v3/fixtures/soa_shard_sample", 0, 0.0, 1.0)
+    if fin.ok != 1 { ok = 0 }
+    if nv3_is_finite(init.bpb) == 0 or nv3_is_finite(fin.bpb) == 0 { ok = 0 }
+    if fin.bpb >= init.bpb { ok = 0 }
+
+    nv3_trainer_free(tr)
+    return depth_opt_gate("depth4_end_to_end_bpb_descent", ok)
+}
+
+fn main() -> i64 {
+    let ok1 = test_depth3_layout_matches_constants()
+    let ok2 = test_depth4_optimizer_updates_deep_levels()
+    let ok3 = test_depth5_all_slices_train()
+    let ok4 = test_depth4_end_to_end_bpb_descent()
+    if ok1 == 1 and ok2 == 1 and ok3 == 1 and ok4 == 1 {
+        println("ALL_PASS")
+        return 0
+    }
+    println("SOME_FAIL")
+    return 1
+}

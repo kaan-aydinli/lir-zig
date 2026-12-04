@@ -1,0 +1,975 @@
+# `ai/noema_v3/perf/` — kernel-shape microbenches
+
+These are **not** part of `ai/run_tests.py` (that suite only discovers
+`ai/tests/*.lir`), so adding a file here never changes the 222-test count.
+Each file is self-checking: it prints a numeric result *and* returns non-zero
+if the property it pins is violated.
+
+## `linear_bwd_shape.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/linear_bwd_shape.lir --backend=native
+```
+
+Compares two spellings of the `nv3_linear_backward` inner loop — reaching the
+destination buffers through a struct field (`grad.dw[idx]`) versus through
+pointers bound once per call (`let dwp = grad.dw`) — and prints:
+
+| key | meaning |
+| --- | --- |
+| `SHAPE_MISMATCH` | elements whose f64 value differs between the two shapes. Must be `0`. |
+| `SHAPE_CELLS_COMPARED` | how many `dw` + `dx` + `db` cells that covers (3340 here) |
+| `SHAPE_MS_STRUCT` / `SHAPE_MS_HOISTED` | 5 alternating rounds of 300 calls each |
+| `SHAPE_RATIO` | struct ÷ hoisted, higher is better |
+| `SHAPE_RESULT` | `OK` / `FAIL` (exit code 1 on FAIL) |
+
+### Recorded on this host (Intel Xeon @ 2.60 GHz, Ice Lake-SP, 2 cores)
+
+| backend | `SHAPE_RATIO` | `SHAPE_MISMATCH` |
+| --- | --- | --- |
+| native | 1.34 – 1.41 (1.406 / 1.382 / 1.387 in the first session, 1.338 in a later one) | 0 |
+| c | 2.707 | 0 |
+
+The spread across sessions is wider than within one, so treat anything under
+~5% as noise and only act on a gap that survives several paired rounds — the
+rejected optimizer change below was judged on 6-round paired medians of the
+training binary's own counter for exactly that reason.
+
+Absolute numbers move with machine load; the ratio and the zero mismatch are
+the parts that are meant to be stable. Timings are wall-clock and single-run
+variance on this host is roughly ±10%, so re-measure with at least three runs
+before drawing a conclusion from a small delta.
+
+## Why `linear_bwd_shape.lir` exists
+
+The 2026-11 profile of the training step put `nv3_linear_backward` at 29.27 ms,
+the largest single kernel. The first hypothesis was "the scalar f64 loops need
+SSE2". Disassembly of an isolated copy of the loop said otherwise:
+
+```
+hot inner loop body: 496 instructions per 4 output elements
+  spill stores + reloads   170   34%
+  heap-bounds ladders       96   19%   (24x cmp lo/hi + jb/ja)
+  FP incl. GPR<->xmm movq   64   13%
+  duplicate loads           31    6%
+  real FP work (mulsd/addsd) 16    3%
+```
+
+Packing the 16 scalar FP ops into 8 packed ones would have moved ~1.6% of the
+loop. The cost is in *addressing*: one checked element access cost 20
+instructions where 7 suffice (`cmp/jae` length check, `lea (base,idx,8)`, two
+heap-range compares, `mov (%rax),%dst`).
+
+`emitFoldedMemAccess` in `src/bootstrap/ir_codegen.zig` already emits that
+cheap form, but it is keyed on `vreg_fold_base[addr]` — a *stable base vreg*.
+With `grad.dw[idx]` the base is re-loaded from the struct's stack slot at every
+access (the disassembly shows `mov 0x8(%rsi),%rax` twice in a row, into two
+different slots), so the base is redefined inside the fold window, the fold
+refuses, and the generic spilling path runs instead. Binding the pointer once
+gives the fold a stable base and the loop shrinks from 496 to 418 instructions
+with heap compares down from 48 to 32.
+
+## `linear_bwd_shape`: things measured and rejected
+
+* **Unroll factor.** With the same kernel, 2x unrolling is the fastest shape
+  (`0.835x` of 4x) and 8x is the slowest (`1.287x`) — more unrolling means more
+  simultaneously live values, and this loop already exceeds the 15 usable GPRs,
+  so extra unroll depth converts directly into spill traffic. Rejected anyway:
+  changing the unroll factor changes the number of independent accumulators and
+  therefore the FP summation order, so it is *not* bit-identical, and the locked
+  training artefacts (`noema_v3_locked.npg3`, `reports/phase5_*`) would all have
+  to be regenerated. Reducing live values without changing the FP tree (binding
+  each `g_q` immediately before its two uses instead of all four up front) was
+  tried and measured at `0.988x` — inside the noise, not worth the churn.
+* **The same hoist in `noema_v3_preopt.lir` and `noema_v3_khg.lir`.** Applied,
+  measured end-to-end on the training CLI, and reverted. Five-round paired
+  medians against the pre-change binary: kernels only `0.859x`, kernels + haib
+  `0.828x`, + preopt `0.888x`, + khg `0.989x`. Both extra files made it slower,
+  most likely because each additional bound pointer is another value live across
+  the whole function. All four variants produced bit-identical training output,
+  so this was purely a speed decision.
+
+## Follow-up for the compiler (address fold)
+
+The source-level hoist is a workaround. The durable fix is to teach the address
+fold that a base loaded from a struct field slot is still a stable base when the
+field is never assigned in the function — then `grad.dw[idx]` folds on its own
+and kernel authors do not have to know that it matters. That belongs in
+`src/bootstrap/ir_codegen.zig` next to `vreg_fold_base`, and this file is the
+regression harness for it: after such a change `SHAPE_RATIO` should approach 1.0
+*because the struct form got faster*, not because the hoisted form regressed.
+
+## Measured and rejected: field-load CSE in the optimizer (2026-11-29)
+
+The follow-up above asks for a compiler-side fix so that `grad.dw[idx]` folds
+without the source-level hoist. It was implemented, measured, and **not
+shipped**. Recorded here because the result is not what either the diagnosis or
+the microbenchmark predicted, and because the two hypotheses for it were both
+tested and ruled out.
+
+### What the IR actually contains
+
+`lir ir` on a minimal `g.dw[i] = g.dw[i] + dy[i]` loop (struct field, not a
+hoisted pointer):
+
+```
+B1:  v7  = *(v56 + 8)      ; load the dw field
+     v10 = *(v56 + 8)      ; load the SAME field again, no store in between
+B2:  v17 = shl v58, v16
+     v18 = add v10, v17    ; read address
+     v19 = *v18
+B4:  v37 = add v7, v17     ; write address - recomputed from the second copy
+     *v37 = v30
+```
+
+Two loads of one address in one basic block with nothing that can write between
+them, and the address arithmetic duplicated with them. `localConstantFoldAndLVN`
+numbered every arithmetic op but no load at all, so nothing caught it.
+
+### What was implemented
+
+Load CSE inside `localConstantFoldAndLVN`: key `(op, base vreg, field_offset,
+unchecked_access)`, table cleared at every block, dropped entirely by any op
+where `hasSideEffects()` is true except the loads themselves (that set includes
+`store_local`, which matters because a `field_access` can read a frame slot
+reached through `addr_of`), and entries invalidated when the base or the loaded
+vreg is redefined, since later runs of the pass are out of SSA.
+
+It works, and it is sound. With it the IR becomes `v7 = *(v56+8)` once, B2
+computes `v18 = add v7, v17`, and B4 stores through the *same* `v18`. On the
+microbench above the struct shape went 8.0 -> 6.9 ms (`0.858x` over 6 paired
+samples), its hot loop 496 -> 446 instructions with heap compares 48 -> 40, and
+the training binary got 4 KB smaller. Every gate passed with the change in
+place: `zig build test` exit 0, `ai/run_tests.py` 222/222, `run_c.py` 11/11
+against `expected.txt`, and the training CLI byte-identical output in all four
+compiler/source combinations.
+
+### Why it was still rejected
+
+Measured on the workload that matters, with the binary's own `q6_compute_cost_ms`
+counter (wall clock on this host varies ~10%; q6 tracks it to within a few ms)
+over 6 paired rounds:
+
+| configuration | q6 median | ratio |
+| --- | --- | --- |
+| **A: shipped compiler + hoisted kernels (= `368d0cc`)** | **5304.5** | **1.000** |
+| B: load-CSE compiler + hoisted kernels | 5847.0 | 1.102 |
+| C: load-CSE compiler + plain (unhoisted) kernels | 5651.0 | 1.065 |
+
+No combination containing the change beats the shipped state, so it cannot even
+replace the source hoists. `bench/rust_compare` was re-run back-to-back with the
+two compiler binaries (13 interleaved rounds each): 9 of 11 workloads got slower
+and the geomean of LIR ms is `1.021`. The `LIR/gcc` geomean appeared to improve
+(0.867 -> 0.854) only because the reference C binaries drifted between the two
+invocations - the same environmental effect that makes recorded ratios
+unreliable, so the per-workload LIR ms ratio is the number to trust.
+
+Both available explanations were tested and neither holds:
+
+* **Table eviction.** Loads sharing the 128-entry `expr_table` could crowd out
+  arithmetic keys. Giving loads their own 64-entry table changed nothing: the
+  training regression stayed at `1.142` on wall clock, and the produced binary
+  was the same size.
+* **Fixpoint iterations.** Reporting `changed = true` could push the 8-round SSA
+  loop and the 4-round post loop into extra iterations where other passes make
+  worse decisions. Emitting the rewrite without reporting `changed` also changed
+  nothing (`1.101`, identical binary size).
+
+So the transformation is locally correct and globally negative on a large
+program: the code gets *smaller* and runs *slower*. That points at register
+allocation - one value whose live range now spans the bounds-check blocks
+instead of two short-lived values - which is the same mechanism as the open
+roadmap item on spill-victim interval length. It should be revisited together
+with that item, not on its own, and judged with the q6 harness rather than wall
+clock. The source-level hoist stays.
+
+### Reproduction
+
+```
+struct G { dx: *f64  dw: *f64 }        // one field per line in real files
+
+fn acc(dy: *f64, g_in: G, n: i64) {
+    var g = g_in
+    var i: i64 = 0
+    while i < n {
+        g.dw[i] = g.dw[i] + dy[i]
+        i = i + 1
+    }
+    g.dx[0] = g.dw[0]
+}
+```
+
+`./zig-out/bin/lir ir <that file>` shows the duplicate `*(v56 + 8)` pair in the
+loop head; that is the shape any future attempt should start from.
+
+## `softmax_ce_fusion.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/softmax_ce_fusion.lir --backend=native
+```
+
+Compares `nv3_softmax_ce_forward` followed by `nv3_softmax_ce_backward` against
+the fused `nv3_softmax_ce_fwd_bwd` on the training shape (645 rows x 256 vocab,
+every third row weighted 0 so the skip path runs too):
+
+| key | meaning |
+| --- | --- |
+| `FUSE_MISMATCH` | 1 if the returned losses differ, plus one per differing `dlogits` cell. Must be `0`. |
+| `FUSE_CELLS_COMPARED` | `rows*vocab + 1` = 165121 |
+| `FUSE_LOSS` | the loss both paths agree on |
+| `FUSE_MS_SEPARATE` / `FUSE_MS_FUSED` | 7 alternating rounds of 30 calls |
+| `FUSE_RATIO` | separate ÷ fused, higher is better |
+| `FUSE_RESULT` | `OK` / `FAIL` (exit code 1 on FAIL) |
+
+### Recorded on this host
+
+| backend | `FUSE_RATIO` | `FUSE_MISMATCH` |
+| --- | --- | --- |
+| native | 1.857 / 1.878 / 1.879 (three runs) | 0 |
+| c | **0.909** | 0 |
+
+The native win is large and the C result is a genuine regression, and both are
+expected: the separate backward recomputes a whole max pass and a whole
+256-term `nv3_exp` pass per row before it can normalise, and the native backend
+does not remove that duplication, while `zig cc -O2` largely does. The fused
+kernel additionally pays a scratch allocation and a free, which is what is left
+once a C compiler has already folded the recomputation away. Training runs on
+`--backend=native`, and correctness is identical on all three backends
+(`FUSE_MISMATCH=0` on native and c; `ai/tests/noema_v3_01_finite_diff` and
+`ai/tests/noema_v3_04_ek_hnb_causality` pass on native, vm and c), so the fused
+path is what shipped - but anyone porting the perf story to the C backend
+should know the kernel-level gain does not carry over.
+
+End to end, over 12 paired rounds of the training CLI timed with its own
+`q6_compute_cost_ms` counter: median 5455.5 -> 5052.5 ms, `0.926x`. Individual
+6-round batches measured `0.927` and `0.963`, so quote the combined figure and
+treat anything under ~4% here as noise.
+
+## `loop_alignment.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/loop_alignment.lir --backend=native
+```
+
+Runs `nv3_haib_seq_two_level_fwd_bwd` — 42.0% of a training step per section
+10.3 of `ai/E2E_TEST_REPORT.md` — at the training shape and prints:
+
+| key | meaning |
+| --- | --- |
+| `ALIGN_MS_TWO_LEVEL` | best of 5 rounds of 5 calls |
+| `ALIGN_CHK_DK` / `ALIGN_CHK_RO` | checksums of `dk_seq` / `r_out`. Recorded on this host: `0.025594` / `-0.089248`. Any codegen change that moves these broke bit-identity. |
+| `ALIGN_MISMATCH` | 1 if a second identical call sequence gives different checksums. Must be `0`. |
+| `ALIGN_RESULT` | `OK` / `FAIL` (exit code 1 on FAIL) |
+
+Alignment is a compiler property, so **one run of this file yields no ratio**:
+build the file with two compiler binaries and compare `ALIGN_MS_TWO_LEVEL`
+across paired rounds.
+
+### Recorded on this host, and why the number is a diagnostic not a verdict
+
+Three paired rounds, base compiler versus the shipped one, `ALIGN_MS_TWO_LEVEL`:
+
+| round | base | final | final/base |
+| --- | --- | --- | --- |
+| 1 | 45.940 | 48.571 | 1.057 |
+| 2 | 46.592 | 48.498 | 1.041 |
+| 3 | 48.244 | 46.588 | 0.966 |
+
+The isolated kernel says "slower, then faster", i.e. nothing. Over the same
+window the training CLI's own counter said faster in 7 of 7 paired rounds. This
+file reproduced that disagreement on purpose — during the investigation below,
+the isolated measurement of `nv3_f32_to_f64_buf` improved 0.883x while the same
+function measured inside a larger module regressed to 1.337x, with its IR and
+its native instruction stream byte-identical in both builds. **Judge codegen
+layout changes on `q6_compute_cost_ms`, not on an isolated kernel.**
+
+## `soa_deep_step.lir`
+
+```
+./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 --backend=native -o /tmp/sds
+/tmp/sds <shard_dir> [steps] [chunk_rows] [step_per_chunk] [max_rows]
+#   steps           defaults to 1, capped at 64
+#   chunk_rows      0 (default) = legacy whole-shard path; >0 = sliced readout
+#   step_per_chunk  1 (default) = one optimizer step per slice; 0 = accumulate, one step
+#   max_rows        0 (default) = whole shard; >0 = training budget in corpus rows
+```
+
+Times **one** real deep training step — `nv3_trainer_run_soa(dir, 1, 0.015, 2.0)`,
+i.e. forward + backward + PreOpt apply with global L2 gradient clipping at
+`max_grad_norm = 2.0` — over a packed SoA shard, at the base shape
+(`d_model=12 d_k=8 d_h=20 conv_k=3`, 8828 params). Keys: `SOA_STEP_MS` (one line
+per step), `SOA_TOTAL_MS`, `SOA_BYTE_STEPS` (= `t_len` actually trained),
+`SOA_READ_DOCS` / `SOA_ACCEPTED_DOCS` / `SOA_REJECTED_DOCS`, `SOA_LOSS_NATS`,
+`SOA_BPB`, `SOA_OK` / `SOA_ERR`, `SOA_RESULT` (exit 1 on FAIL).
+
+`SOA_BYTE_STEPS * 2048` is the number of bytes this step asked the allocator for
+in `logits` alone (`t_len * NV3_VOCAB_UTF8 * 8`, `NV3_VOCAB_UTF8 = 256`). That
+single allocation is the wall that decides how large a shard can be trained:
+
+| shard | `SOA_BYTE_STEPS` | step | ms/byte | peak RSS | logits | result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `corpus_locked/train_soa` | 645 | 193 ms | 0.2995 | small | 1 MB | `ok=1 bpb=7.987905` |
+| 400 KB probe corpus | 392,001 | **347.1 s** | **0.8854** | **2421 MB** | 766 MB | `ok=1 read=670 accepted=670 rejected=0 bpb=7.987754` |
+| shard_0 of the 600 MB run | 1,027,478 | — | — | **3504 MB → SIGKILL** | **2104 MB** | `exit=-9` after 56 s |
+
+Cost per byte roughly triples between `t_len` 645 and 392k, so extrapolating a
+full pass over 600 MB gives `600e6 * 0.8854 ms ≈ 147 hours` on this host, and
+that is optimistic because the trend is upward. Measured for
+`ai/SCALABILITY_REPORT.md` section 6, which also records why the 600 MB corpus
+reaches ingest and the SoA store intact (`ingest_loss=0`, 1,015,129 documents in
+and out) but never reaches the deep model: `noema_v3_upload_trainer.lir` trains
+16 windows of 48 bytes regardless of corpus size, and `noema_v3_train_cli.lir`
+points at the 646-byte locked corpus.
+
+### Sliced mode: the 1 MiB wall is gone (`chunk_rows > 0`)
+
+Both limits above were fixed in production code — see `ai/SCALABILITY_REPORT.md`
+section 7. `chunk_rows > 0` routes the step through
+`nv3_trainer_run_soa_chunked`, which slices the readout to
+`chunk_rows * 2048` bytes instead of `t_len * 2048`, and reports what it did in
+`SOA_SLICES`, `SOA_STEPS_APPLIED`, `SOA_LOGITS_BYTES`, `SOA_CLIPPED_STEPS`,
+`SOA_SKIPPED_NONFINITE_STEPS`, `SOA_GRAD_NORM_SQ`, `SOA_CLIP_SCALE`,
+`SOA_BPB_FIRST` / `SOA_BPB_LAST`, `SOA_SHARD_ROWS` / `SOA_ROWS_UNTRAINED`.
+
+Equivalence gate — `chunk_rows >= t_len` is a single slice and must reproduce the
+legacy numbers exactly: `SOA_BPB=7.987905` on `corpus_locked/train_soa`, both ways.
+
+Same `shard_0` from the 8 MB proof run (`stream.bin = 1,026,688 B`):
+
+| mode | exit | wall | peak RSS | logits | rows trained | bpb first → last |
+| --- | --- | --- | --- | --- | --- | --- |
+| legacy, unsliced | **`-9` SIGKILL** | 54.5 s | **3773.3 MB** | 2005 MiB requested | 0 | — |
+| `chunk_rows=32` | **`0` OK** | 811.9 s | 1346.8 MB | **65536 B** | **1,026,687 (all)** | **7.989165 → 2.329877** |
+
+So a full 1 MiB shard is trainable now. Two honest caveats, both measured:
+
+- The peak is still 1346.8 MB despite a 64 KiB slice, because RSS grows ~43-49 KB
+  **per fwd+bwd call** (≈1.08 KB per corpus row) — and that retention is in the
+  pre-existing path, not in the slicing: legacy `steps=1/50/64` on the locked shard
+  peaks at 4.8 / 38.2 / 47.7 MB. Root cause not found; see section 7.4.
+- Slicing shortens the causal context to `chunk_rows` bytes per slice, so slice
+  size trades context for memory. At a fixed row budget it barely changes wall time
+  (4.6-5.5 s for 16384 rows at 32/256/2048 rows per slice) but it decides how many
+  optimizer steps the budget buys, and steps are what move bpb: 512 steps reached
+  3.117 where 8 steps reached 7.596.
+
+`bpb=7.987905` on the locked shard is the reference value used for bit-identity
+checks elsewhere in this repository; if this file ever prints something
+different for that shard, a codegen or trainer change moved results.
+
+## `haib_parts.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/haib_parts.lir --backend=native
+```
+
+Times five pieces of one HAIB training step — `nv3_haib_write_raw`,
+`nv3_haib_seq_step_fwd`, `nv3_haib_seq_step_bwd`, `nv3_f32_to_f64_buf`,
+`nv3_f64_to_f32_buf` — best of 5 rounds each, **all inside one module**. Keys
+are `PARTS_MS_*`, plus self-checks `PARTS_CHK_*`, `PARTS_RT_BAD` (f32
+round-trip within 1e-6 on all 96 elements, must be `0`), `PARTS_MISMATCH`
+(must be `0`) and `PARTS_RESULT` (`OK`/`FAIL`, exit code 1 on FAIL). Recorded
+checksums: `WRITE_RAW=-0.195912`, `STEP=-0.173707`, `BWD=-0.000129`,
+`F32=-0.2`.
+
+### Recorded on this host, and the trap this file pins
+
+Three paired rounds, base compiler versus the shipped one:
+
+| part (one module) | base ms | final ms | ratio |
+| --- | --- | --- | --- |
+| `WRITE_RAW` | 25.25 | 25.88 | 1.025 |
+| `STEP_FWD` | 36.92 | 37.68 | 1.021 |
+| `STEP_BWD` | 42.64 | 43.01 | 1.009 |
+| `F32_TO_F64` | 9.38 | 12.20 | **1.300** |
+| `F64_TO_F32` | 9.28 | 10.76 | **1.160** |
+
+Every part reads slower here. Over the same builds the training CLI's
+`q6_compute_cost_ms` read **0.9528, faster in 7 of 7 paired rounds**, and
+`nv3_f32_to_f64_buf` measured alone in its own binary read **0.855**. Three
+measurements of the same function in the same two binaries, three different
+answers, one of them 30% the wrong way.
+
+That is not a contradiction to resolve, it is the finding: **at this level of
+codegen quality, per-function timing inside a module measures layout, not
+code.** The IR of `nv3_f32_to_f64_buf` is identical in both builds (verified by
+`lir ir -O2` diff over all 40 functions of the module — the function does not
+appear in the changed set), and its native instruction stream is identical up
+to a one-instruction shift. What changed is where its loop headers sit relative
+to the alignment regions of the code around them.
+
+Use this file to see *which* parts a layout change moves, never to decide
+whether the change is good. The decision metric is `q6_compute_cost_ms` on
+`ai/noema_v3_train_cli.lir`, corroborated by `bench/rust_compare`.
+
+## Why `loop_alignment.lir` exists: the change it pins
+
+`foldProvenCondJumps` (in `src/bootstrap/ir_opt.zig`, run after GVN inside the
+8-round SSA loop) removes work that GVN provably made redundant. At `-O1` every
+bounds-checked array access emits its own `ucmp_lt` + `cond_jump`. At `-O2` GVN
+recognises the second comparison as equal to the first and DCE deletes the
+`cmp`, but the second `cond_jump` now branches on a *shared* vreg, so
+`vreg_last_use[dest] == cur_pos + 1` no longer holds at
+`src/bootstrap/ir_codegen.zig:4113` and the cmp+branch fusion refuses to fire.
+The condition gets materialised (`setb` / `movzbq` / `mov`) and tested twice.
+The f64 multiply-accumulate body of the training kernels cost 36 instructions
+for 2 real FP ops (6%).
+
+The fold is correct and it does remove work: `nv3_haib_seq_two_level_fwd_bwd`
+goes from 112 to 98 basic blocks, the training binary from 899866 to 895770
+bytes, and training output stays bit-identical (`test_bpb_final=6.083383`,
+`q4_calibration_ece_final=0.168306`, `trained_steps=36`).
+
+It also made the kernel it was written for **8.3% slower**, in 14 of 14 paired
+rounds with non-overlapping distributions (base min 44.83 ms, fold min 48.44
+ms). Every isolated piece of the same step got faster in the same builds:
+
+| measurement | base | fold | ratio |
+| --- | --- | --- | --- |
+| `nv3_haib_write_raw` isolated | 25.96 | 24.05 | 0.926 |
+| `nv3_haib_seq_step_fwd` isolated | 37.96 | 36.74 | 0.968 |
+| `nv3_haib_seq_step_bwd` isolated | 43.74 | 43.18 | 0.987 |
+| `nv3_f32_to_f64_buf` isolated | 12.06 | 10.31 | 0.855 |
+| `nv3_f64_to_f32_buf` isolated | 11.38 | 10.49 | 0.922 |
+| `nv3_haib_seq_two_level_fwd_bwd` in the full module | 46.43 | 50.30 | **1.083** |
+
+Disassembly of the slow function showed the same instruction stream shifted by
+one instruction, and two hypotheses were tested and ruled out before layout was
+accepted as the cause:
+
+* **Shrink-wrapping.** Forcing `can_shrink = false` produced a byte-identical
+  binary (`md5sum` equal for both the training-shape and the parts-shape build),
+  so the flag never fires on these workloads. Ruled out.
+* **Broken loop padding.** The 16-byte loop-header padding accounting was
+  verified against raw bytes, not against a disassembler: for the f32 kernel,
+  `code_len=43557`, `rem=5`, `pad=11`, next block 16-aligned; the function's
+  real prologue `55 48 89 e5 48 81 ec 70 02 00 00` sits at file offset `0x10e4`
+  with `text_user_start=228`. Padding was correct. Ruled out.
+
+What was left is that the padding *modulus* was the problem, not the padding.
+Loop headers were aligned to 16 bytes, which guarantees an instruction boundary
+but leaves the head straddling the 32-byte regions the front end groups
+instructions into. Raising `ALIGN_LOOP_MOD` from 16 to 32 in
+`src/bootstrap/ir_codegen.zig` turned the regression into a win.
+
+### Alignment modulus scan, end to end
+
+`q6_compute_cost_ms`, 5 paired rounds, all variants bit-identical:
+
+| variant | loop align | fn-entry align | q6 median | ratio |
+| --- | --- | --- | --- | --- |
+| base | 16 | no | 4558 | 1.0000 |
+| `foldProvenCondJumps` only | 16 | no | 4549 | 0.9980 |
+| + fn entries to 16 | 16 | yes | 5000 | **1.0970** |
+| **shipped: + loops to 32** | **32** | **no** | **4331** | **0.9502** |
+| + fn entries 16, loops 32 | 32 | yes | 4350 | 0.9544 |
+| loops 64, entries 16 | 64 | yes | 4475 | 0.9818 |
+| loops 64 | 64 | no | 4484 | 0.9838 |
+
+Confirming run of the shipped configuration, 12 paired rounds with two warm-up
+rounds discarded and the order alternated (order bias is real: the first round
+of an un-warmed batch read 4843 / 4986 / 5192 ms across three binaries):
+
+```
+base : median=4305.0  min=4227 max=4500
+l32  : median=4178.5  min=4108 max=4265
+ratio 0.9706, l32 faster in 12/12 rounds, 126 ms per step (-2.94%)
+```
+
+and 7 paired rounds against four other candidates, order rotated:
+
+| variant | q6 median | ratio | faster in |
+| --- | --- | --- | --- |
+| base | 4427 | 1.0000 | — |
+| **loops to 32 (shipped)** | **4218** | **0.9528** | **7/7** |
+| loops 32 if the header has >= 6 insts, else 16 | 4252 | 0.9605 | 6/7 |
+| loops 32 if >= 28 insts, else 16 | 4343 | 0.9810 | 5/7 |
+| loops 32 if >= 12 insts, else 16 | 4957 | **1.1197** | 0/7 |
+| fold only (loops 16) | 4549–4670 | 0.998–1.036 | — |
+
+Two things to take from that table. Aligning *every* loop header to 32 beats
+every size-conditional policy, and the size-conditional policies are not
+monotonic — threshold 12 costs 12% while threshold 6 and 28 cost 4% and 2%.
+Layout sensitivity of that magnitude means a conditional rule is a lottery
+ticket, not a tuning knob; the shipped rule is the unconditional one.
+
+### Cost: `bench/rust_compare`
+
+`run_c.py` passes 11/11 against `expected.txt` with exit code 0. Its geomean
+cannot be compared across invocations — the reference C binaries are recompiled
+and drift, which is why the same shipped binary read `1.066` in one invocation
+and `1.076` in the next, and the base compiler read `1.084` and `1.061`. The
+number to trust is LIR ms per workload, measured interleaved in one process:
+
+| workload | fold only | loops 32 | fold + loops 32 (shipped) |
+| --- | --- | --- | --- |
+| 01_matrix_mul | 1.0094 | 1.0141 | 1.0267 |
+| 02_nbody | 0.9989 | 1.0149 | 1.0210 |
+| 03_sieve | 1.0133 | 0.9943 | 1.0287 |
+| 04_mandelbrot | 1.0093 | 0.9934 | 0.9806 |
+| 05_collatz | 1.0177 | 1.0315 | 1.0291 |
+| 06_fib_mod | 1.0009 | 0.9967 | 0.9894 |
+| 07_prime_count | 1.0059 | 1.0142 | 1.0055 |
+| 08_bitmix | 1.0025 | 1.0066 | 0.9972 |
+| 09_tak | 0.9947 | 1.0105 | 1.0060 |
+| 10_isqrt | 1.0022 | 1.0018 | 1.0063 |
+| 11_kmeans | 0.9966 | 1.0728 | 1.0792 |
+| **geomean** | **1.0046** | **1.0141** | **1.0151** |
+
+So the shipped configuration costs about 1.5% on these eleven integer/FP
+puzzles, most of it in `11_kmeans`, and buys 3–6.5% on the training step. A
+second interleaved batch of the same comparison put the shipped build at
+`1.0065` geomean with `kmeans` at `1.0269`, so the `kmeans` figure is itself
+unstable by ~5% and the honest summary is "roughly 1% worse on
+`bench/rust_compare`, clearly better on training". Outputs were byte-identical
+for all eleven workloads in every variant, so this was a speed-only decision.
+The size-conditional policies were also measured here (`1.0075` at threshold 6,
+`0.9995` at threshold 12, `0.9954` at threshold 28): threshold 28 is the only
+configuration that beats base on both suites, at `0.9810` on q6 versus the
+shipped `0.9528`. It was not chosen because the task was to make the training
+step faster, and because a rule that depends on a block's instruction count
+moving across a threshold is exactly the kind of cliff that produced the 1.1197
+row above.
+
+### Methodology notes, all learned the hard way here
+
+* `tools/disasm.py` decodes by linear sweep and drifts by a few bytes, which
+  accumulates. An early reading of it claimed 34 of 35 FP loops in the training
+  binary were misaligned. Matching 686 block addresses logged from the codegen
+  itself against the binary found no such thing, and a raw `hexdump` of the
+  bytes at the logged offsets showed correctly aligned loop heads sitting on
+  instruction boundaries. **Verify alignment claims against raw bytes and the
+  ELF program headers, never against a linear-sweep disassembly.** Runtime
+  address here is `0x401000 + code_len` (`code_vaddr=0x400000`,
+  `code_file_offset=0x1000`), so `address % 16 == code_len % 16`.
+* Pad before logging or after, but know which: a debug print placed before the
+  padding call reports an unaligned `code_len` and looks like a bug.
+* Isolated microbenches disagree with the module they came from, in both
+  directions, with identical code. Measure the workload the change is for.
+* Discard warm-up rounds and rotate the order of paired runs.
+* A binary being the same size does not mean a compiler flag had no effect, and
+  a flag having no effect is worth knowing: compare `md5sum` of the outputs.
+* Instruction count reductions do not imply end-to-end speedups. The fold that
+  caused all of this removed 14 blocks from the hot function and made it slower
+  until the layout was fixed.
+
+### Reproduction
+
+```
+# 1. the deciding metric, paired, warm-up discarded, order alternated
+./zig-out/bin/lir build -O2 ai/noema_v3_train_cli.lir --backend=native -o /tmp/t_new
+/tmp/t_new /tmp/ck.npg3 20 8 | grep -E 'q6_compute_cost_ms|test_bpb_final|ece_final'
+#    repeat >= 7 rounds alternating with a binary built by the pre-change compiler
+
+# 2. the kernel-level diagnostic (no ratio on its own; see above)
+./zig-out/bin/lir run ai/noema_v3/perf/loop_alignment.lir --backend=native
+
+# 3. the gates
+zig build test
+python3 ai/run_tests.py            # 222/222
+python3 bench/rust_compare/run_c.py --rounds 1   # 11/11, exit 0
+```
+
+## Bellek probları (Bölüm 8: struct literal'i sızıntısı)
+
+`ai/SCALABILITY_REPORT.md` §8'in kanıt zinciri. Hepsi `-O2` ile derlenir ve **ayrı bir
+süreçte tek çocuk** olarak koşulur; tepe RSS `getrusage(RUSAGE_CHILDREN).ru_maxrss` ile
+okunur (birikimli ölçüm yapan betikler kullanılmaz).
+
+| dosya | ne ölçer | düzeltmeden önce | sonra |
+|---|---|---|---|
+| `struct_literal_leak.lir` | döngüde 3/7/17 alanlı struct literal'i + 2 kontrol | 11,5 / 75,8 / 204,3 B/tur | 0,38 / 0,60 / 0,56 B/tur |
+| `struct_pass_leak.lir` | struct'ı fonksiyona geçiren şekil, 200.000 tur | 24,55 MB | 10,16 MB (`PS_ACC` aynı) |
+| `mem_bisect.lir` | eğitim yolunun aşama aşama ikili araması (mod 1-15) | mod 2 @400: 274,46 MB | 10,13 MB |
+| `probe_cond_free.lir` | **negatif kontrol**: koşullu bloktaki `@free` codegen'de düşüyor mu | düşmüyor (düz) | düz |
+| `probe_tail_free.lir` | **negatif kontrol**: inline edilmeyen fonksiyonun kuyruk `@free`'i üretiliyor mu | üretiliyor (düz) | düz |
+| `probe_nested_lifetimes.lir` | **negatif kontrol**: gerçek boyutlarla iç içe yaşam ömrü/fragmentasyon | düz | düz |
+| `probe_five_mixed_allocs.lir` | **negatif kontrol**: `swiglu_backward`'ın 5 karışık boyutlu tahsisi | düz | düz |
+
+`mem_bisect.lir` kullanımı:
+`mb <mod> <tur> <satır> [shard_dir] [coarse_ckpt] [fine_ckpt] [use_fp32_ckpt]`.
+Modlar: 1 ileri · 2 ileri+geri · 3 tam adım · 4 yalnız `apply_grads` · 5 `soa_load`+free ·
+6 `nv3_trainer_run_soa` · 7 `top_fwd_bwd` geri · 9 `level_run` geri · 10
+`two_level_fwd_bwd` · 11 `swiglu_backward` · 12 `linear_backward` · 13
+`softmax_ce_fwd_bwd` · 14 `swiglu_forward` · 15 `linear_forward` (15'in çıkış tamponu
+`out_dim` boyunda değil, `exit=-4` trap'i beklenen davranış).
+
+İzolasyon modlarını (11-15) **en az 50.000-200.000 turla** koşun: 1.000 tur, 0,5 MB'lık
+bir sızıntıyı 10 MB'lık tabanın içinde gizliyor ve bu oturumda tam olarak bu yanılttı.
+
+## f64 codegen probes: `fp_backend_bench.lir` and `fp_xmm_cache.lir`
+
+Both files pin the f64 SSE register cache in `src/bootstrap/ir_codegen.zig`
+(`fp_xmm`, `xmm4..xmm15`), which replaced the emitter's original scheme of
+holding every f64 as a bit pattern in a GPR vreg and moving it into `xmm0`/`xmm1`
+for each arithmetic instruction — three `movq` per add.
+
+They answer two different questions and neither substitutes for the other:
+
+| file | question it answers | pass condition |
+|---|---|---|
+| `fp_backend_bench.lir` | how fast is native f64 codegen against gcc -O2? | `FPB_CHK=1524786305`, `FPB_RESULT=OK`; `FPB_MS` is the measured number |
+| `fp_xmm_cache.lir` | is the cache *correct* on the paths where it is allowed to skip the GPR home? | `FPX_MISMATCH=0`, `FPX_RESULT=OK`, and the native/c/vm outputs byte-identical |
+
+```
+./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 -o /tmp/fpb_native
+./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 --backend=c -o /tmp/fpb_c
+/tmp/fpb_native ; /tmp/fpb_c          # compare FPB_MS, medians of paired rounds
+
+for b in native c vm; do
+  ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=$b > /tmp/fpx_$b.txt
+done
+diff /tmp/fpx_native.txt /tmp/fpx_c.txt && diff /tmp/fpx_native.txt /tmp/fpx_vm.txt
+```
+
+Measured on this host (Xeon, 2 cores, zig 0.13), medians of 7 paired rounds:
+
+One source (`fp_backend_bench.lir`), one host, one compiler. The first three
+native rows are the medians of 7 paired rounds from the sessions that landed
+them; the last two are medians of 15 paired rounds under a tighter protocol -
+each round, the minimum of 15 runs of each binary, both pinned to one core with
+`taskset`, the round order alternating. The medians of those same rounds are
+within 0.4% of the minima and give the same ordering:
+
+| build | `FPB_MS` | vs C backend | step |
+|---|---|---|---|
+| native, f64 in GPR vregs (`LIR_NO_FP_XMM=1`) | 11.830 | 2.20x slower | - |
+| native + f64 SSE register cache | 8.889 | 1.66x slower | 1.331x |
+| native + fused compare-and-branch | 8.503 | 1.58x slower | 1.045x |
+| native + pinned loop constants (`LIR_NO_FP_PIN=1`) | 8.382 | 1.60x slower | 0.998x |
+| native + loop-carried phi webs (`LIR_NO_FP_WEB=1`) | **4.504** | **1.17x faster** | **1.857x** |
+| C backend, gcc -O2 | 5.250 | 1.00x | - |
+
+Cumulative **2.63x** over the GPR spelling, and 1.17x faster than the C
+backend. `FPB_ACC` is `1524786305.042896` and `FPB_RESULT` is `OK` for every
+row: all four steps altered instruction selection, not arithmetic. The five
+native rows come from one compiler and differ only in environment variables -
+`LIR_NO_FP_XMM`, `LIR_NO_FP_PIN`, `LIR_NO_FP_WEB` - and with all three set the
+emitted binary is byte-identical to the pre-cache compiler's output, so every
+neighbouring pair is a clean A/B. Minima rather than medians because a single
+run of this file is 4.5-8.4 ms and the host has 2 cores.
+
+Interleaving several binaries in one round is noisier than running two: a
+dedicated 11-round A/B of the fusion step alone puts it at 8.547 -> 8.362 ms,
+**1.022x**, faster in 10 of 11 rounds, where this table reads 1.045x. The two
+rows measured under the tighter protocol are effects of 0.2% and 86%, and the
+smaller of the two - the pins - is the one that needs a two-binary run to be
+believed at all; it read 0.997x, 1.004x and 0.998x under three protocols and
+never a win. Treat the table as the shape of the progress and the two-binary
+runs as the size of any single small step.
+
+### What `fp_xmm_cache.lir` covers, and why each scenario is there
+
+Every scenario computes the same arithmetic twice — once as a straight chain of
+f64 ops, which is what the cache serves, and once with each intermediate pushed
+through a call or a heap slot, which makes it escape and keeps its GPR home
+current. The two have to agree bit for bit, and the in-program `!=` comparison is
+exact even though `printFloat` only shows ~6 decimals.
+
+| scenario | boundary it sits on |
+|---|---|
+| S1 | private intermediates in a chain: the value the cache is allowed to keep out of its GPR home |
+| S2 | sixteen live f64 values against twelve SSE registers: eviction has to write a private value back before dropping it |
+| S3 | all six comparisons plus `x == x` / `x < x`, i.e. the operand swap that makes `<` and `<=` false on NaN |
+| S4 | loop-carried accumulators, redefined on every iteration and therefore escaped |
+| S5 | results read by ops the cache does not implement: integer cast, `@fabs`, `@sqrt`, unary minus |
+| S6 | a value live across a call, where every xmm register is clobbered |
+| S7 | values stored into a heap array and read back |
+| S8 | one variable written on both paths of a branch and read after the join, i.e. a multi-definition vreg behind a phi copy |
+| S9 | sixteen live values over twelve registers with two products reading homes a victim overwrote |
+| S10 | a real NaN branched on by all eight comparisons, which is what the fused compare-and-branch changes |
+
+### Two soundness bugs this probe caught during development
+
+Both were invisible in `FPB_ACC`, which stayed bit-identical throughout, and both
+showed up as S3 disagreeing with the C and VM backends by a few parts in 44.
+
+1. **Writing a constant back on eviction.** `fpCacheWriteBack` restored any
+   evicted value to its GPR home. A wide constant's home is materialised by its
+   own definition or parked in the prologue and is correct on every path, but the
+   SSE copy of it may have been loaded inside a conditional block. Evicting it
+   then overwrote a home that was right with a register that was only right on
+   one path, and the corruption outlived the loop: later reads of that literal
+   picked up another literal's bits. Write-back is now restricted to the one kind
+   of value that can have a stale home, an FP result the analysis proved private.
+2. **Treating a cached value as resident in the next block.** The cache model
+   walked the instruction stream in emission order, so a literal loaded inside
+   `if x > y { ... }` looked resident to every block emitted afterwards. At
+   runtime the branch is usually not taken and the register holds something else.
+   The cache is now emptied at every block boundary, which costs nothing on the
+   loops that matter (the chains and the repeated literals are all inside one
+   block) and makes emission order equal execution order, the only setting in
+   which the model is trustworthy.
+
+The lesson for the next pass: `FPB_ACC` alone cannot validate this cache. Any
+change to it has to run `fp_xmm_cache.lir` on all three backends, because a wrong
+value that stays inside a rarely-taken branch leaves the benchmark accumulator
+untouched.
+
+### The third bug, which this probe did *not* catch
+
+With both fixes above in place the probe agreed across native/c/vm and
+`zig build test` was green, but `ai/run_tests.py` still reported 214 passing and
+8 failing — and every failure was native-only, with the VM and C backends passing
+the same sources. The symptom was a numeric gate flipping from 1 to 0
+(`NV3_P6_KHG_GROUNDING_OK: 0`, `P9_HELDOUT_BPB_ECE=0`), not a crash.
+
+**Cause: a cached value outliving its vreg.** `fpCacheAcquire` evicts
+round-robin and eviction writes the victim back to its home slot, but the
+allocator hands a dead vreg's home to a live one as soon as the owner dies (the
+in-place aliases in the `abs` and `select` paths do exactly that). A value still
+sitting in the cache after its last use could therefore be written back onto a
+home that now belonged to somebody else. Long chains in the training kernels hit
+it; the probe's chains did not, because their release order happens not to
+collide.
+
+**Fix:** drop an operand from the cache at its last use
+(`vreg_last_use[v] == cur_inst_pos`) in both `fpEmitArith` and `fpEmitCompare`.
+Freeing the register is the cheap half of this; the load-bearing half is that no
+cached value outlives the vreg it belongs to. Removing those two drops reproduces
+all three of the failures above byte for byte, which is how the fix was pinned.
+
+**A guard added alongside and kept:** only a vreg with exactly one definition is
+cacheable. A multi-definition vreg — what phi lowering and a loop-carried
+variable leave behind — can be written by a copy, and the `.copy`/`.select`/phi/
+prologue paths write the GPR home with a plain register move that the cache never
+sees. Measured cost on `fp_backend_bench.lir`: **0.9996x**, with an identical
+binary size, so the guard is free here and stays even though all 78 native tests
+also pass without it.
+
+**How it was isolated in minutes:** `LIR_NO_FP_XMM=1` compiles the same source
+with the cache switched off, no rebuild needed. The two spellings of that
+variable are the A/B. If they disagree, the cache is wrong; if they agree, the
+probe or the test is wrong.
+
+S8 and S9 were added afterwards to pin the two shapes involved. To be explicit
+about what they are worth: **neither catches this bug** — the unfixed compiler
+passes both, and `FPX_MISMATCH` stayed 0 even for bug 1 above, because the cached
+and forced spellings were wrong in the same way. The detector was
+`ai/run_tests.py`'s exact comparison against `.expected`. S8/S9 are regression
+pins for the shapes, and the probe's real power is the cross-backend diff, not
+the in-program comparison.
+
+### Fused floating-point compare-and-branch
+
+`ucomisd` leaves exactly the flags a branch needs, but the emitter used to
+materialise a bool anyway and then test it:
+
+```
+ucomisd %xmm7,%xmm4        ucomisd %xmm7,%xmm4
+seta    %al                jbe     0x401720
+movzbq  %al,%r8
+test    %r8,%r8
+je      0x40172a
+```
+
+`compileFusedFcmpBranch` now emits the right-hand form when a comparison's only
+use is the `cond_jump` that follows it, which is the same test the integer path
+already used (`vreg_def_cnt == 1` and `vreg_last_use == pos + 1`). Both spellings
+share `emitFusedBranchTail`, so the shrink-wrapped early return and the
+fallthrough-preserving choice between `cc` and `cc ^ 1` cannot drift apart
+between the integer and the floating-point paths.
+
+Only `gt`, `ge`, `lt` and `le` are fusable. `ucomisdXmm` swaps the operands of
+the two "less than" flavours, so all four end up as "above" (`ja`) or "above or
+equal" (`jae`), and both are false when ucomisd reports unordered - the IEEE
+behaviour the setcc spelling had. `eq` and `ne` are left alone on purpose: equal
+means ZF set *and* parity clear, because the unordered case sets both, and one
+jcc cannot say that.
+
+Scenario S10 of `fp_xmm_cache.lir` and the `fused fp compare branches keep every
+relation false on NaN` unit test pin the unordered behaviour against a real NaN
+(`@sqrt` of a negative number, read out of a heap slot so no folder sees it): all
+four ordered relations false, `q == q` false, `q != q` true, i.e. `FPX_S10=32.0`.
+
+**The bug this shipped with once.** The register allocator was told to skip the
+bool of any fusable comparison, using the integer path's condition, which also
+admits `.select` as the consumer. The emitter only fuses `.cond_jump`, so an
+`fcmp` feeding a `select` was left with no register *and* no home: the `setcc`
+result was stored through `storeRegToVreg` into a slot the allocator had never
+assigned. `FPX_S3` came out 1530.875 instead of 1528.3125 - and, as with the two
+cache bugs, `FPX_MISMATCH` stayed 0 because the cached and forced spellings were
+wrong in the same way. Only the cross-backend diff saw it. The allocator
+condition now names the one consumer the emitter actually fuses.
+
+**What the fusion is worth, and what it is not.** Eleven paired rounds with the
+order alternated, same source and same host: 8.362 ms against 8.547 ms for the
+emitter before it, 1.022x, with the fused build faster in 10 of the 11 rounds
+and the two spreads barely overlapping (8.524-8.612 against 8.323-8.574). That is smaller than removing three of the loop's
+twenty-six instructions suggests, and the disassembly says why: the instructions
+that disappeared were never on the dependency chain. What is still there, per
+iteration, is
+
+```
+movq   %r15,%xmm4          a loop-carried value coming back from its GPR home
+movsd  -0x38(%rbp),%xmm5   a literal factor reloaded every iteration
+mulsd  %xmm5,%xmm4
+movq   %rsi,%xmm6          another literal
+addsd  %xmm6,%xmm4
+movq   %xmm4,%r10          written through to the home, because it is escaped
+movq   %rdi,%xmm7          a third literal
+ucomisd %xmm7,%xmm4
+jbe    ...
+movq   %r10,%xmm4          and read straight back again
+```
+
+Six GPR-to-xmm round trips and three literal reloads, all serialised through the
+accumulator. gcc's inner loop is eleven instructions because it keeps the four
+literal factors in xmm3..xmm6 outside the loop and both accumulators in xmm
+across the back edge. So the remaining gap was not instruction count, it was that
+this emitter had no floating-point register that survived a back edge: every
+loop-carried f64 lived in a GPR home and paid two `movq` per use. That is what
+the next section closes, and the loop above is what it turned into.
+
+### Pinned loop constants and loop-carried phi webs
+
+Two changes to the same loop, in this order, because the first one is what made
+the second one measurable:
+
+* **Pinned constants** (`analyzeFpPins`, `LIR_NO_FP_PIN=1`). A loop that reads
+  the same literals on every iteration loads them once, at the end of each
+  block that jumps into the loop, into SSE registers the cache then refuses to
+  hand out. Removes the four `movsd`/`movq` per iteration from the bench's
+  inner loop - and on its own is worth **nothing measurable**, because those
+  loads were never on the dependency chain. * **Loop-carried phi webs**
+  (`analyzeFpWebs`, `LIR_NO_FP_WEB=1`). The values a loop carries round its
+  back edge are what the chain is made of, and they were round-tripping through
+  their GPR homes: a store at every definition and a load at the next read, in
+  every block of the loop.
+
+A loop-carried variable does not arrive as one vreg. Phi lowering leaves a
+*web* of them tied together by `copy` instructions - the header phi, one value
+per conditional arm, and the latch copy that carries the result round - and the
+web, not the vreg, is the thing that has to stay in a register. `analyzeFpWebs`
+unions the f64 copies inside the loop interval, gives each web one reserved SSE
+register, maps every member to it at the start of every block of the loop, and
+loads it from the home of the one member that is defined outside the interval
+at each entry into the loop.
+
+What makes it safe is that the stores stay. Every definition inside the loop
+writes the member's home as well as the register, so a home is current at every
+point of the loop and anything the SSE path does not serve - a bailed-out
+arithmetic op, a read by an op the cache does not implement, every path after
+the loop exits - still finds the right number there. Nothing has to be proven
+about the ways out of the loop, which is the part that makes loop residency
+dangerous in the general case.
+
+Then the stores that nothing reads are dropped, one member at a time:
+`fpWebEntry` marks a member as needing its home only if something reads it
+outside the interval, or reads it inside through the GPR path. A member that
+only the web's own SSE instructions ever read is not stored at all. Every place
+that can still fall back to the GPR spelling calls `fpWebRepair` on its sources
+first, which writes the home the fallback is about to read, so dropping the
+store costs speed on that path and never correctness. There are three:
+`.fadd`..`.fdiv` when `fpEmitArith` declines, `.copy` when `fpWebCopy`
+declines, and a `.fcmp_*` when `fpEmitCompare` declines. The last one is easy
+to miss, because `emitUcomisdFromGprs` does not look like a floating-point
+path, and it was missed: both of its call sites now repair, and that was found
+by reading every caller of the function rather than by a failing test. The two
+paths that were checked and need no repair are the deferred-pointer cold
+region, which starts with `fpCacheDropAll`, and `emitPtrColdBody`, which uses
+no xmm at all.
+
+The bench's inner loop, `x = x * 1.0000001 + 0.25; if x > 1000.0 { x = x * 0.5
+} s = s + x`, went from 24 instructions to 10 - and gcc -O2's version of the
+same loop is 11:
+
+```
+mulsd  %xmm15,%xmm11      ; x *= 1.0000001     (pinned constant)
+addsd  %xmm14,%xmm11      ; x += 0.25          (pinned constant)
+ucomisd %xmm13,%xmm11     ; x > 1000.0         (pinned constant, fused branch)
+jbe    1f
+mulsd  %xmm12,%xmm11      ; x *= 0.5           (pinned constant)
+1: add $0x1,%r14
+addsd  %xmm11,%xmm10      ; s += x, in place in the web's own register
+movq   %xmm10,%r13        ; the one store that survives: s is read after the loop
+cmp    $0x40,%r14
+jl     top
+```
+
+Both halves are per-function and per-loop, and both are off by default in the
+sense that a single environment variable restores the previous binary
+byte-for-byte:
+
+```
+LIR_NO_FP_PIN=1 LIR_NO_FP_WEB=1 ./zig-out/bin/lir build ... -o /tmp/off
+cmp /tmp/off /tmp/pre_change_binary     # identical
+LIR_NO_FP_WEB=1 ./zig-out/bin/lir build ... -o /tmp/pins_only   # identical to pins-only
+```
+
+Traps found while building this, all of which cost a round:
+
+* A loop is not one block. The bench's inner loop is the interval `[2,5]` of an
+  eight-block function, with the back edge `5 -> 2`; the `jl` to itself in the
+  disassembly is the *latch's own* tail, and reading the loop shape off the
+  disassembly finds a loop that does not exist in the IR. The analysis uses the
+  same interval view of a loop the constant analysis already used: a back edge
+  is a terminator whose target block index is not after its own. * The loads
+  have to hang off the terminator, not off "the last instruction of the block".
+  Integer compare-and-branch fusion consumes the preceding instruction together
+  with `.cond_jump` and continues with `ii += 2`, so a block ending in `cmp;
+  cond_jump` never reaches its last instruction through the ordinary path. The
+  first version emitted no loads at all and the model still marked the pins
+  resident, which reads as an accumulator of exactly `0.0` - a wrong answer,
+  not a missing optimisation. * They also have to go *before* the fused
+  compare, not before the jump: `cmp` and `jcc` only macro-fuse when they are
+  adjacent, and four loads between them cost the preheader its fused branch on
+  every outer iteration. * A pinned or web register must be exempt from
+  `fpCacheAcquire` everywhere in the function, not only inside the loop. The
+  loads are emitted in a predecessor, and the operands of that predecessor's
+  own terminator are resolved after them, so an exemption scoped to the loop
+  lets the branch claim a register the loads have just filled. * A live-range
+  check, not a "the constant is parked for the whole function" check, is what
+  makes a pin loadable in a predecessor: `vreg_start`/`vreg_end` have to cover
+  the tail position of every block that jumps in. The bench's literals are
+  ordinary allocations, not `vreg_keep_const_reg` ones, and the first version
+  found no candidates at all and silently changed nothing. * Residency per vreg
+  cannot work on this IR, which is why the unit is the web. `analyzeFpCache`
+  only treats a value as floating point when it has exactly one definition, and
+  a loop-carried accumulator is redefined on every iteration, so the pass that
+  would have marked it eligible never saw one; the real structure is a set of
+  vregs tied together by copies, and finding it needed a different analysis
+  rather than a looser check. * Stores that nothing reads are not free. The
+  first web implementation wrote every member's home on every definition -
+  correct, and 5.082 ms instead of 4.504 ms, leaving 11% of the loop on the
+  table - because the store is on the dependency chain through the register,
+  unlike the constant loads the pins removed.
+
+Measured, the same protocol as the table above (15 paired rounds, min of 15
+runs each, one core):
+
+| build | `FPB_MS` | inner loop | vs previous row |
+|---|---|---|---|
+| native, pins and webs off | 8.361 | 24 instructions, 4 constant loads, 6 shuttles | - |
+| + pinned loop constants | 8.382 | 20 instructions, 6 shuttles | 0.998x |
+| + loop-carried phi webs | **4.504** | **10 instructions, 1 store** | **1.857x** |
+| C backend, gcc -O2 | 5.250 | 11 instructions | - |
+
+The pins row is the interesting failure. Four loads per iteration disappeared,
+the loop got 17% shorter, and nothing moved: a load whose result is not on the
+dependency chain is free on an out-of-order core, and this loop is entirely
+bound by the chain through its two accumulators. That is why the webs, which
+remove the `movq` that chain is made of, are worth 1.857x while the pins on
+their own were worth nothing at all (0.998x, a hair slower, and consistently
+so). The pins stay in for two reasons: the webs want the literal factors in
+registers too, because without them a web-resident `x` would still reload
+`1.0000001` from its home on every iteration; and a loop with constants but no
+carried values is the one shape where the pins are the whole story.
+
+The same change on the other kernels in this directory, one run each, ratios of
+the printed timings (web build over both switches off):
+
+| file | key | ratio |
+|---|---|---|
+| `linear_bwd_shape.lir` | `SHAPE_MS_STRUCT` | 1.20x |
+| `linear_bwd_shape.lir` | `SHAPE_MS_HOISTED` | 1.12x |
+| `softmax_ce_fusion.lir` | `FUSE_MS_SEPARATE` | 1.07x |
+| `softmax_ce_fusion.lir` | `FUSE_MS_FUSED` | 1.05x |
+| `haib_parts.lir` | `PARTS_MS_STEP_FWD` | 1.04x |
+| `loop_alignment.lir` | `ALIGN_MS_TWO_LEVEL` | 1.04x |
+| `soa_deep_step.lir` | `SOA_STEP_MS` | 0.99x |
+
+Those are single runs, so they are shape rather than size: every computed value
+in every file in this directory is identical with the webs on and off, and the
+one that reads 0.99x is inside the noise this host produces.
+
