@@ -1,0 +1,183 @@
+// Permanent pretraining-throughput benchmark.
+//
+// Reports the one number that matters for pretraining speed: how many corpus
+// bytes per second the NOEMA-Phi field trainer can ingest, at the shapes that
+// are actually used.
+//
+//   ./zig-out/bin/lir run ai/perf/pretrain_throughput.lir --backend=native
+//
+// Keys (all measured in-process with @time_ns, warm-up excluded):
+//   PT_<label>_MBPS      corpus megabytes per second
+//   PT_<label>_US_REC    microseconds per record
+//   PT_SYNTH_*           synthetic-record sweep (per-byte cost)
+//   PT_REAL_*            the committed authoring corpus, end to end (.nbin pack
+//                        + auto-macro training), same path train_turkish_corpus
+//                        uses
+//   PT_RESULT            OK / FAIL (exit 1 on FAIL)
+//
+// The MB/s keys are instrument output. PT_RESULT is a regression GATE on the
+// microsecond-per-record numbers, with thresholds set ~2.5x above the current
+// measurement so host noise cannot trip them but an order-of-magnitude
+// regression (the kind a lost hoist or a reintroduced per-cell allocation
+// causes) fails loudly. The gate lives on us/record, not MB/s, because MB/s
+// moves with record size while the kernels' per-byte cost does not.
+//
+// This benchmark is a throughput instrument, not a quality or intelligence
+// measurement; bpb is not printed on purpose.
+
+import "../src/noema_pretrain.lir"
+
+// Thresholds are microseconds per record, ~2.5x the measured value.
+const GATE_64K_US: f64 = 6000.0
+const GATE_1M_US: f64 = 6000.0
+const GATE_1M_MC4_US: f64 = 9500.0
+const GATE_W512_US: f64 = 23000.0
+const GATE_W2048_US: f64 = 90000.0
+const GATE_REAL_US: f64 = 9500.0
+
+fn metric(ok: i64, label: string, mbps: f64, us_rec: f64, gate_us: f64) -> i64 {
+    print("PT_") print(label) print("_MBPS=") printFloat(mbps) println("")
+    print("PT_") print(label) print("_US_REC=") printFloat(us_rec) println("")
+    var pass = 0
+    if ok == 1 and mbps > 0.0 and us_rec > 0.0 and us_rec <= gate_us { pass = 1 }
+    print("PT_") print(label) print("_GATE=") printInt(pass) println("")
+    return pass
+}
+
+// Synthetic records of a given size, trained through noema_pretrain_document.
+fn synth(cards: i64, dim_d: i64, dim_n: i64, n: i64, reps: i64, macros: i64, label: string, gate_us: f64) -> i64 {
+    let st = noema_pretrain_create_with_memory(cards, dim_d, dim_n, 20261210, reps + 8)
+    let doc = @malloc(n)
+    var i: i64 = 0
+    while i < n {
+        @write_u8(@ptr_add(doc, i), (97 + ((i * 37) % 26)) as u8)
+        if (i % 60) == 0 { @write_u8(@ptr_add(doc, i), 10) }
+        i = i + 1
+    }
+    let _warm = noema_pretrain_document(st, doc, n, 0, macros)
+    let t0 = @time_ns()
+    var r: i64 = 0
+    while r < reps {
+        let _e = noema_pretrain_document(st, doc, n, 0, macros)
+        r = r + 1
+    }
+    let t1 = @time_ns()
+    let secs = (t1 - t0) as f64 / 1000000000.0
+    let ok = metric(1, label, (n * reps) as f64 / 1000000.0 / secs, secs * 1000000.0 / reps as f64, gate_us)
+    noema_pretrain_destroy(st)
+    @free(doc)
+    return ok
+}
+
+// The committed authoring corpus, through the same .nbin pack + auto-train path
+// as ai/train_turkish_corpus.lir. Returns 2*ok checks.
+fn real_corpus(label: string, gate_us: f64) -> i64 {
+    let src_cap: i64 = 2097152
+    let fd0 = @open("ai/noema-training/pretrain_corpus_large.tr.txt", 0, 0)
+    if fd0 < 0 { print("PT_") print(label) print("_MBPS=0.0") println("") return 0 }
+    let src = @malloc(src_cap)
+    let src_len = @read(fd0, src, src_cap)
+    @close(fd0)
+    let nbin = "/tmp/noema_pretrain_throughput.nbin"
+    let out = @open(nbin, 577, 420)
+    if out < 0 { @free(src) return 0 }
+    let payload = @malloc(8) as *i64
+    let t0 = @time_ns()
+    let topics = noema_pretrain_pack_topics(out, src, src_len, payload)
+    @close(out)
+    let fd = @open(nbin, 0, 0)
+    let st = noema_pretrain_create_with_memory(64, 8, 128, 20261124, topics)
+    let records = noema_pretrain_nbin_train_auto(st, fd, topics, 16384, 4)
+    @close(fd)
+    let t1 = @time_ns()
+    let secs = (t1 - t0) as f64 / 1000000000.0
+    var ok = 0
+    if records == topics and topics > 0 {
+        ok = metric(1, label, noema_pretrain_training_bytes(st) as f64 / 1000000.0 / secs,
+                    secs * 1000000.0 / records as f64, gate_us)
+    } else {
+        ok = metric(0, label, 0.0, 0.0, gate_us)
+    }
+    noema_pretrain_destroy(st)
+    @free(src)
+    @free(payload as *u8)
+    @unlink(nbin)
+    return ok
+}
+
+// End-to-end pipeline at multi-megabyte scale: the committed corpus is repeated
+// COPIES times through the real packer (.nbin framing, delimiter split) and the
+// real trainer, so this is the whole path -- read, pack, train -- not a kernel
+// loop. The text is repeated, which makes this a throughput measurement and
+// explicitly not a quality one.
+fn real_scale(label: string, copies: i64, gate_us: f64) -> i64 {
+    let src_cap: i64 = 2097152
+    let fd0 = @open("ai/noema-training/pretrain_corpus_large.tr.txt", 0, 0)
+    if fd0 < 0 { return metric(0, label, 0.0, 0.0, gate_us) }
+    let src = @malloc(src_cap)
+    let src_len = @read(fd0, src, src_cap)
+    @close(fd0)
+    let nbin = "/tmp/noema_pretrain_scale.nbin"
+    let out = @open(nbin, 577, 420)
+    if out < 0 { @free(src) return metric(0, label, 0.0, 0.0, gate_us) }
+    let payload = @malloc(8) as *i64
+    let t0 = @time_ns()
+    var topics: i64 = 0
+    var c: i64 = 0
+    while c < copies {
+        topics = topics + noema_pretrain_pack_topics(out, src, src_len, payload)
+        c = c + 1
+    }
+    @close(out)
+    let fd = @open(nbin, 0, 0)
+    let st = noema_pretrain_create_with_memory(64, 8, 128, 20261124, topics)
+    let records = noema_pretrain_nbin_train_auto(st, fd, topics, 16384, 4)
+    @close(fd)
+    let t1 = @time_ns()
+    let secs = (t1 - t0) as f64 / 1000000000.0
+    var ok = 0
+    let bytes = noema_pretrain_training_bytes(st)
+    if records == topics and topics > 0 {
+        ok = metric(1, label, bytes as f64 / 1000000.0 / secs, secs * 1000000.0 / records as f64, gate_us)
+        print("PT_") print(label) print("_BYTES=") printInt(bytes) println("")
+        print("PT_") print(label) print("_RECORDS=") printInt(records) println("")
+        print("PT_") print(label) print("_SECONDS=") printFloat(secs) println("")
+    } else {
+        ok = metric(0, label, 0.0, 0.0, gate_us)
+    }
+    noema_pretrain_destroy(st)
+    @free(src)
+    @free(payload as *u8)
+    @unlink(nbin)
+    return ok
+}
+
+fn main() -> i64 {
+    var checks: i64 = 0
+    var passed: i64 = 0
+
+    // Per-byte cost of the field kernels at the default model shape.
+    checks = checks + 1
+    passed = passed + synth(64, 8, 128, 65536, 120, 2, "SYNTH_64K", GATE_64K_US)
+    checks = checks + 1
+    passed = passed + synth(64, 8, 128, 1048576, 40, 2, "SYNTH_1M", GATE_1M_US)
+    // Adaptive macro cap the topic trainer runs with (4).
+    checks = checks + 1
+    passed = passed + synth(64, 8, 128, 1048576, 40, 4, "SYNTH_1M_MC4", GATE_1M_MC4_US)
+    // Wider model shapes: this is where the per-byte cost grows.
+    checks = checks + 1
+    passed = passed + synth(256, 16, 512, 1048576, 20, 2, "SYNTH_W512", GATE_W512_US)
+    checks = checks + 1
+    passed = passed + synth(1024, 32, 2048, 1048576, 10, 2, "SYNTH_W2048", GATE_W2048_US)
+    // The committed real corpus, end to end.
+    checks = checks + 1
+    passed = passed + real_corpus("REAL_CORPUS", GATE_REAL_US)
+    // 16x the committed corpus (~9.3 MB of records) through pack + train.
+    checks = checks + 1
+    passed = passed + real_scale("SCALE_16X", 16, GATE_REAL_US)
+
+    print("PT_RESULT=")
+    if passed == checks { println("OK") return 0 }
+    println("FAIL")
+    return 1
+}

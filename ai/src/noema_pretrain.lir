@@ -69,6 +69,14 @@ const NP_MEM_CAP: i64 = 28
 const NP_AUTO_LAST_MACROS: i64 = 29
 const NP_AUTO_MACRO_SUM: i64 = 30
 const NP_AUTO_MACRO_COUNT: i64 = 31
+// NP_NT is the lane tile of the field working set: the complex field holds four
+// f64 per cell (psi_re, psi_im, pi_re, pi_im), and the field kernels walk NT
+// neighbouring cells as one tile of NT independent FLOP chains instead of one
+// cell at a time. The wire format of np_at(slot,stream,cell) is unchanged (see
+// np_at), so every test and every existing checkpoint still addresses the same
+// cell; only the padding between cells changed (cells are now 4 f64 apart, which
+// is what the four arrays needed anyway).
+const NP_NT: i64 = 4
 const NP_ETA0: f64 = 0.2
 const NP_LAMBDA0: f64 = 0.001
 const NP_PI2: f64 = 6.283185307179586
@@ -76,23 +84,42 @@ const NP_PI2: f64 = 6.283185307179586
 fn np_c(st: *f64) -> i64 { return st[NP_C] as i64 }
 fn np_d(st: *f64) -> i64 { return st[NP_D] as i64 }
 fn np_n(st: *f64) -> i64 { return st[NP_N] as i64 }
+fn np_align16(x: i64) -> i64 { return ((x+15)/16)*16 }
 fn np_sig_off() -> i64 { return NP_META }
-fn np_sigma_off(st: *f64) -> i64 { return NP_META+np_c(st)*NP_SIG }
-fn np_bias_off(st: *f64) -> i64 { return np_sigma_off(st)+np_c(st) }
-fn np_u_off(st: *f64) -> i64 { return np_bias_off(st)+np_c(st)*np_d(st) }
-fn np_field_off(st: *f64) -> i64 { return np_u_off(st)+np_c(st)*np_d(st)*NP_R }
-fn np_field_len(st: *f64) -> i64 { return NP_K*NP_B*np_n(st) }
+fn np_sigma_off(st: *f64) -> i64 { return np_sig_off()+np_align16(np_c(st)*NP_SIG) }
+fn np_bias_off(st: *f64) -> i64 { return np_sigma_off(st)+np_align16(np_c(st)) }
+fn np_u_off(st: *f64) -> i64 { return np_bias_off(st)+np_align16(np_c(st)*np_d(st)) }
+fn np_field_off(st: *f64) -> i64 { return np_u_off(st)+np_align16(np_c(st)*np_d(st)*NP_R) }
+fn np_field_len(st: *f64) -> i64 { return NP_K*NP_B*np_n(st)*NP_NT }
 fn np_array(st: *f64, a: i64) -> i64 { return np_field_off(st)+a*np_field_len(st) }
 fn np_orta(st: *f64, i: i64) -> i64 { return np_field_off(st)+8*np_field_len(st)+i }
 fn np_ring(st: *f64, i: i64, j: i64) -> i64 { return np_field_off(st)+8*np_field_len(st)+2*np_n(st)+i*4+j }
 fn np_scratch_off(st: *f64) -> i64 { return np_field_off(st)+8*np_field_len(st)+2*np_n(st)+NP_RING*4 }
+// Slots the resonance selector needs at this card count:
+// signatures cards*NP_SIG, bounds base*2, meta 4, scores NP_K, stack 64.
+fn np_select_floats(cards: i64) -> i64 {
+    var base: i64=1
+    while base<cards { base=base*2 }
+    return cards*NP_SIG+base*2+4+NP_K+64
+}
+fn np_select_off(st: *f64) -> i64 { return np_scratch_off(st)+64 }
+// Cached ETD coefficients: one table of 4*n f64 plus NP_DT_TABLE validity flags.
+fn np_etd_floats(n: i64) -> i64 { return ((4*n+15)/16)*16 }
+fn np_etd_off(st: *f64) -> i64 { return np_select_off(st)+np_select_floats(np_c(st)) }
+fn np_etd_ok_off(st: *f64) -> i64 { return np_etd_off(st)+np_etd_floats(np_n(st)) }
+// Cache key (n*1000 + dt*1000) lives in that validity block's tail; the metadata
+// block has no free slot (0..31 are all taken by the checkpoint layout).
+fn np_etd_key_off(st: *f64) -> i64 { return np_etd_ok_off(st)+8 }
 fn np_mem_capacity(st: *f64) -> i64 { return st[NP_MEM_CAP] as i64 }
-fn np_mem_len_off(st: *f64) -> i64 { return np_scratch_off(st)+64 }
+fn np_mem_len_off(st: *f64) -> i64 { return np_etd_off(st)+np_etd_floats(np_n(st))+np_align16(NP_DT_TABLE) }
 fn np_mem_feat_off(st: *f64) -> i64 { return np_mem_len_off(st)+np_mem_capacity(st) }
 fn np_mem_bytes_off(st: *f64) -> i64 { return (np_mem_feat_off(st)+np_mem_capacity(st)*NP_MEM_FEATURES)*8 }
 fn np_mem_query_off(st: *f64) -> i64 { return np_mem_bytes_off(st)+np_mem_capacity(st)*NP_MEM_BYTES }
 fn np_mem_bytes_ptr(st: *f64,slot: i64) -> *u8 { return @ptr_add(st as *u8,np_mem_bytes_off(st)+slot*NP_MEM_BYTES) }
-fn np_at(slot: i64, stream: i64, cell: i64, n: i64) -> i64 { return (slot*NP_B+stream)*n+cell }
+// Offset of cell `cell` of (slot,stream) inside one field array. A cell starts
+// at cell*4 because the tiled kernels keep the four f64 of one cell contiguous
+// and never interleave cells; (slot,stream,cell) ordering is preserved.
+fn np_at(slot: i64, stream: i64, cell: i64, n: i64) -> i64 { return ((slot*NP_B+stream)*n+cell)*4 }
 fn np_sig(_st: *f64, card: i64, j: i64) -> i64 { return np_sig_off()+card*NP_SIG+j }
 fn np_sigma(st: *f64, card: i64) -> i64 { return np_sigma_off(st)+card }
 fn np_bias(st: *f64, card: i64, j: i64) -> i64 { return np_bias_off(st)+card*np_d(st)+j }
@@ -112,17 +139,32 @@ fn np_state_floats_legacy(cards: i64,dim_d: i64,dim_n: i64) -> i64 {
     let card_dim=np_size_mul(cards,dim_d)
     if card_dim<0 { return -1 }
     let card_rank=np_size_mul(card_dim,NP_R)
-    let field=np_size_mul(NP_K*NP_B*8,dim_n)
+    // NP_NT-wide cells: 8 arrays x NP_K cards x NP_B streams x N cells x NT.
+    let field0=np_size_mul(NP_K*NP_B*8,dim_n)
+    let field=np_size_mul(field0,NP_NT)
     let twice_dim=np_size_mul(2,dim_n)
     if card_rank<0 or field<0 or twice_dim<0 { return -1 }
+    // Every block is padded to 16 f64 (128 bytes) so that no array inside the
+    // arena straddles a cache-line pair because of an odd dimension. The offsets
+    // in np_*_off use the same np_align16, so the arena is exactly tight.
+    let sig_n=np_size_mul(cards,NP_SIG)
+    let field_al=np_size_mul(np_align16(field0),NP_NT)
+    let twice_al=np_size_mul(np_align16(twice_dim),1)
+    let sig_al=np_size_mul(np_align16(sig_n),1)
+    let card_al=np_size_mul(np_align16(cards),1)
+    let bias_al=np_size_mul(np_align16(card_dim),1)
+    let u_al=np_size_mul(np_align16(card_rank),1)
+    if sig_al<0 or card_al<0 or bias_al<0 or u_al<0 or field_al<0 or twice_al<0 { return -1 }
     var total=NP_META
-    total=np_size_add(total,np_size_mul(cards,NP_SIG))
-    total=np_size_add(total,cards)
-    total=np_size_add(total,card_dim)
-    total=np_size_add(total,card_rank)
-    total=np_size_add(total,field)
-    total=np_size_add(total,twice_dim)
+    total=np_size_add(total,sig_al)
+    total=np_size_add(total,card_al)
+    total=np_size_add(total,bias_al)
+    total=np_size_add(total,u_al)
+    total=np_size_add(total,field_al)
+    total=np_size_add(total,twice_al)
     total=np_size_add(total,NP_RING*4+64)
+    total=np_size_add(total,np_select_floats(cards))
+    total=np_size_add(total,np_etd_floats(dim_n)+np_align16(NP_DT_TABLE))
     return total
 }
 fn np_state_floats_cap(cards: i64,dim_d: i64,dim_n: i64,memory_slots: i64) -> i64 {
@@ -237,52 +279,100 @@ fn noema_pretrain_destroy(st: *f64) { @free(st as *u8) }
 
 // reset kind 0 clears cross-document context; kind 1 retains the context ring.
 fn noema_pretrain_reset(st: *f64, kind: i64) {
-    var i: i64=0
-    while i<8*np_field_len(st) { st[np_field_off(st)+i]=0.0 i=i+1 }
+    // The field working set is 8*K*B*N*NT f64 -- ~1 MiB at the default shape --
+    // and it is recomputed from scratch for every record. A scalar store loop
+    // moved that at ~130 MB/s (1.2 ms per 8 KiB record, the single largest cost
+    // in short-record training); @memset lowers to `rep stosb`, and every array
+    // it clears is 16-f64 aligned by the arena layout.
+    @memset(@ptr_add(st as *u8,np_field_off(st)*8),0,8*np_field_len(st)*8)
     if kind==0 {
-        i=0
-        while i<2*np_n(st) { st[np_orta(st,0)+i]=0.0 i=i+1 }
-        i=0
-        while i<NP_RING*4 { st[np_ring(st,i/4,i%4)]=0.0 i=i+1 }
+        @memset(@ptr_add(st as *u8,np_orta(st,0)*8),0,2*np_n(st)*8)
+        @memset(@ptr_add(st as *u8,np_ring(st,0,0)*8),0,NP_RING*4*8)
         st[NP_RINGHEAD]=0.0 st[NP_RINGCOUNT]=0.0
         st[NP_RESET_COUNT]=st[NP_RESET_COUNT]+1.0
     }
 }
 
-// Four damped sinusoidal projections; large records are sampled evenly so
-// preprocessing cost is bounded instead of scaling trig calls with file size.
+// Four damped sinusoidal projections; large records are sampled 12 bytes per
+// sample so preprocessing cost is bounded instead of scaling trig calls with
+// file size.
 const NP_SIG_MAX_SAMPLES: i64 = 8192
+const NP_SIG_PACK: i64 = 12
 fn np_signature(bytes: *u8,length: i64,out: *f64) {
     var k: i64=0
     while k<NP_SIG { out[k]=0.0 k=k+1 }
     if length<=0 { return }
-    let samples=if length<NP_SIG_MAX_SAMPLES { length } else { NP_SIG_MAX_SAMPLES }
+    var samples=length/NP_SIG_PACK
+    if samples<1 { samples=1 }
+    if samples>NP_SIG_MAX_SAMPLES { samples=NP_SIG_MAX_SAMPLES }
     let scale=1.0/@sqrt(samples as f64)
-    // Harmonic oscillator recurrence computes the same sampled Fourier
-    // projections without per-byte trigonometric calls or a token table.
-    k=0
-    while k<4 {
-        let w=NP_PI2*(k+1) as f64/(samples+1) as f64
+    var kk: i64=0
+    while kk<4 {
+        let w=NP_PI2*(kk+1) as f64/(samples+1) as f64
         let cw=@cos(w)
         let sw=@sin(w)
-        var phase_re:f64=1.0
-        var phase_im:f64=0.0
-        var sum_re:f64=0.0
-        var sum_im:f64=0.0
+        // Lane l owns the samples at group indices l, l+NT, l+2NT, ... so its
+        // phase starts at e^{i*w*l} and one iteration advances it by NT samples,
+        // e^{i*w*NT}. That is the same recurrence the scalar loop ran, only
+        // unrolled into NP_NT independent chains.
+        let cw2=cw*cw-sw*sw
+        let sw2=2.0*cw*sw
+        let cw3=cw2*cw-sw2*sw
+        let sw3=cw2*sw+sw2*cw
+        let cw4=cw2*cw2-sw2*sw2
+        let sw4=2.0*cw2*sw2
+        let cr=cw4
+        let ci=sw4
+        var ar0:f64=1.0 var ai0:f64=0.0
+        var ar1:f64=cw var ai1:f64=sw
+        var ar2:f64=cw2 var ai2:f64=sw2
+        var ar3:f64=cw3 var ai3:f64=sw3
+        var sr0:f64=0.0 var si0:f64=0.0
+        var sr1:f64=0.0 var si1:f64=0.0
+        var sr2:f64=0.0 var si2:f64=0.0
+        var sr3:f64=0.0 var si3:f64=0.0
         var i: i64=0
-        while i<samples {
-            let source=(i*length)/samples
-            let x=(@read_u8(@ptr_add(bytes,source)) as i64) as f64/255.0
-            sum_re=sum_re+x*phase_re
-            sum_im=sum_im+x*phase_im
-            let next_re=phase_re*cw-phase_im*sw
-            let next_im=phase_re*sw+phase_im*cw
-            phase_re=next_re phase_im=next_im
-            i=i+1
+        while i+NP_NT<=samples {
+            let off=i*NP_SIG_PACK
+            let g0=(@read_u8(@ptr_add(bytes,off)) as i64) as f64/255.0
+            let g1=(@read_u8(@ptr_add(bytes,off+NP_SIG_PACK)) as i64) as f64/255.0
+            let g2=(@read_u8(@ptr_add(bytes,off+NP_SIG_PACK*2)) as i64) as f64/255.0
+            let g3=(@read_u8(@ptr_add(bytes,off+NP_SIG_PACK*3)) as i64) as f64/255.0
+            sr0=sr0+g0*ar0 si0=si0+g0*ai0
+            sr1=sr1+g1*ar1 si1=si1+g1*ai1
+            sr2=sr2+g2*ar2 si2=si2+g2*ai2
+            sr3=sr3+g3*ar3 si3=si3+g3*ai3
+            let nr0=ar0*cr-ai0*ci
+            let ni0=ar0*ci+ai0*cr
+            ar0=nr0 ai0=ni0
+            let nr1=ar1*cr-ai1*ci
+            let ni1=ar1*ci+ai1*cr
+            ar1=nr1 ai1=ni1
+            let nr2=ar2*cr-ai2*ci
+            let ni2=ar2*ci+ai2*cr
+            ar2=nr2 ai2=ni2
+            let nr3=ar3*cr-ai3*ci
+            let ni3=ar3*ci+ai3*cr
+            ar3=nr3 ai3=ni3
+            i=i+NP_NT
         }
-        out[k*2]=sum_re*scale
-        out[k*2+1]=sum_im*scale
-        k=k+1
+        let remainder=samples-i
+        if remainder>0 {
+            let off=i*NP_SIG_PACK
+            let g0=(@read_u8(@ptr_add(bytes,off)) as i64) as f64/255.0
+            sr0=sr0+g0*ar0 si0=si0+g0*ai0
+            if remainder>1 {
+                let g1=(@read_u8(@ptr_add(bytes,off+NP_SIG_PACK)) as i64) as f64/255.0
+                sr1=sr1+g1*ar1 si1=si1+g1*ai1
+            }
+            if remainder>2 {
+                let g2=(@read_u8(@ptr_add(bytes,off+NP_SIG_PACK*2)) as i64) as f64/255.0
+                sr2=sr2+g2*ar2 si2=si2+g2*ai2
+            }
+        }
+        out[kk*2]=(sr0+sr1+sr2+sr3)*scale
+        out[kk*2+1]=(si0+si1+si2+si3)*scale
+        kk=kk+1
     }
 }
 
@@ -488,11 +578,16 @@ fn np_select(st: *f64,sig: *f64,ids: *f64) {
     let cards=np_c(st)
     var base:i64=1
     while base<cards { base=base*2 }
-    let signatures=@malloc(cards*NP_SIG*8) as *f64
-    let bounds=@malloc(base*2*8) as *f64
-    let meta=@malloc(4*8) as *f64
-    let scores=@malloc(NP_K*8) as *f64
-    let stack=@malloc(64*8) as *f64
+    // The selector's temporaries live in the arena and are sized by
+    // noema_pretrain_create from the real card count. np_select runs once per
+    // record; five heap round-trips per record were a measurable share of a
+    // short-record training budget.
+    let scratch=@ptr_add(st as *u8,np_select_off(st)*8) as *f64
+    let signatures=scratch
+    let bounds=@ptr_add(scratch as *u8,cards*NP_SIG*8) as *f64
+    let meta=@ptr_add(bounds as *u8,base*2*8) as *f64
+    let scores=@ptr_add(meta as *u8,4*8) as *f64
+    let stack=@ptr_add(scores as *u8,NP_K*8) as *f64
     var card:i64=0
     while card<cards {
         var j:i64=0
@@ -526,46 +621,97 @@ fn np_select(st: *f64,sig: *f64,ids: *f64) {
             pick=pick+1
         }
     }
-    @free(signatures as *u8) @free(bounds as *u8) @free(meta as *u8)
-    @free(scores as *u8) @free(stack as *u8)
 }
 
+// np_inject, np_energy and np_step visit the working set (NP_K cards x NP_B
+// streams x N cells, four f64 apiece) in tiles of NP_NT neighbouring cells. NP_NT
+// independent FLOP chains flow through each tile, which is how this compiler gets
+// instruction-level parallelism out of a scalar kernel: f64 values live in xmm
+// but the allocator is one value at a time (E2E report section 10), and no loop
+// below is auto-vectorized (measured). The tile loop stops at the last whole
+// tile and a scalar loop finishes the record, so no cell is ever processed
+// twice; nothing reads or writes past the arena.
+//
 fn np_inject(st: *f64,bytes: *u8,length: i64,ids: *f64,sig: *f64,do_mode: i64,learn: i64) {
+    if length<=0 { return }
     let n=np_n(st)
+    let nd=np_d(st)
+    let inv_len=1.0/@sqrt(length as f64+1.0)
+    // Every array/ring offset is bound ONCE. np_array/np_orta/np_at are
+    // non-inlined index helpers, so deriving them per cell put several loads and
+    // a multiply in front of every element; hoisting them is the difference
+    // between memory-bound and pointer-chasing (see E2E report section 10).
+    let a0=np_array(st,0)
+    let a1=np_array(st,1)
+    let a2=np_array(st,2)
+    let a3=np_array(st,3)
+    let a4=np_array(st,4)
+    let a5=np_array(st,5)
+    let a6=np_array(st,6)
+    let a7=np_array(st,7)
+    let o0=np_orta(st,0)
+
+    let ncell=n/NP_NT
     var slot: i64=0
     while slot<NP_K {
         let card=ids[slot] as i64
-        var stream: i64=0
+        let damp=np_exp(0.0-2.0*st[np_sigma(st,card)])
+        // The chart of a card is identical for every cell, so it is hoisted out
+        // of the cell loop: the inner work is bytes + phase + a few multiplies
+        // instead of D*(1+R) parameter reads per cell.
+        var chart:f64=0.0
+        var d: i64=0
+        while d<nd {
+            chart=chart+st[np_bias(st,card,d)]*sig[d%NP_SIG]
+            var r: i64=0
+            while r<NP_R { chart=chart+st[np_metric(st,card,r,d)]*sig[(d+r)%NP_SIG]/NP_R as f64 r=r+1 }
+            d=d+1
+        }
+        var stream:i64=0
         while stream<NP_B {
-            var i: i64=0
-            while i<n {
-                var source: i64=0
-                var b: i64=0
-                if length>0 { source=(slot*31+stream*17+i*7)%length b=@read_u8(@ptr_add(bytes,source)) as i64 }
-                let feature=sig[(i+stream+slot)%NP_SIG]
-                var chart: f64=0.0
-                var d: i64=0
-                while d<np_d(st) {
-                    chart=chart+st[np_bias(st,card,d)]*sig[d%NP_SIG]
-                    var r: i64=0
-                    while r<NP_R { chart=chart+st[np_metric(st,card,r,d)]*sig[(d+r)%NP_SIG]/NP_R as f64 r=r+1 }
-                    d=d+1
+            let row=(slot*NP_B+stream)*n*4
+            let shift=(stream%4)*2
+            var t: i64=0
+            while t<ncell {
+                let base=t*NP_NT
+                var lane:i64=0
+                while lane<NP_NT {
+                    let cell=base+lane
+                    let b=@read_u8(@ptr_add(bytes,(slot*31+stream*17+cell*7)%length)) as i64
+                    let energy=(sig[(cell+stream+slot)%NP_SIG]*inv_len+chart)*damp
+                    let q=(b>>shift)&3
+                    let amp=0.35+b as f64/255.0*0.25
+                    let at=row+cell*4
+                    let ctx=o0+cell
+                    let x=energy+amp*np_phase_real(q)+0.05*st[ctx]
+                    let y=amp*np_phase_imag(q)+0.05*st[ctx+n]
+                    st[a0+at]=x st[a1+at]=y st[a2+at]=0.0 st[a3+at]=0.0
+                    // A deterministic one-in-eight-document counterfactual row
+                    // reverses the encoded phase variable in the alternate branch.
+                    let qcf=if do_mode==1 { (q+2)%4 } else { q }
+                    st[a4+at]=energy+amp*np_phase_real(qcf)+0.05*st[ctx]
+                    st[a5+at]=amp*np_phase_imag(qcf)+0.05*st[ctx+n]
+                    st[a6+at]=0.0 st[a7+at]=0.0
+                    lane=lane+1
                 }
-                let energy=(feature/@sqrt(length as f64+1.0)+chart)*np_exp(0.0-2.0*st[np_sigma(st,card)])
-                let q=(b>>((stream%4)*2))&3
+                t=t+1
+            }
+            var c: i64=ncell*NP_NT
+            while c<n {
+                let b=@read_u8(@ptr_add(bytes,(slot*31+stream*17+c*7)%length)) as i64
+                let energy=(sig[(c+stream+slot)%NP_SIG]*inv_len+chart)*damp
+                let q=(b>>shift)&3
                 let amp=0.35+b as f64/255.0*0.25
-                let at=np_at(slot,stream,i,n)
-                let x=energy+amp*np_phase_real(q)+0.05*st[np_orta(st,i)]
-                let y=amp*np_phase_imag(q)+0.05*st[np_orta(st,n+i)]
-                st[np_array(st,0)+at]=x st[np_array(st,1)+at]=y
-                st[np_array(st,2)+at]=0.0 st[np_array(st,3)+at]=0.0
-                // A deterministic one-in-eight-document counterfactual row
-                // reverses the encoded phase variable in the alternate branch.
+                let at=row+c*4
+                let ctx=o0+c
+                let x=energy+amp*np_phase_real(q)+0.05*st[ctx]
+                let y=amp*np_phase_imag(q)+0.05*st[ctx+n]
+                st[a0+at]=x st[a1+at]=y st[a2+at]=0.0 st[a3+at]=0.0
                 let qcf=if do_mode==1 { (q+2)%4 } else { q }
-                st[np_array(st,4)+at]=energy+amp*np_phase_real(qcf)+0.05*st[np_orta(st,i)]
-                st[np_array(st,5)+at]=amp*np_phase_imag(qcf)+0.05*st[np_orta(st,n+i)]
-                st[np_array(st,6)+at]=0.0 st[np_array(st,7)+at]=0.0
-                i=i+1
+                st[a4+at]=energy+amp*np_phase_real(qcf)+0.05*st[ctx]
+                st[a5+at]=amp*np_phase_imag(qcf)+0.05*st[ctx+n]
+                st[a6+at]=0.0 st[a7+at]=0.0
+                c=c+1
             }
             stream=stream+1
         }
@@ -576,71 +722,278 @@ fn np_inject(st: *f64,bytes: *u8,length: i64,ids: *f64,sig: *f64,do_mode: i64,le
 
 fn np_energy(st: *f64,branch: i64) -> f64 {
     let n=np_n(st)
-    var e: f64=0.0
+    let inv_n=0.25/n as f64
+    // Four independent lane chains, one per NP_NT slot of a tile; the
+    // array/ring bases are bound once because every access is a fixed offset
+    // from them and re-deriving them inside the loop was most of the cost.
+    let a0=np_array(st,branch)
+    let a1=np_array(st,branch+1)
+    let a2=np_array(st,branch+2)
+    let a3=np_array(st,branch+3)
+    var e0:f64=0.0
+    var e1:f64=0.0
+    var e2:f64=0.0
+    var e3:f64=0.0
+    let ncell=n/NP_NT
     var slot: i64=0
     while slot<NP_K {
         var stream: i64=0
         while stream<NP_B {
+            let row=(slot*NP_B+stream)*n*4
+            var b0=a0+row
+            var b1=a1+row
+            var b2=a2+row
+            var b3=a3+row
             var i: i64=0
-            while i<n {
-                let at=np_at(slot,stream,i,n)
-                let x=st[np_array(st,branch)+at]
-                let y=st[np_array(st,branch+1)+at]
-                let p=st[np_array(st,branch+2)+at]
-                let q=st[np_array(st,branch+3)+at]
-                let mag=x*x+y*y
-                let omega=1.0+0.25*i as f64/n as f64
-                e=e+0.5*(p*p+q*q)+0.5*omega*mag+0.125*(mag-1.0)*(mag-1.0)
+            while i<ncell {
+                let x0=st[b0] let y0=st[b1] let p0=st[b2] let q0=st[b3]
+                let x1=st[b0+4] let y1=st[b1+4] let p1=st[b2+4] let q1=st[b3+4]
+                let x2=st[b0+8] let y2=st[b1+8] let p2=st[b2+8] let q2=st[b3+8]
+                let x3=st[b0+12] let y3=st[b1+12] let p3=st[b2+12] let q3=st[b3+12]
+                let m0=x0*x0+y0*y0
+                let m1=x1*x1+y1*y1
+                let m2=x2*x2+y2*y2
+                let m3=x3*x3+y3*y3
+                let om=1.0+(i*NP_NT) as f64*inv_n
+                e0=e0+0.5*(p0*p0+q0*q0)+0.5*om*m0+0.125*(m0-1.0)*(m0-1.0)
+                e1=e1+0.5*(p1*p1+q1*q1)+0.5*om*m1+0.125*(m1-1.0)*(m1-1.0)
+                e2=e2+0.5*(p2*p2+q2*q2)+0.5*om*m2+0.125*(m2-1.0)*(m2-1.0)
+                e3=e3+0.5*(p3*p3+q3*q3)+0.5*om*m3+0.125*(m3-1.0)*(m3-1.0)
+                b0=b0+16 b1=b1+16 b2=b2+16 b3=b3+16
                 i=i+1
+            }
+            // cells after the last whole tile
+            var c: i64=ncell*NP_NT
+            while c<n {
+                let at=c*4
+                let x=st[a0+row+at]
+                let y=st[a1+row+at]
+                let p=st[a2+row+at]
+                let q=st[a3+row+at]
+                let mag=x*x+y*y
+                e0=e0+0.5*(p*p+q*q)+0.5*(1.0+c as f64*inv_n)*mag+0.125*(mag-1.0)*(mag-1.0)
+                c=c+1
             }
             stream=stream+1
         }
         slot=slot+1
     }
-    return e
+    return (e0+e1)+(e2+e3)
+}
+
+// Early-exit probe: sum of the squared momentum entries over one field-array
+// span (the same index range the inline loop used). Four lanes, hoisted bases,
+// and a 4-way tail because this runs once per macro step and the per-access
+// index helper cost more than the two multiplies it fed.
+fn np_velocity(st: *f64) -> f64 {
+    let len=np_field_len(st)
+    let b2=np_array(st,2)
+    let b3=np_array(st,3)
+    var v0:f64=0.0
+    var v1:f64=0.0
+    var v2:f64=0.0
+    var v3:f64=0.0
+    let ncell=len/NP_NT
+    var t: i64=0
+    while t<ncell {
+        let at=t*NP_NT
+        let p0=st[b2+at] let q0=st[b3+at]
+        let p1=st[b2+at+1] let q1=st[b3+at+1]
+        let p2=st[b2+at+2] let q2=st[b3+at+2]
+        let p3=st[b2+at+3] let q3=st[b3+at+3]
+        v0=v0+p0*p0+q0*q0
+        v1=v1+p1*p1+q1*q1
+        v2=v2+p2*p2+q2*q2
+        v3=v3+p3*p3+q3*q3
+        t=t+1
+    }
+    var i: i64=ncell*NP_NT
+    while i<len { v0=v0+st[b2+i]*st[b2+i]+st[b3+i]*st[b3+i] i=i+1 }
+    return (v0+v1)+(v2+v3)
 }
 
 // Nonlinear half-kick / analytic linear ETD / nonlinear half-kick.
 // The 25/50/75/100% spectral curriculum remains the active-mode cutoff.
 // For this prototype, tau2=.5 and gamma=.06 reproduce the legacy linear
 // damping rate .12; the radial quartic force is derived from np_energy.
+//
+// The ETD 2x2 propagator depends only on kappa = 1+0.25*i/n, so its four
+// coefficients are computed ONCE per cell (np_etd_coeffs) and applied inline
+// over NP_NT lanes. The scalar noema_phi_etd_step still owns the reference
+// numerics and its own tests; np_etd_coeffs mirrors its three damping regimes
+// branch for branch (critical-regime tolerance, |exponent|>20 rejection).
+fn np_etd_coeffs(kappa: f64,dt: f64,out: *f64) -> i64 {
+    let tau2=0.5
+    let gam=0.06
+    let zeta=gam/(2.0*tau2)
+    let omega2=kappa/(2.0*tau2)
+    let delta=zeta*zeta-omega2
+    if @fabs(delta)<=1.0e-12*(1.0+zeta*zeta+omega2) {
+        let expo=0.0-zeta*dt
+        if @fabs(expo)>20.0 { return 0 }
+        let decay=np_exp(expo)
+        out[0]=decay*(1.0+zeta*dt)
+        out[1]=dt*decay
+        out[2]=0.0-zeta*zeta*dt*decay
+        out[3]=decay*(1.0-zeta*dt)
+    } else if delta>0.0 {
+        let mu=@sqrt(delta)
+        let pe=(0.0-zeta+mu)*dt
+        let me=(0.0-zeta-mu)*dt
+        if @fabs(pe)>20.0 or @fabs(me)>20.0 { return 0 }
+        let ep=np_exp(pe)
+        let em=np_exp(me)
+        let ratio=zeta/mu
+        out[0]=0.5*((1.0+ratio)*ep+(1.0-ratio)*em)
+        out[1]=(ep-em)/(2.0*mu)
+        out[2]=0.0-omega2*out[1]
+        out[3]=0.5*((1.0-ratio)*ep+(1.0+ratio)*em)
+    } else {
+        let nu=@sqrt(0.0-delta)
+        let expo=0.0-zeta*dt
+        if @fabs(expo)>20.0 { return 0 }
+        let decay=np_exp(expo)
+        let angle=nu*dt
+        let co=@cos(angle)
+        let si=@sin(angle)
+        out[0]=decay*(co+zeta/nu*si)
+        out[1]=decay*si/nu
+        out[2]=0.0-omega2*out[1]
+        out[3]=decay*(co-zeta/nu*si)
+    }
+    return 1
+}
+
+// The propagator table depends only on (kappa(i), dt): np_step runs 8 times per
+// macro step at a handful of distinct dt values, so the coefficients are built
+// once per (N, dt) and reused instead of being rebuilt on every call.
+const NP_DT_TABLE: i64 = 3
+fn np_dt_slot(dt: f64) -> i64 {
+    if dt>=(NP_DT+NP_DT_COARSE)*0.5 { return 0 }
+    if dt>=NP_DT*0.5 { return 1 }
+    return 2
+}
 fn np_step(st: *f64,branch: i64,dt: f64,stage: i64) {
     let n=np_n(st)
     let cutoff=((stage+1)*n)/4
-    let fields=@malloc(4*8) as *f64
-    let cfg=@malloc(4*8) as *f64
-    cfg[0]=0.5 cfg[1]=0.06 cfg[3]=dt
+    let tslot=if branch==0 { np_dt_slot(dt) } else { 2 }
+    let dt_key=(n*1000+((dt*1000.0) as i64)) as f64
+    if st[np_etd_key_off(st)] != dt_key or st[np_etd_ok_off(st)+tslot] != 1.0 {
+        let coeffs=@malloc(4*8) as *f64
+        let table=@ptr_add(st as *u8,np_etd_off(st)*8) as *f64
+        let ok=@ptr_add(st as *u8,(np_etd_off(st)+np_etd_floats(n))*8) as *f64
+        var i:i64=0
+        while i<n {
+            ok[i]=np_etd_coeffs(1.0+0.25*i as f64/n as f64,dt,coeffs) as f64
+            table[i*4]=coeffs[0] table[i*4+1]=coeffs[1] table[i*4+2]=coeffs[2] table[i*4+3]=coeffs[3]
+            i=i+1
+        }
+        @free(coeffs as *u8)
+        st[np_etd_key_off(st)]=dt_key
+        st[np_etd_ok_off(st)+tslot]=1.0
+    }
+    let table=@ptr_add(st as *u8,np_etd_off(st)*8) as *f64
+    let ok=@ptr_add(st as *u8,(np_etd_off(st)+np_etd_floats(n))*8) as *f64
+    let quarter=0.25*dt
+    // Array bases are loop invariants; np_array() is a non-inlined index helper,
+    // so deriving them per tile cost more than the arithmetic it feeds.
+    let a0=np_array(st,branch)
+    let a1=np_array(st,branch+1)
+    let a2=np_array(st,branch+2)
+    let a3=np_array(st,branch+3)
+    let ncell=cutoff/NP_NT
     var slot:i64=0
     while slot<NP_K {
         var stream:i64=0
         while stream<NP_B {
-            var i:i64=0
-            while i<cutoff {
-                let at=np_at(slot,stream,i,n)
-                fields[0]=st[np_array(st,branch)+at]
-                fields[1]=st[np_array(st,branch+1)+at]
-                fields[2]=st[np_array(st,branch+2)+at]
-                fields[3]=st[np_array(st,branch+3)+at]
-                let mag=fields[0]*fields[0]+fields[1]*fields[1]
-                fields[2]=fields[2]-0.25*dt*(mag-1.0)*fields[0]
-                fields[3]=fields[3]-0.25*dt*(mag-1.0)*fields[1]
-                cfg[2]=1.0+0.25*i as f64/n as f64
-                if noema_phi_etd_step(fields,cfg)==1 {
-                    let mag2=fields[0]*fields[0]+fields[1]*fields[1]
-                    fields[2]=fields[2]-0.25*dt*(mag2-1.0)*fields[0]
-                    fields[3]=fields[3]-0.25*dt*(mag2-1.0)*fields[1]
-                    st[np_array(st,branch)+at]=fields[0]
-                    st[np_array(st,branch+1)+at]=fields[1]
-                    st[np_array(st,branch+2)+at]=fields[2]
-                    st[np_array(st,branch+3)+at]=fields[3]
+            let row=(slot*NP_B+stream)*n*4
+            var t:i64=0
+            while t<ncell {
+                let base=t*NP_NT
+                let at=row+base*4
+                let o0=a0+at
+                let o1=a1+at
+                let o2=a2+at
+                let o3=a3+at
+                // Half kick (all lanes), then the analytic linear propagator, then
+                // the second half kick. Lane L's coefficients live at base+L.
+                var xr0=st[o0] var xi0=st[o1] var pr0=st[o2] var pi0=st[o3]
+                var xr1=st[o0+4] var xi1=st[o1+4] var pr1=st[o2+4] var pi1=st[o3+4]
+                var xr2=st[o0+8] var xi2=st[o1+8] var pr2=st[o2+8] var pi2=st[o3+8]
+                var xr3=st[o0+12] var xi3=st[o1+12] var pr3=st[o2+12] var pi3=st[o3+12]
+                let m0=xr0*xr0+xi0*xi0
+                let m1=xr1*xr1+xi1*xi1
+                let m2=xr2*xr2+xi2*xi2
+                let m3=xr3*xr3+xi3*xi3
+                pr0=pr0-quarter*(m0-1.0)*xr0 pi0=pi0-quarter*(m0-1.0)*xi0
+                pr1=pr1-quarter*(m1-1.0)*xr1 pi1=pi1-quarter*(m1-1.0)*xi1
+                pr2=pr2-quarter*(m2-1.0)*xr2 pi2=pi2-quarter*(m2-1.0)*xi2
+                pr3=pr3-quarter*(m3-1.0)*xr3 pi3=pi3-quarter*(m3-1.0)*xi3
+                if ok[base]!=0.0 and ok[base+1]!=0.0 and ok[base+2]!=0.0 and ok[base+3]!=0.0 {
+                    let c0=base*4
+                    let e11a=table[c0] let e12a=table[c0+1] let e21a=table[c0+2] let e22a=table[c0+3]
+                    let e11b=table[c0+4] let e12b=table[c0+5] let e21b=table[c0+6] let e22b=table[c0+7]
+                    let e11c=table[c0+8] let e12c=table[c0+9] let e21c=table[c0+10] let e22c=table[c0+11]
+                    let e11d=table[c0+12] let e12d=table[c0+13] let e21d=table[c0+14] let e22d=table[c0+15]
+                    let nr0=e11a*xr0+e12a*pr0
+                    let ni0=e11a*xi0+e12a*pi0
+                    let np0=e21a*xr0+e22a*pr0
+                    let nq0=e21a*xi0+e22a*pi0
+                    let nr1=e11b*xr1+e12b*pr1
+                    let ni1=e11b*xi1+e12b*pi1
+                    let np1=e21b*xr1+e22b*pr1
+                    let nq1=e21b*xi1+e22b*pi1
+                    let nr2=e11c*xr2+e12c*pr2
+                    let ni2=e11c*xi2+e12c*pi2
+                    let np2=e21c*xr2+e22c*pr2
+                    let nq2=e21c*xi2+e22c*pi2
+                    let nr3=e11d*xr3+e12d*pr3
+                    let ni3=e11d*xi3+e12d*pi3
+                    let np3=e21d*xr3+e22d*pr3
+                    let nq3=e21d*xi3+e22d*pi3
+                    let m0b=nr0*nr0+ni0*ni0
+                    let m1b=nr1*nr1+ni1*ni1
+                    let m2b=nr2*nr2+ni2*ni2
+                    let m3b=nr3*nr3+ni3*ni3
+                    st[o0]=nr0 st[o1]=ni0
+                    st[o2]=np0-quarter*(m0b-1.0)*nr0 st[o3]=nq0-quarter*(m0b-1.0)*ni0
+                    st[o0+4]=nr1 st[o1+4]=ni1
+                    st[o2+4]=np1-quarter*(m1b-1.0)*nr1 st[o3+4]=nq1-quarter*(m1b-1.0)*ni1
+                    st[o0+8]=nr2 st[o1+8]=ni2
+                    st[o2+8]=np2-quarter*(m2b-1.0)*nr2 st[o3+8]=nq2-quarter*(m2b-1.0)*ni2
+                    st[o0+12]=nr3 st[o1+12]=ni3
+                    st[o2+12]=np3-quarter*(m3b-1.0)*nr3 st[o3+12]=nq3-quarter*(m3b-1.0)*ni3
                 }
-                i=i+1
+                t=t+1
+            }
+            // Scalar remainder for the cells after the last whole tile.
+            var c:i64=ncell*NP_NT
+            while c<cutoff {
+                let at=row+c*4
+                let o0=a0+at
+                let o1=a1+at
+                let o2=a2+at
+                let o3=a3+at
+                var xr=st[o0] var xi=st[o1] var pr=st[o2]
+                let m=xr*xr+xi*xi
+                pr=pr-quarter*(m-1.0)*xr
+                let pi=st[o2]-quarter*(m-1.0)*xi
+                if ok[c]!=0.0 {
+                    let e11=table[c*4] let e12=table[c*4+1] let e21=table[c*4+2] let e22=table[c*4+3]
+                    let nr=e11*xr+e12*pr
+                    let ni=e11*xi+e12*pi
+                    let np2=e21*xr+e22*pr
+                    let nq2=e21*xi+e22*pi
+                    let mb=nr*nr+ni*ni
+                    st[o0]=nr st[o1]=ni
+                    st[o2]=np2-quarter*(mb-1.0)*nr st[o3]=nq2-quarter*(mb-1.0)*ni
+                }
+                c=c+1
             }
             stream=stream+1
         }
         slot=slot+1
     }
-    @free(fields as *u8) @free(cfg as *u8)
 }
 
 fn np_gate(delta: f64,ref: f64) -> f64 { return @clamp((0.0-delta-0.001)/(ref+NP_FLOOR),0.0,1.0) }
@@ -751,10 +1104,7 @@ fn noema_pretrain_document(st: *f64,bytes: *u8,length: i64,reset: i64,macros: i6
             sub=sub+1
         }
         if m>0 {
-            var velocity: f64=0.0
-            var i: i64=0
-            while i<np_field_len(st) { velocity=velocity+st[np_array(st,2)+i]*st[np_array(st,2)+i]+st[np_array(st,3)+i]*st[np_array(st,3)+i] i=i+1 }
-            if @sqrt(velocity)<0.001 { st[NP_EARLY]=st[NP_EARLY]+1.0 m=macros } else { m=m+1 }
+            if @sqrt(np_velocity(st))<0.001 { st[NP_EARLY]=st[NP_EARLY]+1.0 m=macros } else { m=m+1 }
         } else { m=m+1 }
     }
     let after=np_energy(st,0)

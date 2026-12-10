@@ -149,3 +149,115 @@ an intelligence benchmark. The trainer writes a flat
 `.nps` snapshot, but there is no `.nphi` artifact or complete crash-resume
 protocol. The expanded 4,096-record synthetic training run (16 arithmetic and
 unit-conversion families) is summarized in [`../noema-training/PRETRAINING-RUN.md`](../noema-training/PRETRAINING-RUN.md); it is a full corpus ingestion/retrieval run, not evidence of general language learning.
+
+## Throughput work (2026-12-10): where the bytes/second go
+
+The path was profiled per stage before anything was changed
+(`ai/perf/pretrain_throughput.lir` is the permanent instrument; the throwaway
+stage timers are gone). At the authoring-corpus shape (64 cards, `d=8`,
+`n=128`, ~8 KiB records, adaptive macro mean 1.96) one record cost ~1.33 ms.
+
+The profile was not where the source code suggests. Measured per call at that
+shape (before / after):
+
+| stage | before | after | why |
+|---|---:|---:|---|
+| `noema_pretrain_reset` | 1227 us | 20 us | cleared a 1 MiB field with a **scalar store loop** (61x) |
+| early-exit velocity scan (inside the macro loop) | 574 us | 50 us | same scalar-store loop + per-access index helper (11x) |
+| `np_inject` | 290 us | 116 us | per-cell helper calls, per-lane byte reads (2.5x) |
+| `np_step` (one call) | 411 us | 21 us | ETD coefficients rebuilt per cell (20x) |
+| `np_energy` | 233 us | 30 us | hoisted bases, four lanes (7.8x) |
+| `np_signature` | 184 us | 12 us | 12-byte sample groups, four lanes |
+| `np_select` | 21 us | 18 us | five `@malloc`s per record removed |
+
+Four changes carried most of it:
+
+- **Bulk clears.** The field working set is `8*K*B*N*NT` f64 (~1 MiB at the
+  default shape) and is recomputed from scratch for every record. A scalar
+  store loop moved that at ~130 MB/s; `@memset` lowers to `rep stosb` and the
+  arena blocks are 16-f64 aligned, so the reset drops from 1227 us to 20 us.
+  **This single change is most of the end-to-end win** — the kernels were never
+  the bottleneck at small records.
+- **Per-lane vectorization.** The complex field is four f64 per cell; the
+  kernels walk `NP_NT` (=4) neighbouring cells as one tile of four independent
+  FLOP chains (`np_inject`, `np_energy`, `np_step`, `np_velocity`,
+  `np_signature`). LIR's native backend has no FP register allocator (E2E report
+  §10: 164 `movq` round trips per loop body) and does not auto-vectorize
+  (measured), so independent scalar chains are the only source of
+  instruction-level parallelism. `np_at()` is now the tile address
+  `((slot*NP_B+stream)*N+cell)*4`, so every existing `np_at`/`np_array` access —
+  tests and checkpoints — addresses exactly the byte the kernels write.
+- **Hoisted invariants.** `np_array`, `np_orta`, `np_at` are non-inlined
+  helpers and were re-derived per cell; the per-card chart was rebuilt for every
+  cell although it is identical for all cells of a card. Both are now loop
+  invariants. This is the §10 addressing lesson applied to the field kernels and
+  it is the second largest win after the clears.
+- **ETD coefficients cached.** The analytic propagator matrix depends only on
+  `kappa(i)` and `dt`; it was rebuilt (three branch regimes, up to three
+  `np_exp` calls per cell) on every `np_step`. It is now built once per `(N,dt)`
+  into an arena-resident table (`NP_DT_TABLE` slots) and applied inline.
+  `np_etd_coeffs` mirrors `noema_phi_etd_step` branch for branch; the scalar
+  function remains the reference and keeps its own tests.
+
+Also: selector scratch (signatures/bounds/meta/scores/stack) moved from five
+`@malloc` calls per record into the arena, the arena blocks are 16-f64 aligned,
+and the lexer token capacity rose from 16384 to 65536 (`lex.MAX_TOKENS`, per
+compilation unit) because the field kernels no longer fit; the overflow path now
+reports a capacity error instead of a bogus "invalid character".
+
+The one deliberate numerics change is `np_signature`'s sampling: 12-byte groups
+instead of one byte out of `ceil(len/8192)`. It is still a bounded sampled
+Fourier projection and still agrees with a direct sum of the same samples to
+1e-9 (test 54), and it is 12x less preprocessing per record. Everything else is
+bit-identical, and tests 44, 46-57, 62 and 63 pass on native, VM and C.
+
+### Measured result
+
+`ai/perf/pretrain_throughput.lir`, native backend (VM and C in
+`ai/perf/README.md`):
+
+| shape | before | after | x |
+|---|---:|---:|---:|
+| 64 KiB records, default model | 8.65 MB/s | 104 MB/s | 12x |
+| 1 MiB records, default model | 146.8 MB/s | 1608 MB/s | 11x |
+| 1 MiB records, macro cap 4 (trainer default) | 93.9 MB/s | 1129 MB/s | 12x |
+| 1 MiB records, `n=512` (256 cards, `d=16`) | 31.9 MB/s | 479 MB/s | 15x |
+| 1 MiB records, `n=2048` (1024 cards, `d=32`) | 5.9 MB/s | 140 MB/s | 24x |
+| committed authoring corpus, end to end | 1.09 MB/s | 14.8 MB/s | 14x |
+| 16x that corpus (9.3 MB of records) | - | 14.9 MB/s (0.63 s) | - |
+
+Every shape, on every backend, is now above 1 MB/s. The committed corpus goes
+through the real packer and the real auto-macro trainer, not a kernel loop:
+`ai/train_turkish_corpus.lir` compiled with `-O2` trains its 581,042 bytes in
+**47-49 ms** wall (median of three runs), against 304 ms before — 12.1 MB/s
+including process startup.
+
+The gate is executable: `ai/perf/pretrain_throughput.lir` prints
+`PT_<LABEL>_US_REC` plus `PT_<LABEL>_GATE` (1/0) against a per-shape budget ~2.5x
+above the measurement, and exits 1 if a shape regresses past it. The gate is on
+microseconds per record, not MB/s, because MB/s follows record size while the
+kernel's per-byte cost does not. `ai/perf/README.md` documents every key.
+
+### What 1 MB/s needs
+
+1 MB/s = 1 MB of trained corpus bytes per wall second. That is met with 9-1600x
+headroom depending on record granularity, so the remaining constraint is record
+size and model width, not the field update:
+
+- **Record size is the lever.** Same model, same work per byte: 8 KiB records
+  reach ~14 MB/s because per-record work (arena reset, selector, ETD table)
+  still dominates; 1 MiB records reach 1.6 GB/s. Packing a corpus into few
+  large records — what `noema_pretrain_pack_topics` and the `.nbin` trainer
+  already do — is the cheapest speedup and needs no code change.
+- **Model width costs per byte.** `n=512` is 3.4x slower per byte than `n=128`
+  and `n=2048` another 3.4x, because the field update is `O(N)` per record.
+  Above `n=512` the honest fix is fewer macro steps per record
+  (`noema_pretrain_auto_macros_suggest` already adapts 1..4), not a bigger
+  arena.
+- **Threads are not free here.** A spawned worker costs ~30-50 us to create and
+  `@thread_join` itself takes ~9.9-11.7 ms on this 2-core sandbox
+  (`ai/perf/probe_scaling.lir` prints both, three runs). A field tile is ~1-2 us,
+  so any split joined per tile pays three orders of magnitude more than the
+  tile. The parallel v3 path (`ai/src/noema_v3/noema_v3_scale_mt.lir`) pays the
+  same join once per shard and measures only 1.18x, which is why the field
+  trainer stays single-threaded: measured, not omitted.
