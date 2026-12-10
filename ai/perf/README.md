@@ -129,10 +129,10 @@ caveats: `ai/docs/NOEMA-PRETRAINING.md`.
 
 Two things this harness had to fix rather than work around:
 
-- **Reporting order.** Chaining `print("K=") printInt(v) println("")` under `-O2`
-  emits `K=\n` and then the value. Every line here is therefore built in one
-  buffer and written with a single `@write`; a harness that prints interleaved
-  garbage is a harness whose numbers cannot be trusted.
+- **Reporting shape.** The prelude's `printInt`/`printFloat` end their output
+  with a newline, so chained `print("K=") printInt(v)` writes `K=` and the value
+  on separate lines. Every line here is built in one buffer and written with a
+  single `@write`, which also keeps a raw-byte generation transcript on one line.
 - **Exemplar ceiling.** A full exemplar memory still refuses a record
   (`0-2.0`, no eviction). Past the cap the harness trains through
   `noema_pretrain_document_saturated`, which keeps the field update and the

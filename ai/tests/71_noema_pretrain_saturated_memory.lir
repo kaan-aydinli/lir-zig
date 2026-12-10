@@ -56,6 +56,5 @@ fn main() -> i64 {
     printInt(passed)
     print("/")
     printInt(checks)
-    println("")
     return if passed==checks { 0 } else { 1 }
 }

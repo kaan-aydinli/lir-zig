@@ -66,11 +66,13 @@ fn log2x(x: f64) -> f64 {
 }
 
 // ---- one-write reporting ------------------------------------------------
-// Chaining `print(...) printInt(...)` under -O2 emits the pieces in the wrong
-// order (measured: the label came out first, then a newline, then the value),
-// so every reported line is built in memory and emitted with ONE write. Top
-// level declarations must be const in LIR, so the line buffer is allocated per
-// report; the volume is a few hundred lines per run.
+// `printInt`/`printFloat` from the prelude end their own output with a newline,
+// so a chained `print("K=") printInt(v)` produces "K=\n<v>\n": two lines, and a
+// transcript of a few dozen such labels is unreadable. Every reported line here
+// is therefore built in one buffer and emitted with a SINGLE write, which also
+// keeps the generation transcript (raw bytes) from splitting a line. Top-level
+// declarations must be const in LIR, so the buffer is allocated per report; the
+// volume is a few hundred lines per run.
 const LB_MAX: i64 = 1024
 
 fn lb_put(buf: *u8,n: *i64,s: *u8,len: i64) {
