@@ -1,7 +1,8 @@
-# Zig build artifacts
+# Zig build artifacts and local tool caches
 .zig-cache/
 zig-cache/
 zig-out/
+.cache/
 bin/
 
 # Native compiler outputs and temporary objects
@@ -71,3 +72,7 @@ ai/noema-training/user_pretrain_*.nps
 
 # Ad-hoc LIR reproduction probes used during debugging; not part of the build or tests.
 /tmp_dbg/
+
+# Local scratch build artifacts and training run outputs
+/scratch/
+/training_runs/

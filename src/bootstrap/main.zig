@@ -1,7 +1,7 @@
 // LIR Compiler — Entry Point, Portable CLI, and Public API Exports
 //
-// Usage: lir build <file.lir> [-o output] [-O0|-O1|-O2] [--target <triple>] [--backend <kind>] [--emit-ir] [--emit-c]
-//        lir run <file.lir> [-O0|-O1|-O2] [--target <triple>] [--backend <kind>] [-- args...]
+// Usage: lir build <file.lir> [-o output] [-O0|-O1|-O2] [--target <triple>] [--backend <kind>] [--fast-math] [--emit-ir] [--emit-c]
+//        lir run <file.lir> [-O0|-O1|-O2] [--target <triple>] [--backend <kind>] [--fast-math] [-- args...]
 //        lir check <file.lir> [--target <triple>]
 //        lir ir <file.lir> [-O0|-O1|-O2] [--target <triple>]
 //        lir test [file.lir] [-O0|-O1|-O2] [--target <triple>] [--backend <kind>]
@@ -216,6 +216,9 @@ fn printErrorHint(err: anyerror) void {
         error.Unsupported => printErr(
             "  hint: the program uses something the selected target cannot provide; try --backend=vm to run it here.\n",
         ),
+        error.FastMathRequiresNativeO2 => printErr(
+            "  hint: --fast-math currently requires -O2 on native x86-64 Linux with --cpu=host; it cannot be used with VM, C, WASM, or baseline CPU mode.\n",
+        ),
         else => {},
     }
 }
@@ -232,12 +235,15 @@ fn printUsage() void {
         \\    -O0 | -O1 | -O2     Optimization level (default: -O2)
         \\    --target <triple>   Target platform (run 'lir targets' for list)
         \\    --backend <kind>    Backend: auto | native | wasm | c | vm
-        \\    --cpu <mode>        host (default): use instructions this CPU reports via
-        \\                        CPUID, each guarded by a fail-closed startup check;
-        \\                        baseline: portable x86-64 only (software popcount)
+        \\    --cpu <mode>        host (default): CPU-specific paths are guarded or
+        \\                        selected at runtime; baseline: portable x86-64
+        \\                        (software popcount and SSE2 vector operations)
+        \\    --fast-math        Native x86-64 Linux O2, --cpu=host only: permit
+        \\                        FMA/reassociated dot sums (not bit-identical)
         \\    --emit-ir           Print lowered & optimized IR to stdout
         \\    --emit-c            Emit standalone portable C11 source instead of linking
         \\  run [file|dir]      Compile and execute (supports --backend=vm/wasm/c/native)
+        \\    --fast-math        Same native-only arithmetic mode as build
         \\  check [file|dir]    Type-check, verify IR, and report diagnostics only
         \\  ir [file|dir]       Dump lowered & optimized IR
         \\  ast [file|dir]      Pretty-print the Abstract Syntax Tree
@@ -407,6 +413,7 @@ fn cmdBuild(args: []const []const u8) void {
     var emit_ir = false;
     var emit_c = false;
     var cpu_mode: Backend.CpuMode = .host;
+    var fast_math = false;
 
     var idx: usize = 0;
     while (idx < args.len) : (idx += 1) {
@@ -430,6 +437,8 @@ fn cmdBuild(args: []const []const u8) void {
             cpu_mode = parseCpuModeOrDie(spec);
         } else if (eql(arg, "--emit-c")) {
             emit_c = true;
+        } else if (eql(arg, "--fast-math")) {
+            fast_math = true;
         } else if (parseDiagFormatFlag(args, &idx)) {
             // handled
         } else if (arg.len > 0 and arg[0] == '-') {
@@ -464,6 +473,7 @@ fn cmdBuild(args: []const []const u8) void {
     compiler.emit_ir = emit_ir;
     compiler.emit_c = emit_c;
     compiler.cpu_mode = cpu_mode;
+    compiler.fast_math = fast_math;
     compiler.diag_format = diag_mod.default_format;
     const result = compiler.compile() catch |err| {
         if (cli_json) {
@@ -955,6 +965,7 @@ fn cmdRun(args: []const []const u8) void {
     var target = Target.host();
     var backend_kind: BackendKind = .auto;
     var cpu_mode: Backend.CpuMode = .host;
+    var fast_math = false;
     var prog_args_start: usize = args.len;
     // VM resource budgets (--backend=vm). Must be > 0: the limits exist so a
     // runaway guest program cannot pin the host, and a flag that disables
@@ -974,6 +985,8 @@ fn cmdRun(args: []const []const u8) void {
             backend_kind = parseBackendOrDie(spec);
         } else if (parseFlagValue(args, &idx, "--cpu=", "--cpu")) |spec| {
             cpu_mode = parseCpuModeOrDie(spec);
+        } else if (eql(arg, "--fast-math")) {
+            fast_math = true;
         } else if (parseFlagValue(args, &idx, "--max-steps=", "--max-steps")) |spec| {
             vm_max_steps = parseBudgetOrDie(spec, "--max-steps");
         } else if (parseFlagValue(args, &idx, "--timeout-ms=", "--timeout-ms")) |spec| {
@@ -1008,6 +1021,7 @@ fn cmdRun(args: []const []const u8) void {
     compiler.vm_max_steps = vm_max_steps;
     compiler.vm_max_wall_ms = vm_max_wall_ms;
     compiler.cpu_mode = cpu_mode;
+    compiler.fast_math = fast_math;
     const prog_args = if (prog_args_start < args.len) args[prog_args_start..] else &[_][]const u8{};
     executeCompiledArtifact(alloc, &compiler, prog_args);
 }

@@ -1,7 +1,8 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants, readFileSync, rmSync } from 'node:fs';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { SessionStore } from './session-store.mjs';
 import { once } from 'node:events';
 import { mkdtemp, open, readFile, readdir, rm, stat, statfs, unlink, writeFile } from 'node:fs/promises';
 import { cpus, freemem, loadavg, tmpdir, totalmem } from 'node:os';
@@ -114,14 +115,7 @@ const authEnabled = (process.env.NOEMA_CHAT_AUTH || '').toLowerCase() !== 'off';
 const bearerToken = typeof process.env.NOEMA_CHAT_TOKEN === 'string' && process.env.NOEMA_CHAT_TOKEN.length >= 16
   ? process.env.NOEMA_CHAT_TOKEN
   : null;
-const sessions = new Map(); // token -> issuedAt
-const SESSION_LIMIT = 1024;
-function issueSession() {
-  const token = randomBytes(32).toString('base64url');
-  if (sessions.size >= SESSION_LIMIT) sessions.delete(sessions.keys().next().value); // evict oldest
-  sessions.set(token, Date.now());
-  return token;
-}
+const sessions = new SessionStore();
 function parseCookies(req) {
   const out = {};
   const header = req.headers.cookie;
@@ -134,7 +128,7 @@ function parseCookies(req) {
 }
 function sessionToken(req) {
   const token = parseCookies(req)['noema_session'];
-  return typeof token === 'string' && token.length === 43 && sessions.has(token) ? token : null;
+  return sessions.has(token) ? token : null;
 }
 function isAuthorized(req) {
   if (!authEnabled) return true;
@@ -312,8 +306,16 @@ function compiledLirBinary(source) {
   if (!pending) {
     pending = (async () => {
       const binary = path.join(workDir, `${path.basename(source, '.lir')}.bin`);
+      const buildArgs = ['build', source];
+      // Use the measured arithmetic-mode speedup only for the upload trainer on
+      // native x86-64 Linux. Keep inference and generic LIR builds exact by
+      // default; fast-math changes rounding and is unsupported on other targets.
+      if (source === TRAINER_LIR && process.platform === 'linux' && process.arch === 'x64') {
+        buildArgs.push('-O2', '--backend=native', '--cpu=host', '--fast-math');
+      }
+      buildArgs.push('-o', binary);
       try {
-        await spawnCapture(lir, ['build', source, '-o', binary], { timeoutMs: lirBuildTimeoutMs });
+        await spawnCapture(lir, buildArgs, { timeoutMs: lirBuildTimeoutMs });
         if (await fileSize(binary)) {
           console.log(`LIR fallback compiled: ${path.basename(source)} -> ${binary}`);
           return binary;
@@ -1260,7 +1262,7 @@ const server = http.createServer(async (req, res) => {
     // HttpOnly: no script can read it; SameSite=Strict: never sent on
     // cross-site requests (CSRF).
     if (authEnabled && req.method === 'GET' && !sessionToken(req)) {
-      staticHeaders['set-cookie'] = `noema_session=${issueSession()}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`;
+      staticHeaders['set-cookie'] = `noema_session=${sessions.issue()}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`;
     }
     res.writeHead(200, staticHeaders);
     if (req.method === 'HEAD') return res.end();

@@ -18,6 +18,8 @@ const IROp = ir.IROp;
 const RODATA_BASE: u64 = 0x1000_0000;
 const STACK_BASE: u64 = 0x2000_0000;
 const HEAP_BASE: u64 = 0x4000_0000;
+const STACK_BYTES: usize = 2 * 1024 * 1024;
+const STACK_SLOT_COUNT: usize = @intCast((HEAP_BASE - STACK_BASE) / @as(u64, STACK_BYTES));
 const ARRAY_TAG: u64 = 0x8000_0000;
 const MAP_TAG: u64 = 0x9000_0000;
 const CHAN_TAG: u64 = 0xA000_0000;
@@ -94,6 +96,9 @@ pub const VMResult = struct {
 const HeapAlloc = struct {
     addr: u64,
     data: []u8,
+    // Physical user capacity is independent of the 8-byte language header:
+    // strings overwrite that header with their logical byte length.
+    payload_size: usize,
     freed: bool = false,
 };
 
@@ -125,16 +130,34 @@ const VMChan = struct {
     closed: bool = false,
 };
 
+const VMStack = struct {
+    base_addr: u64 = STACK_BASE,
+    data: []u8 = &[_]u8{},
+    top: usize = 0,
+    active: bool = true,
+};
+
 const VMThread = struct {
     thread: std.Thread,
     exit_val: i64 = 0,
     joined: bool = false,
+    join_mutex: std.Thread.Mutex = .{},
+    stack: VMStack = .{ .base_addr = 0, .active = false },
 };
 
 const OpenFile = struct {
     file: std.fs.File,
     open: bool = true,
 };
+
+fn stackSlice(stack: *VMStack, ptr: u64, size: usize) ?[]u8 {
+    if (!stack.active or ptr < stack.base_addr) return null;
+    const off_u64 = ptr - stack.base_addr;
+    if (off_u64 > @as(u64, @intCast(stack.top))) return null;
+    const off: usize = @intCast(off_u64);
+    if (size > stack.top - off or stack.top > stack.data.len) return null;
+    return stack.data[off..][0..size];
+}
 
 pub const VMState = struct {
     alloc: std.mem.Allocator,
@@ -145,9 +168,11 @@ pub const VMState = struct {
     rodata: std.ArrayListUnmanaged(u8) = .{},
     str_vaddrs: [512]u64 = .{0} ** 512,
 
-    // Stack virtual memory arena (one slice backing stack frames)
+    // Each guest thread owns a disjoint 2 MiB virtual stack slot. `stack_mem`
+    // backs the main thread; spawned stacks are owned by their VMThread.
     stack_mem: std.ArrayListUnmanaged(u8) = .{},
-    stack_top: u64 = 0,
+    main_stack: VMStack = .{},
+    next_stack_slot: usize = 1,
 
     // Heap allocations
     mem_lock: std.Thread.Mutex = .{},
@@ -204,10 +229,79 @@ pub const VMState = struct {
             .start_ns = std.time.nanoTimestamp(),
             .heap_canary_key = util.randomU64(),
         };
+        errdefer self.deinit();
+        if (@as(usize, module.fn_count) > module.fns.len or
+            @as(usize, module.string_count) > module.string_offsets.len or
+            @as(usize, module.string_count) > module.string_lens.len or
+            @as(usize, module.string_count) > self.str_vaddrs.len or
+            @as(usize, module.string_len) > module.strings.len or
+            @as(usize, module.source_count) > module.sources.len or
+            @as(usize, module.synth_len) > module.synth_buf.len)
+        {
+            return error.InvalidFunction;
+        }
         for (module.fns[0..module.fn_count]) |*mf| {
+            if (mf.block_count == 0 or mf.block_count > mf.blocks.len or
+                mf.param_count > mf.param_slots.len or mf.vreg_count == 0)
+            {
+                return error.InvalidFunction;
+            }
+            const function_src = module.sourceFor(mf.source_id, source);
+            const function_name_start: usize = mf.name_start;
+            const function_name_len: usize = mf.name_len;
+            if (function_name_start > function_src.len or function_name_len > function_src.len - function_name_start) return error.InvalidFunction;
+            for (mf.param_slots[0..mf.param_count]) |slot| {
+                if (slot == 0 or slot > mf.total_locals) return error.InvalidFunction;
+            }
             for (mf.blocks[0..mf.block_count]) |*mb| {
+                if (mb.inst_count > mb.insts.len) return error.InvalidFunction;
                 for (mb.insts[0..mb.inst_count]) |mi| {
-                    if (mi.op == .fn_addr and mi.callee_fn_idx >= 0 and @as(usize, @intCast(mi.callee_fn_idx)) < ir.MAX_FNS) {
+                    if (mi.arg_count > mi.args.len) return error.InvalidFunction;
+                    if ((mi.dest != 0 and mi.dest >= mf.vreg_count) or
+                        (mi.src1 != 0 and mi.src1 >= mf.vreg_count) or
+                        (mi.src2 != 0 and mi.src2 >= mf.vreg_count))
+                    {
+                        return error.InvalidFunction;
+                    }
+                    for (mi.args[0..mi.arg_count]) |arg| {
+                        if (arg != 0 and arg >= mf.vreg_count) return error.InvalidFunction;
+                    }
+                    switch (mi.op) {
+                        .load_local, .store_local, .addr_of => {
+                            if (mi.slot == 0 or mi.slot > mf.total_locals) return error.InvalidFunction;
+                        },
+                        .alloca => {
+                            if (mi.slot == 0 or mi.slot > mf.total_locals or mi.imm <= 0) return error.InvalidFunction;
+                        },
+                        .const_str => if (mi.str_idx >= module.string_count) return error.InvalidFunction,
+                        .jump => if (mi.target_block >= mf.block_count) return error.InvalidFunction,
+                        .cond_jump => if (mi.target_block >= mf.block_count or mi.alt_block >= mf.block_count) return error.InvalidFunction,
+                        .phi => {
+                            for (mi.phi_blocks[0..mi.arg_count]) |pred| {
+                                if (pred >= mf.block_count) return error.InvalidFunction;
+                            }
+                        },
+                        .fmadd => if (mi.imm < 0 or mi.imm >= mf.vreg_count) return error.InvalidFunction,
+                        .fn_addr => if (mi.callee_fn_idx < 0 or @as(u32, @intCast(mi.callee_fn_idx)) >= module.fn_count) return error.InvalidFunction,
+                        .call => {
+                            if (mi.callee_fn_idx >= 0) {
+                                if (@as(u32, @intCast(mi.callee_fn_idx)) >= module.fn_count) return error.InvalidFunction;
+                            } else {
+                                const callee_src = module.sourceFor(mi.fn_source_id, source);
+                                const name_start: usize = mi.fn_name_start;
+                                const name_len: usize = mi.fn_name_len;
+                                if (name_start > callee_src.len or name_len > callee_src.len - name_start) return error.InvalidFunction;
+                            }
+                        },
+                        .call_thread_create => {
+                            const callee_src = module.sourceFor(mi.fn_source_id, source);
+                            const name_start: usize = mi.fn_name_start;
+                            const name_len: usize = mi.fn_name_len;
+                            if (mi.arg_count < 2 or name_start > callee_src.len or name_len > callee_src.len - name_start) return error.InvalidFunction;
+                        },
+                        else => {},
+                    }
+                    if (mi.op == .fn_addr) {
                         self.fn_addr_taken[@intCast(mi.callee_fn_idx)] = true;
                     }
                 }
@@ -217,8 +311,12 @@ pub const VMState = struct {
         // Populate rodata matching LIR ABI: 8-byte len before string pointer, NUL after
         var si: u32 = 0;
         while (si < module.string_count) : (si += 1) {
-            const off = module.string_offsets[si];
-            const len = module.string_lens[si];
+            const off: usize = module.string_offsets[si];
+            const len: usize = module.string_lens[si];
+            const table_len: usize = module.string_len;
+            if (off > table_len or len >= table_len - off or module.strings[off + len] != 0) {
+                return error.InvalidFunction;
+            }
             const bytes = module.strings[off..][0..len];
             // Align each string header to 8 bytes
             while ((self.rodata.items.len & 7) != 0) {
@@ -232,8 +330,9 @@ pub const VMState = struct {
             try self.rodata.append(alloc, 0);
             self.str_vaddrs[si] = RODATA_BASE + ptr_off;
         }
-        try self.stack_mem.resize(alloc, 2 * 1024 * 1024);
+        try self.stack_mem.resize(alloc, STACK_BYTES);
         @memset(self.stack_mem.items, 0);
+        self.main_stack = .{ .base_addr = STACK_BASE, .data = self.stack_mem.items };
         // Reserve 0..2 as stdin/stdout/stderr placeholders
         try self.files.append(alloc, null);
         try self.files.append(alloc, null);
@@ -242,8 +341,28 @@ pub const VMState = struct {
     }
 
     pub fn deinit(self: *VMState) void {
+        // A running guest thread may spawn another thread while the main
+        // function is returning. Join by index until the append-only list is
+        // stable, before freeing any VM state those threads can still touch.
+        var thread_idx: usize = 0;
+        while (true) {
+            self.mem_lock.lock();
+            if (thread_idx >= self.threads.items.len) {
+                self.mem_lock.unlock();
+                break;
+            }
+            const th = self.threads.items[thread_idx];
+            self.mem_lock.unlock();
+            th.join_mutex.lock();
+            if (!th.joined) {
+                th.thread.join();
+                th.joined = true;
+            }
+            th.join_mutex.unlock();
+            thread_idx += 1;
+        }
         for (self.threads.items) |th| {
-            if (!th.joined) th.thread.join();
+            if (th.stack.data.len > 0) self.alloc.free(th.stack.data);
             self.alloc.destroy(th);
         }
         self.threads.deinit(self.alloc);
@@ -324,24 +443,27 @@ pub const VMState = struct {
         if (req_size <= 0 or req_size > 256 * 1024 * 1024) return error.Trap;
         const sz: usize = @intCast(req_size);
         const total = std.math.add(usize, sz, 16) catch return error.Trap;
+        const sz_u64: u64 = @intCast(sz);
+        const total_u64: u64 = @intCast(total);
+        const stride_unaligned = std.math.add(u64, total_u64, 64) catch return error.OutOfMemory;
+        const stride_with_rounding = std.math.add(u64, stride_unaligned, 15) catch return error.OutOfMemory;
+        const stride = stride_with_rounding & ~@as(u64, 15);
         const buf = self.alloc.alloc(u8, total) catch return error.OutOfMemory;
+        errdefer self.alloc.free(buf);
         @memset(buf, 0);
-        std.mem.writeInt(u64, buf[0..8], sz, .little);
-        std.mem.writeInt(u64, buf[8 + sz .. 16 + sz][0..8], self.heap_canary_key ^ CANARY_COOKIE ^ @as(u64, sz), .little);
+        std.mem.writeInt(u64, buf[0..8], sz_u64, .little);
+        std.mem.writeInt(u64, buf[8 + sz .. 16 + sz][0..8], self.heap_canary_key ^ CANARY_COOKIE ^ sz_u64, .little);
         self.mem_lock.lock();
         defer self.mem_lock.unlock();
-        if (self.next_heap_addr + @as(u64, total) >= ARRAY_TAG) {
-            self.alloc.free(buf);
-            return error.OutOfMemory;
-        }
+        const alloc_end = std.math.add(u64, self.next_heap_addr, total_u64) catch return error.OutOfMemory;
+        const next_addr = std.math.add(u64, self.next_heap_addr, stride) catch return error.OutOfMemory;
+        const payload_addr = std.math.add(u64, self.next_heap_addr, 8) catch return error.OutOfMemory;
+        if (alloc_end >= ARRAY_TAG or next_addr > ARRAY_TAG) return error.OutOfMemory;
         const vaddr = self.next_heap_addr;
-        // Align next address generously with unmapped guard gap
-        self.next_heap_addr += ((@as(u64, total) + 64 + 15) & ~@as(u64, 15));
-        self.heap_allocs.append(self.alloc, .{ .addr = vaddr, .data = buf }) catch {
-            self.alloc.free(buf);
-            return error.OutOfMemory;
-        };
-        return vaddr + 8;
+        self.heap_allocs.append(self.alloc, .{ .addr = vaddr, .data = buf, .payload_size = sz }) catch return error.OutOfMemory;
+        // Commit the address only after the allocation record is appended.
+        self.next_heap_addr = next_addr;
+        return payload_addr;
     }
 
     fn findHeapAllocIdx(items: []const HeapAlloc, ptr: u64) ?usize {
@@ -368,11 +490,12 @@ pub const VMState = struct {
             const ha = &self.heap_allocs.items[idx];
             if (ptr == ha.addr + 8) {
                 if (ha.freed) return error.MemoryFault; // double free
-                const sz: usize = @intCast(std.mem.readInt(u64, ha.data[0..8], .little));
-                if (ha.data.len >= 16 + sz) {
-                    const got_canary = std.mem.readInt(u64, ha.data[8 + sz .. 16 + sz][0..8], .little);
-                    if (got_canary != (self.heap_canary_key ^ CANARY_COOKIE ^ @as(u64, sz))) return error.MemoryFault; // heap overflow canary smashed!
-                }
+                const sz = ha.payload_size;
+                const expected_len = std.math.add(usize, sz, 16) catch return error.MemoryFault;
+                if (ha.data.len != expected_len) return error.MemoryFault;
+                const canary_start = std.math.add(usize, 8, sz) catch return error.MemoryFault;
+                const got_canary = std.mem.readInt(u64, ha.data[canary_start..][0..8], .little);
+                if (got_canary != (self.heap_canary_key ^ CANARY_COOKIE ^ @as(u64, @intCast(sz)))) return error.MemoryFault;
                 @memset(ha.data, 0); // zero-wipe on free
                 ha.freed = true;
                 return;
@@ -392,22 +515,28 @@ pub const VMState = struct {
             return self.rodata.items[off..][0..size];
         }
         if (ptr >= STACK_BASE and ptr < HEAP_BASE) {
-            const off: usize = @intCast(ptr - STACK_BASE);
-            if (off > self.stack_mem.items.len or size > self.stack_mem.items.len - off) return error.MemoryFault;
-            return self.stack_mem.items[off..][0..size];
+            self.mem_lock.lock();
+            defer self.mem_lock.unlock();
+            if (stackSlice(&self.main_stack, ptr, size)) |slice| return slice;
+            for (self.threads.items) |th| {
+                if (stackSlice(&th.stack, ptr, size)) |slice| return slice;
+            }
+            return error.MemoryFault;
         }
         if (ptr >= HEAP_BASE and ptr < ARRAY_TAG) {
             self.mem_lock.lock();
             defer self.mem_lock.unlock();
             if (findHeapAllocIdx(self.heap_allocs.items, ptr)) |idx| {
                 const ha = self.heap_allocs.items[idx];
-                const sz: usize = if (ha.freed) (ha.data.len -| 16) else @intCast(std.mem.readInt(u64, ha.data[0..8], .little));
-                const payload_end = ha.addr + 8 + sz;
+                const visible_len = std.math.add(usize, 8, ha.payload_size) catch return error.MemoryFault;
+                const visible_len_u64: u64 = @intCast(visible_len);
+                const payload_end = std.math.add(u64, ha.addr, visible_len_u64) catch return error.MemoryFault;
                 if (ptr >= ha.addr and ptr < payload_end) {
                     if (ha.freed) return error.MemoryFault; // UAF trap
                     if (write_access and ptr < ha.addr + 8) return error.MemoryFault; // Prevent heap metadata tampering
                     const off: usize = @intCast(ptr - ha.addr);
-                    if (size > (8 + sz) - off) return error.MemoryFault; // Strictly reject canary / out-of-bounds access
+                    if (off > visible_len or size > visible_len - off) return error.MemoryFault; // Exclude canary and red zone
+                    if (ha.data.len < visible_len) return error.MemoryFault;
                     return ha.data[off..][0..size];
                 }
             }
@@ -468,11 +597,16 @@ pub const VMState = struct {
                 if (findHeapAllocIdx(self.heap_allocs.items, ptr)) |idx| {
                     const ha = self.heap_allocs.items[idx];
                     if (!ha.freed and ptr == ha.addr + 8) {
-                        const hdr_len: usize = @intCast(std.mem.readInt(u64, ha.data[0..8], .little));
-                        if (ha.data.len == 17 + hdr_len and ha.data[8 + hdr_len] == 0) {
-                            const slice = ha.data[8 .. 8 + hdr_len];
-                            if (std.mem.indexOfScalar(u8, slice, 0)) |nul| break :blk_hstr slice[0..nul];
-                            break :blk_hstr slice;
+                        const raw_len = std.mem.readInt(u64, ha.data[0..8], .little);
+                        if (raw_len <= std.math.maxInt(usize)) {
+                            const hdr_len: usize = @intCast(raw_len);
+                            // LIR strings store a length excluding the NUL, while
+                            // the allocator tracks the full physical payload.
+                            if (hdr_len < ha.payload_size and ha.payload_size - hdr_len == 1 and ha.data[8 + hdr_len] == 0) {
+                                const slice = ha.data[8 .. 8 + hdr_len];
+                                if (std.mem.indexOfScalar(u8, slice, 0)) |nul| break :blk_hstr slice[0..nul];
+                                break :blk_hstr slice;
+                            }
                         }
                     }
                 }
@@ -495,21 +629,26 @@ pub const VMState = struct {
     }
 
     fn allocLirString(self: *VMState, bytes: []const u8) VMError!u64 {
-        // Store as [len:u64][bytes][NUL] so ptr - 8 == len
-        const sz: i64 = @intCast(bytes.len + 1);
-        const p = try self.allocHeap(sz);
-        // Overwrite the 8-byte header at p - 8 with exact string byte length
+        // Store as [len:u64][bytes][NUL] so ptr - 8 == len. Keep the
+        // allocator's physical capacity separately from this logical length.
+        const payload_size = std.math.add(usize, bytes.len, 1) catch return error.OutOfMemory;
+        if (payload_size > 256 * 1024 * 1024) return error.Trap;
+        const expected_len = std.math.add(usize, payload_size, 16) catch return error.OutOfMemory;
+        const p = try self.allocHeap(@intCast(payload_size));
+        errdefer self.freeHeap(p) catch {};
+        // Overwrite the 8-byte header at p - 8 with exact string byte length.
         self.mem_lock.lock();
+        defer self.mem_lock.unlock();
         if (findHeapAllocIdx(self.heap_allocs.items, p)) |idx| {
             const ha = self.heap_allocs.items[idx];
-            if (p == ha.addr + 8) {
-                std.mem.writeInt(u64, ha.data[0..8], bytes.len, .little);
+            if (p == ha.addr + 8 and ha.payload_size == payload_size and ha.data.len == expected_len) {
+                std.mem.writeInt(u64, ha.data[0..8], @intCast(bytes.len), .little);
                 if (bytes.len > 0) @memcpy(ha.data[8..][0..bytes.len], bytes);
                 ha.data[8 + bytes.len] = 0;
+                return p;
             }
         }
-        self.mem_lock.unlock();
-        return p;
+        return error.MemoryFault;
     }
 
     pub fn run(self: *VMState) VMError!i64 {
@@ -517,7 +656,12 @@ pub const VMState = struct {
         if (self.max_steps == 0) self.max_steps = DEFAULT_MAX_STEPS;
         if (self.max_wall_ms == 0) self.max_wall_ms = DEFAULT_MAX_WALL_MS;
         const main_fi = self.findFn("main") orelse return error.MissingMain;
-        const res = self.callFn(main_fi, &[_]u64{}, 0) catch |err| {
+        defer {
+            self.mem_lock.lock();
+            self.main_stack.active = false;
+            self.mem_lock.unlock();
+        }
+        const res = self.callFn(main_fi, &[_]u64{}, 0, &self.main_stack) catch |err| {
             if (err == error.Exit) return self.exit_code;
             return err;
         };
@@ -527,17 +671,25 @@ pub const VMState = struct {
 
     fn execThreadEntry(self: *VMState, fi: u32, arg: u64, th: *VMThread) void {
         const args = [_]u64{arg};
-        th.exit_val = self.callFn(fi, &args, 0) catch 0;
+        th.exit_val = self.callFn(fi, &args, 0, &th.stack) catch 0;
+        self.mem_lock.lock();
+        th.stack.active = false;
+        self.mem_lock.unlock();
     }
 
-    fn callFn(self: *VMState, fi: u32, args: []const u64, depth: u32) VMError!i64 {
+    fn callFn(self: *VMState, fi: u32, args: []const u64, depth: u32, stack: *VMStack) VMError!i64 {
         if (depth >= MAX_CALL_DEPTH) return error.StackOverflow;
         if (fi >= self.module.fn_count) return error.InvalidFunction;
         const f = &self.module.fns[fi];
 
         // Allocate vregs and local slots
         const vreg_n = @max(@as(usize, f.vreg_count) + 4, 32);
-        const local_n = @max(@as(usize, f.total_locals) + 2, 16);
+        const local_count_with_sentinels = std.math.add(usize, @as(usize, f.total_locals), 2) catch return error.StackOverflow;
+        const local_n = @max(local_count_with_sentinels, 16);
+        const frame_bytes_unaligned = std.math.mul(usize, local_n, @sizeOf(u64)) catch return error.StackOverflow;
+        const frame_bytes_rounded = std.math.add(usize, frame_bytes_unaligned, 15) catch return error.StackOverflow;
+        const frame_bytes = frame_bytes_rounded & ~@as(usize, 15);
+        if (frame_bytes > stack.data.len) return error.StackOverflow;
         const vregs = self.alloc.alloc(u64, vreg_n) catch return error.OutOfMemory;
         defer self.alloc.free(vregs);
         @memset(vregs, 0);
@@ -548,21 +700,27 @@ pub const VMState = struct {
 
         // Reserve virtual stack frame for addr_of / alloca
         self.mem_lock.lock();
-        const saved_stack_top = self.stack_top;
-        const frame_bytes = ((local_n * 8 + 15) & ~@as(usize, 15));
-        if (self.stack_top + frame_bytes > self.stack_mem.items.len) {
+        const saved_stack_top = stack.top;
+        const stack_end = std.math.add(usize, stack.top, frame_bytes) catch {
+            self.mem_lock.unlock();
+            return error.StackOverflow;
+        };
+        if (stack_end > stack.data.len) {
             self.mem_lock.unlock();
             return error.StackOverflow;
         }
-        const frame_base_off: usize = @intCast(self.stack_top);
-        const frame_base_vaddr = STACK_BASE + self.stack_top;
-        self.stack_top += frame_bytes;
-        @memset(self.stack_mem.items[frame_base_off..][0..frame_bytes], 0);
+        const frame_base_off = stack.top;
+        const frame_base_vaddr = std.math.add(u64, stack.base_addr, @as(u64, @intCast(stack.top))) catch {
+            self.mem_lock.unlock();
+            return error.StackOverflow;
+        };
+        stack.top = stack_end;
+        @memset(stack.data[frame_base_off..][0..frame_bytes], 0);
         self.mem_lock.unlock();
         defer {
             self.mem_lock.lock();
-            @memset(self.stack_mem.items[frame_base_off..][0..frame_bytes], 0);
-            self.stack_top = saved_stack_top;
+            @memset(stack.data[frame_base_off..][0..frame_bytes], 0);
+            stack.top = saved_stack_top;
             self.mem_lock.unlock();
         }
 
@@ -647,16 +805,32 @@ pub const VMState = struct {
                         const base_slot_addr = frame_base_vaddr + (if (inst.slot > 0) @as(u64, inst.slot) - 1 else 0) * 8;
                         // Extra bytes beyond total_locals? Reserve from stack arena cleanly!
                         self.mem_lock.lock();
-                        const sz: usize = @intCast(@max(inst.imm, 8));
-                        const aligned = (sz + 15) & ~@as(usize, 15);
-                        if (self.stack_top + aligned > self.stack_mem.items.len) {
+                        const requested: u64 = @intCast(@max(inst.imm, 8));
+                        if (requested > @as(u64, @intCast(std.math.maxInt(usize)))) {
                             self.mem_lock.unlock();
                             return error.StackOverflow;
                         }
-                        const a_off: usize = @intCast(self.stack_top);
-                        const a_vaddr = STACK_BASE + self.stack_top;
-                        self.stack_top += aligned;
-                        @memset(self.stack_mem.items[a_off..][0..aligned], 0);
+                        const sz: usize = @intCast(requested);
+                        const rounded = std.math.add(usize, sz, 15) catch {
+                            self.mem_lock.unlock();
+                            return error.StackOverflow;
+                        };
+                        const aligned = rounded & ~@as(usize, 15);
+                        const alloca_end = std.math.add(usize, stack.top, aligned) catch {
+                            self.mem_lock.unlock();
+                            return error.StackOverflow;
+                        };
+                        if (alloca_end > stack.data.len) {
+                            self.mem_lock.unlock();
+                            return error.StackOverflow;
+                        }
+                        const a_off = stack.top;
+                        const a_vaddr = std.math.add(u64, stack.base_addr, @as(u64, @intCast(stack.top))) catch {
+                            self.mem_lock.unlock();
+                            return error.StackOverflow;
+                        };
+                        stack.top = alloca_end;
+                        @memset(stack.data[a_off..][0..aligned], 0);
                         self.mem_lock.unlock();
                         _ = base_slot_addr;
                         vregs[inst.dest] = a_vaddr;
@@ -680,7 +854,7 @@ pub const VMState = struct {
                         if (vregs[inst.src2] == 0) return error.Trap;
                         vregs[inst.dest] = vregs[inst.src1] / vregs[inst.src2];
                     },
-                    .@"mod" => {
+                    .mod => {
                         const a: i64 = @bitCast(vregs[inst.src1]);
                         const b: i64 = @bitCast(vregs[inst.src2]);
                         if (b == 0 or (a == std.math.minInt(i64) and b == -1)) return error.Trap;
@@ -741,6 +915,7 @@ pub const VMState = struct {
                     .ucmp_gt => vregs[inst.dest] = @intFromBool(vregs[inst.src1] > vregs[inst.src2]),
                     .ucmp_ge => vregs[inst.dest] = @intFromBool(vregs[inst.src1] >= vregs[inst.src2]),
                     .fadd => vregs[inst.dest] = @bitCast(@as(f64, @bitCast(vregs[inst.src1])) + @as(f64, @bitCast(vregs[inst.src2]))),
+                    .fmadd => vregs[inst.dest] = @bitCast(@mulAdd(f64, @as(f64, @bitCast(vregs[inst.src1])), @as(f64, @bitCast(vregs[inst.src2])), @as(f64, @bitCast(vregs[@intCast(inst.imm)])))),
                     .fsub => vregs[inst.dest] = @bitCast(@as(f64, @bitCast(vregs[inst.src1])) - @as(f64, @bitCast(vregs[inst.src2]))),
                     .fmul => vregs[inst.dest] = @bitCast(@as(f64, @bitCast(vregs[inst.src1])) * @as(f64, @bitCast(vregs[inst.src2]))),
                     .fdiv => vregs[inst.dest] = @bitCast(@as(f64, @bitCast(vregs[inst.src1])) / @as(f64, @bitCast(vregs[inst.src2]))),
@@ -794,8 +969,32 @@ pub const VMState = struct {
                             const cname = csrc[inst.fn_name_start..][0..inst.fn_name_len];
                             break :blk_c self.findFn(cname) orelse return error.InvalidFunction;
                         };
-                        const rv = try self.callFn(target_fi, cargs[0..inst.arg_count], depth + 1);
+                        const rv = try self.callFn(target_fi, cargs[0..inst.arg_count], depth + 1, stack);
                         if (inst.dest != 0) vregs[inst.dest] = @bitCast(rv);
+                    },
+                    .call_vec_exp_sum => {
+                        if (inst.callee_fn_idx < 0 or @as(u32, @intCast(inst.callee_fn_idx)) >= self.module.fn_count) return error.InvalidFunction;
+                        const src = vregs[inst.args[0]];
+                        const dst = vregs[inst.args[1]];
+                        const shift: f64 = @bitCast(vregs[inst.args[2]]);
+                        const n: i64 = @bitCast(vregs[inst.args[3]]);
+                        const count: u64 = if (n > 0) @intCast(n) else 0;
+                        if (count > std.math.maxInt(u64) / 8) return error.Trap;
+                        const exp_fi: u32 = @intCast(inst.callee_fn_idx);
+                        var total: f64 = 0.0;
+                        var i: u64 = 0;
+                        while (i < count) : (i += 1) {
+                            const offset = std.math.mul(u64, i, 8) catch return error.Trap;
+                            const src_addr = std.math.add(u64, src, offset) catch return error.Trap;
+                            const dst_addr = std.math.add(u64, dst, offset) catch return error.Trap;
+                            const x: f64 = @bitCast(try self.readU64(src_addr));
+                            const exp_arg = [_]u64{@bitCast(x - shift)};
+                            const exp_bits: u64 = @bitCast(try self.callFn(exp_fi, &exp_arg, depth + 1, stack));
+                            const e: f64 = @bitCast(exp_bits);
+                            try self.writeU64(dst_addr, exp_bits);
+                            total += e;
+                        }
+                        if (inst.dest != 0) vregs[inst.dest] = @bitCast(total);
                     },
                     .call_indirect => {
                         const target = vregs[inst.src1];
@@ -806,7 +1005,7 @@ pub const VMState = struct {
                         if (target_fn.param_count != inst.arg_count) return error.MemoryFault;
                         var cargs: [8]u64 = undefined;
                         for (0..inst.arg_count) |ai| cargs[ai] = vregs[inst.args[ai]];
-                        const rv = try self.callFn(target_fi, cargs[0..inst.arg_count], depth + 1);
+                        const rv = try self.callFn(target_fi, cargs[0..inst.arg_count], depth + 1, stack);
                         if (inst.dest != 0) vregs[inst.dest] = @bitCast(rv);
                     },
                     else => try self.execBuiltin(inst, vregs),
@@ -848,6 +1047,69 @@ pub const VMState = struct {
                 vregs[inst.dest] = @bitCast(fv);
             },
             .call_sqrt => vregs[inst.dest] = @bitCast(@sqrt(@as(f64, @bitCast(vregs[inst.args[0]])))),
+            .call_fmin => vregs[inst.dest] = @bitCast(@min(@as(f64, @bitCast(vregs[inst.args[0]])), @as(f64, @bitCast(vregs[inst.args[1]])))),
+            .call_fmax => vregs[inst.dest] = @bitCast(@max(@as(f64, @bitCast(vregs[inst.args[0]])), @as(f64, @bitCast(vregs[inst.args[1]])))),
+            .call_vec_axpy => {
+                if (inst.imm == 5) {
+                    const dst = vregs[inst.args[0]];
+                    const a = vregs[inst.args[1]];
+                    const bptr = vregs[inst.args[2]];
+                    const n: i64 = @bitCast(vregs[inst.args[3]]);
+                    var i: u64 = 0;
+                    const count: u64 = if (n > 0) @intCast(n) else 0;
+                    while (i < count) : (i += 1) {
+                        const offset = std.math.mul(u64, i, 8) catch return error.Trap;
+                        const dp = std.math.add(u64, dst, offset) catch return error.Trap;
+                        const ap = std.math.add(u64, a, offset) catch return error.Trap;
+                        const bp = std.math.add(u64, bptr, offset) catch return error.Trap;
+                        const av: f64 = @bitCast(try self.readU64(ap));
+                        const bv: f64 = @bitCast(try self.readU64(bp));
+                        try self.writeU64(dp, @bitCast(av + bv));
+                    }
+                } else {
+                    const dst = vregs[inst.args[0]];
+                    const scale: f64 = @bitCast(vregs[inst.args[1]]);
+                    const x = vregs[inst.args[2]];
+                    const scaled = inst.imm == 4;
+                    const scale2: f64 = if (scaled) @bitCast(vregs[inst.args[3]]) else 1.0;
+                    const n_arg: usize = if (scaled) 4 else 3;
+                    const n: i64 = @bitCast(vregs[inst.args[n_arg]]);
+                    var i: u64 = 0;
+                    const count: u64 = if (n > 0) @intCast(n) else 0;
+                    while (i < count) : (i += 1) {
+                        const offset = std.math.mul(u64, i, 8) catch return error.Trap;
+                        const dp = std.math.add(u64, dst, offset) catch return error.Trap;
+                        const xp = std.math.add(u64, x, offset) catch return error.Trap;
+                        const dv: f64 = @bitCast(try self.readU64(dp));
+                        const xv: f64 = @bitCast(try self.readU64(xp));
+                        const product = scale * xv;
+                        const contribution = if (scaled) product * scale2 else product;
+                        try self.writeU64(dp, @bitCast(dv + contribution));
+                    }
+                }
+                if (inst.dest != 0) vregs[inst.dest] = 0;
+            },
+            .call_vec_dot => {
+                const a = vregs[inst.args[0]];
+                const vb = vregs[inst.args[1]];
+                const scaled = inst.imm == 3;
+                const scale: f64 = if (scaled) @bitCast(vregs[inst.args[2]]) else 1.0;
+                const n_arg: usize = if (scaled) 3 else 2;
+                const n: i64 = @bitCast(vregs[inst.args[n_arg]]);
+                var sum: f64 = 0.0;
+                var i: u64 = 0;
+                const count: u64 = if (n > 0) @intCast(n) else 0;
+                while (i < count) : (i += 1) {
+                    const offset = std.math.mul(u64, i, 8) catch return error.Trap;
+                    const ap = std.math.add(u64, a, offset) catch return error.Trap;
+                    const bp = std.math.add(u64, vb, offset) catch return error.Trap;
+                    const av: f64 = @bitCast(try self.readU64(ap));
+                    const bv: f64 = @bitCast(try self.readU64(bp));
+                    const product = if (scaled) (scale * av) * bv else av * bv;
+                    sum = sum + product;
+                }
+                if (inst.dest != 0) vregs[inst.dest] = @bitCast(sum);
+            },
             .call_fabs => vregs[inst.dest] = @bitCast(@abs(@as(f64, @bitCast(vregs[inst.args[0]])))),
             .call_floor => vregs[inst.dest] = @bitCast(@floor(@as(f64, @bitCast(vregs[inst.args[0]])))),
             .call_ceil => vregs[inst.dest] = @bitCast(@ceil(@as(f64, @bitCast(vregs[inst.args[0]])))),
@@ -1320,28 +1582,66 @@ pub const VMState = struct {
                 const fi = self.findFn(fname) orelse return error.InvalidFunction;
                 const th = try self.alloc.create(VMThread);
                 th.* = .{ .thread = undefined };
-                self.mem_lock.lock();
-                const id = self.threads.items.len;
-                self.threads.append(self.alloc, th) catch {
-                    self.mem_lock.unlock();
+                const stack_data = self.alloc.alloc(u8, STACK_BYTES) catch {
                     self.alloc.destroy(th);
                     return error.OutOfMemory;
                 };
+                @memset(stack_data, 0);
+                self.mem_lock.lock();
+                if (self.next_stack_slot >= STACK_SLOT_COUNT) {
+                    self.mem_lock.unlock();
+                    self.alloc.free(stack_data);
+                    self.alloc.destroy(th);
+                    return error.OutOfMemory;
+                }
+                const slot_offset = std.math.mul(u64, @intCast(self.next_stack_slot), @as(u64, STACK_BYTES)) catch {
+                    self.mem_lock.unlock();
+                    self.alloc.free(stack_data);
+                    self.alloc.destroy(th);
+                    return error.OutOfMemory;
+                };
+                const stack_base = std.math.add(u64, STACK_BASE, slot_offset) catch {
+                    self.mem_lock.unlock();
+                    self.alloc.free(stack_data);
+                    self.alloc.destroy(th);
+                    return error.OutOfMemory;
+                };
+                const id = self.threads.items.len;
+                th.stack = .{ .base_addr = stack_base, .data = stack_data };
+                self.threads.append(self.alloc, th) catch {
+                    self.mem_lock.unlock();
+                    self.alloc.free(stack_data);
+                    self.alloc.destroy(th);
+                    return error.OutOfMemory;
+                };
+                self.next_stack_slot += 1;
                 self.mem_lock.unlock();
                 th.thread = std.Thread.spawn(.{}, VMState.execThreadEntry, .{ self, fi, vregs[inst.args[1]], th }) catch {
+                    self.mem_lock.lock();
+                    th.stack.active = false;
+                    self.mem_lock.unlock();
+                    th.join_mutex.lock();
                     th.joined = true;
+                    th.join_mutex.unlock();
                     return error.Trap;
                 };
                 vregs[inst.dest] = @intCast(id + 1);
             },
             .call_thread_join => {
                 const tid = vregs[inst.args[0]];
-                if (tid == 0 or tid > self.threads.items.len) return error.Trap;
+                self.mem_lock.lock();
+                if (tid == 0 or tid > self.threads.items.len) {
+                    self.mem_lock.unlock();
+                    return error.Trap;
+                }
                 const th = self.threads.items[@intCast(tid - 1)];
+                self.mem_lock.unlock();
+                th.join_mutex.lock();
                 if (!th.joined) {
                     th.thread.join();
                     th.joined = true;
                 }
+                th.join_mutex.unlock();
                 vregs[inst.dest] = @bitCast(th.exit_val);
             },
             .call_argc => vregs[inst.dest] = @intCast(self.prog_args.len),
@@ -1382,10 +1682,22 @@ pub const VMState = struct {
                 var row: u16 = 24;
                 var col: u16 = 80;
                 if (comptime builtin.os.tag == .linux) {
-                    var w: std.os.linux.winsize = .{ .ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0 };
+                    var w: std.posix.winsize = std.mem.zeroes(std.posix.winsize);
+                    if (comptime @hasField(std.posix.winsize, "row")) {
+                        w.row = 24;
+                        w.col = 80;
+                    } else {
+                        w.ws_row = 24;
+                        w.ws_col = 80;
+                    }
                     _ = std.os.linux.ioctl(0, 0x5413, @intFromPtr(&w));
-                    row = w.ws_row;
-                    col = w.ws_col;
+                    if (comptime @hasField(std.posix.winsize, "row")) {
+                        row = w.row;
+                        col = w.col;
+                    } else {
+                        row = w.ws_row;
+                        col = w.ws_col;
+                    }
                 }
                 vregs[inst.dest] = (@as(u64, row) << 16) | @as(u64, col);
             },

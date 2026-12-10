@@ -41,7 +41,8 @@ fn hostHasPopcnt() bool {
         : [leaf] "{eax}" (@as(u32, 1)),
           [sub] "{ecx}" (@as(u32, 0)),
           [p] "r" (@intFromPtr(&leaf1[0])),
-        : "eax", "ebx", "ecx", "edx", "memory");
+        : "eax", "ebx", "ecx", "edx", "memory"
+    );
     return (leaf1[2] >> 23) & 1 == 1; // CPUID.1:ECX.POPCNT[bit 23]
 }
 const util = @import("util.zig");
@@ -110,10 +111,32 @@ const FP_RESERVE_MAX: usize = 8;
 /// "This vreg belongs to no phi web", the u8 counterpart of NO_XMM.
 const NO_WEB: u8 = 0xFF;
 
+const EXP_SUM_CONSTANTS = [_]u64{
+    @bitCast(@as(f64, 0.693147180559945309417232121458176568)),
+    @bitCast(@as(f64, -80.0)),
+    @bitCast(@as(f64, 80.0)),
+    @bitCast(@as(f64, 1.0 / 87178291200.0)),
+    @bitCast(@as(f64, 1.0 / 6227020800.0)),
+    @bitCast(@as(f64, 1.0 / 479001600.0)),
+    @bitCast(@as(f64, 1.0 / 39916800.0)),
+    @bitCast(@as(f64, 1.0 / 3628800.0)),
+    @bitCast(@as(f64, 1.0 / 362880.0)),
+    @bitCast(@as(f64, 1.0 / 40320.0)),
+    @bitCast(@as(f64, 1.0 / 5040.0)),
+    @bitCast(@as(f64, 1.0 / 720.0)),
+    @bitCast(@as(f64, 1.0 / 120.0)),
+    @bitCast(@as(f64, 1.0 / 24.0)),
+    @bitCast(@as(f64, 1.0 / 6.0)),
+    @bitCast(@as(f64, 0.5)),
+    1023,
+    @bitCast(@as(f64, 1.0)),
+    @bitCast(@as(f64, 5.54062238439351e34)),
+};
+
 const MAX_CODE_BYTES = 2097152;
 const MAX_RODATA_BYTES = 262144;
 const MAX_VREGS = 8192;
-const DATA_VADDR: u64 = 0x1000000; // 64 KiB RW zero-init page: [0x00]=argc, [0x08]=argv, [0x10..0x67]=slab, [0x68]=envp, [0x70]=heap_secret, [0x78]=stack_canary, [0x80]=slab_cur_base, [0x88]=heap_min, [0x90]=heap_max, [0x98]=region_count, [0xA0]=is_multithreaded, [0xB0]=free_ring_cursor, [0x100..]=region_dir
+const DATA_VADDR: u64 = 0x1000000; // 64 KiB RW zero-init page: [0x00]=argc, [0x08]=argv, [0x10..0x67]=slab, [0x68]=envp, [0x70]=heap_secret, [0x78]=stack_canary, [0x80]=slab_cur_base, [0x88]=heap_min, [0x90]=heap_max, [0x98]=region_count, [0xA0]=is_multithreaded, [0xB0]=free_ring_cursor, [0xB8]=AVX2 usable, [0xB9]=FMA usable, [0xBA]=AVX512F usable, [0x100..]=region_dir
 const REGION_DIR_CAP: u32 = 4080;
 
 const FnInfo = struct {
@@ -293,6 +316,8 @@ pub const IRCodegen = struct {
     // and the rodata offset of its 64-entry round-constant table K.
     sha256_offset: u32 = 0,
     sha256_k_rodata_off: u32 = 0,
+    exp_sum_consts_rodata_off: u32 = 0,
+    uses_exp_sum: bool = false,
     map_new_offset: u32 = 0,
     map_set_offset: u32 = 0,
     map_get_offset: u32 = 0,
@@ -324,8 +349,9 @@ pub const IRCodegen = struct {
     vreg_reg: [MAX_VREGS]u8 = undefined,
     vreg_spill_slot: [MAX_VREGS]u32 = undefined,
     // ── addressing-mode fold state (see planAddrFolds) ──────────────────
-    // Keyed by the `call_ptr_add` result vreg. `vreg_fold_base[v] == 0`
-    // means v is not folded and the ordinary paths run.
+    // Keyed by the address vreg consumed by a memory access: either the result
+    // of `call_ptr_add` for a builtin access or `.add` for a dereference.
+    // `vreg_fold_base[v] == 0` means v is not folded and the ordinary path runs.
     vreg_fold_base: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
     vreg_fold_idx: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
     vreg_fold_scale: [MAX_VREGS]u8 = .{0} ** MAX_VREGS,
@@ -416,6 +442,24 @@ pub const IRCodegen = struct {
     fp_escaped: [MAX_VREGS]bool = undefined,
     /// Block that defines each cached vreg.
     fp_def_block: [MAX_VREGS]u16 = undefined,
+    /// vreg's last use is a memory store (deref_store/field_store), and the vreg
+    /// does not cross a call. The store may then read the value straight out of
+    /// its SSE register with a single movq-to-memory, so fpPublish skips the GPR
+    /// write-through. The definition and the store need not be in the same
+    /// block: a straight-line fall-through that carries no call leaves the SSE
+    /// register physically untouched, so the block-boundary drop preserves the
+    /// mapping for exactly these vregs whose store sits in the block being
+    /// entered. If the register is evicted before the store (by register
+    /// pressure inside the block), fpCacheWriteBack writes it home and the
+    /// store falls back to the GPR path — the value is never lost.
+    fp_store_last_use: [MAX_VREGS]bool = undefined,
+    /// Block that holds the last-use store for a vreg flagged fp_store_last_use.
+    fp_store_block: [MAX_VREGS]u16 = undefined,
+    /// Blocks that contain a call-clobbering op. A call's codegen uses raw SSE
+    /// registers outside the cache machinery, so even though the call-site drop
+    /// clears the mappings, the registers are physically clobbered. Preserving
+    /// a mapping across such a boundary would resurrect a stale register.
+    fp_block_has_call: [ir_mod.MAX_BLOCKS_PER_FN]bool = undefined,
     /// Kill switch, kept so the cache can be measured against the GPR path.
     fp_xmm_cache_on: bool = true,
     /// The one loop in this function whose literal factors stay in SSE registers
@@ -467,6 +511,8 @@ pub const IRCodegen = struct {
     /// emitStartStub knows whether the artifact requires the instruction.
     cpu_popcnt: bool = false,
     uses_popcount: bool = false,
+    cpu_simd_dispatch: bool = true,
+    uses_simd_dispatch: bool = false,
     cur_shrink_shared: bool = false,
     cur_shrink_ret_vreg: u16 = 0,
     cur_shrink_ret_imm: i64 = 0,
@@ -546,6 +592,8 @@ pub const IRCodegen = struct {
         self.cos_offset = 0;
         self.sha256_offset = 0;
         self.sha256_k_rodata_off = 0;
+        self.exp_sum_consts_rodata_off = 0;
+        self.uses_exp_sum = false;
         self.map_new_offset = 0;
         self.map_set_offset = 0;
         self.map_get_offset = 0;
@@ -570,6 +618,8 @@ pub const IRCodegen = struct {
         self.cur_shrink_ret_is_imm = false;
         self.cur_shrink_cont_bi = 0xFFFF;
         self.uses_popcount = false;
+        self.cpu_simd_dispatch = true;
+        self.uses_simd_dispatch = false;
         self.cpu_popcnt = hostHasPopcnt();
         self.reloc_count = 0;
     }
@@ -586,6 +636,10 @@ pub const IRCodegen = struct {
         }
         self.code[self.code_len] = b;
         self.code_len += 1;
+    }
+
+    fn emitBytes(self: *IRCodegen, bytes: []const u8) void {
+        for (bytes) |b| self.emit8(b);
     }
 
     fn emit32(self: *IRCodegen, v: u32) void {
@@ -850,7 +904,7 @@ pub const IRCodegen = struct {
         // itself call-clobbering. By the time control gets here the arm's own
         // drop has usually already run, so this is normally a no-op; the runtime
         // routines it targets stay inside xmm0..xmm3 in any case.
-        self.fpCacheDropAll();
+        self.fpCacheDropAll(0xFFFF, 0xFFFF, true);
         const op_pos = self.code_len;
         self.emit8(0xE8);
         self.emit32(0);
@@ -1045,6 +1099,9 @@ pub const IRCodegen = struct {
             .call_memcpy,
             .call_memset,
             .call_sha256,
+            .call_vec_axpy,
+            .call_vec_dot,
+            .call_vec_exp_sum,
             .call_malloc,
             .call_free,
             // A span guard calls __lir_chk_ptr_n, so it clobbers the SSE file
@@ -1154,7 +1211,6 @@ pub const IRCodegen = struct {
             self.emit32(@bitCast(disp));
         }
     }
-
 
     /// `mov [base + idx*scale + disp], src` - the store twin of
     /// emitMemLoadIdxScaleDisp. Same SIB rules: rsp can never be the index, and
@@ -1407,27 +1463,35 @@ pub const IRCodegen = struct {
         return false;
     }
 
+    fn foldedAccessAddress(inst: IRInst) u16 {
+        return switch (inst.op) {
+            .call_read_byte, .call_write_byte, .call_read_u64, .call_write_u64 => if (inst.arg_count >= 1) inst.args[0] else 0,
+            .deref_load, .deref_store => inst.src1,
+            else => 0,
+        };
+    }
+
+    fn foldedAccessValue(inst: IRInst) u16 {
+        return switch (inst.op) {
+            .call_write_byte, .call_write_u64 => if (inst.arg_count >= 2) inst.args[1] else 0,
+            .deref_store => inst.src2,
+            else => 0,
+        };
+    }
+
     /// `instReadsVreg`, extended with the operands a planned address fold moves
-    /// to the access site. A folded `@read_u64`/`@write_u64`/`@read_u8`/
-    /// `@write_u8` reads its base and its index where the *access* sits, not
-    /// where the `@ptr_add` it replaced sat, and neither vreg appears in the
-    /// access's `args` - so a scan that only reads the IR operands concludes an
-    /// access does not touch a vreg it is about to read out of a SIB operand.
-    /// The live-range builder has the same exception for the same reason; this
-    /// is its read-side twin.
+    /// to the access site. The folded memory operand reads its base and index
+    /// where the access sits, not where the pointer expression it replaced sat;
+    /// those vregs are not explicit operands of a dereference or builtin access.
+    /// The live-range builder has the same exception for the same reason.
     fn instReadsVregFolded(self: *const IRCodegen, inst: IRInst, v: u16) bool {
         if (v == 0) return false;
         if (instReadsVreg(inst, v)) return true;
-        // Which ops can fold is decided once, in planAddrFolds; `fa` has a
-        // non-zero entry exactly when this access is one of them. Testing the
-        // table rather than an op list here means a newly foldable width cannot
-        // be read by the emitter while this scan still believes the access
-        // leaves the vreg alone.
-        if (inst.arg_count >= 1) {
-            const fa = inst.args[0];
-            if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
-                if (self.vreg_fold_base[fa] == v or self.vreg_fold_idx[fa] == v) return true;
-            }
+        // Which accesses can fold is decided once in planAddrFolds. Testing the
+        // shared address table means liveness and emission cannot disagree.
+        const fa = foldedAccessAddress(inst);
+        if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
+            if (self.vreg_fold_base[fa] == v or self.vreg_fold_idx[fa] == v) return true;
         }
         return false;
     }
@@ -1489,9 +1553,14 @@ pub const IRCodegen = struct {
             }
         }
 
-        var use_cnt: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
-        var non_foldable: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        // All IR operands are verifier-bounded by vreg_count. Initialize only
+        // this function's live prefix instead of clearing 8192 entries per
+        // local table for every function in the module.
+        var use_cnt: [MAX_VREGS]u16 = undefined;
+        var non_foldable: [MAX_VREGS]bool = undefined;
         var keep_const_vregs: [MAX_VREGS]u16 = undefined;
+        @memset(use_cnt[0..nv], 0);
+        @memset(non_foldable[0..nv], false);
         var keep_n: usize = 0;
 
         for (0..nv) |v| {
@@ -1539,7 +1608,8 @@ pub const IRCodegen = struct {
         // five callee-saved registers on a value that is live for a few
         // instructions - that is how `@sqrt(9.0)` style literals ended up
         // evicting live values).
-        var block_in_loop: [ir_mod.MAX_BLOCKS_PER_FN]bool = .{false} ** ir_mod.MAX_BLOCKS_PER_FN;
+        var block_in_loop: [ir_mod.MAX_BLOCKS_PER_FN]bool = undefined;
+        @memset(block_in_loop[0..ir_fn.block_count], false);
         for (0..ir_fn.block_count) |bi| {
             const blk = &ir_fn.blocks[bi];
             if (blk.inst_count == 0) continue;
@@ -1556,15 +1626,18 @@ pub const IRCodegen = struct {
                 while (lb <= bi) : (lb += 1) block_in_loop[lb] = true;
             }
         }
-        var used_in_loop: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
-        var used_as_call_arg: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        var used_in_loop: [MAX_VREGS]bool = undefined;
+        var used_as_call_arg: [MAX_VREGS]bool = undefined;
         // True while every use seen so far is `d = copy v`. A copy loads its
         // source straight into the destination's register, so an elided
         // constant materialises there with one `movabs` - exactly the one
         // instruction a kept register would have spent on `mov`. Any other use
         // (an arithmetic operand, a call argument) needs the value in a
         // register of its own first, and that is the instruction keeping saves.
-        var copy_only_use: [MAX_VREGS]bool = .{true} ** MAX_VREGS;
+        var copy_only_use: [MAX_VREGS]bool = undefined;
+        @memset(used_in_loop[0..nv], false);
+        @memset(used_as_call_arg[0..nv], false);
+        @memset(copy_only_use[0..nv], true);
 
         for (0..ir_fn.block_count) |bi| {
             const blk = &ir_fn.blocks[bi];
@@ -1694,10 +1767,10 @@ pub const IRCodegen = struct {
             }
             keep_const_vregs[kj] = key;
         }
-        self.pending_keep_const_vregs = keep_const_vregs;
+        // The allocator reads only the prefix described by this count.
+        @memcpy(self.pending_keep_const_vregs[0..keep_n], keep_const_vregs[0..keep_n]);
         self.pending_keep_const_count = keep_n;
     }
-
 
     /// Constant divisors whose division sits inside a loop are compiled to a
     /// `movabs` of the magic multiplier plus `imul rcx`. Inside a loop that
@@ -1715,7 +1788,8 @@ pub const IRCodegen = struct {
         for (&self.cur_magic_regs) |*r| r.* = NO_REG;
         for (&self.cur_extra_callee) |*r| r.* = NO_REG;
 
-        var block_in_loop: [ir_mod.MAX_BLOCKS_PER_FN]bool = .{false} ** ir_mod.MAX_BLOCKS_PER_FN;
+        var block_in_loop: [ir_mod.MAX_BLOCKS_PER_FN]bool = undefined;
+        @memset(block_in_loop[0..ir_fn.block_count], false);
         for (0..ir_fn.block_count) |bi| {
             const blk = &ir_fn.blocks[bi];
             if (blk.inst_count == 0) continue;
@@ -1742,7 +1816,7 @@ pub const IRCodegen = struct {
             const blk = &ir_fn.blocks[bi];
             for (0..blk.inst_count) |ii| {
                 const inst = blk.insts[ii];
-                if (inst.op != .@"div" and inst.op != .@"mod") continue;
+                if (inst.op != .div and inst.op != .mod) continue;
                 const dv = inst.src2;
                 if (dv == 0 or dv >= MAX_VREGS) continue;
                 if (!self.vreg_const_known[dv]) continue;
@@ -1773,7 +1847,7 @@ pub const IRCodegen = struct {
             const blk = &ir_fn.blocks[bi];
             for (0..blk.inst_count) |ii| {
                 const inst = blk.insts[ii];
-                if (inst.op != .@"div" and inst.op != .@"mod") continue;
+                if (inst.op != .div and inst.op != .mod) continue;
                 const dv = inst.src2;
                 if (dv == 0 or dv >= MAX_VREGS) continue;
                 if (!self.vreg_const_known[dv]) continue;
@@ -1897,18 +1971,16 @@ pub const IRCodegen = struct {
         };
     }
 
-
     // ═══════════════════════════════════════════════════════════
     // Addressing-mode fold
     // ═══════════════════════════════════════════════════════════
     //
-    // `@read_u64(@ptr_add(base, i * 8))` asks for three machine values: the
-    // scaled offset, the pointer, and the loaded word. x86 computes
+    // `buf[i]` and `@read_u64(@ptr_add(base, i * 8))` both ask for an address
+    // made from a base plus a scaled offset. x86 computes
     // `[base + index*scale + disp]` inside the memory operand itself, so with
-    // the fold the pointer and the scaled offset never exist: two vregs leave
-    // the allocator's problem, and the load is one instruction instead of a
-    // shift, an add and - whenever those two vregs lost the fight for one of
-    // the ten allocatable registers - a store/reload pair around them.
+    // the fold the pointer and (when unused elsewhere) the scaled offset never
+    // exist: vregs leave the allocator's problem, and the access avoids a shift
+    // plus add and any spill/reload traffic those temporaries would require.
     //
     // The decision is taken once, in planAddrFolds, before live ranges are
     // measured. The emitter reads the same table, so planning and emission can
@@ -1961,12 +2033,12 @@ pub const IRCodegen = struct {
     }
 
     /// rotateLoops moves the induction-variable step to the top of the body, so
-    /// between the `call_ptr_add` that formed the address and the access that
-    /// folds it the offset register can already have moved on:
+    /// between the pointer-add instruction and the memory access that folds it
+    /// the offset register can already have moved on:
     ///
-    ///     addr = @ptr_add(sieve, q)   // wants q
+    ///     addr = sieve + q            // wants q (or @ptr_add(sieve, q))
     ///     q = q + 1                   // the register now holds q+1
-    ///     count += @read_u8(addr)     // folds against the register => q+1
+    ///     count += *addr              // folds against the register => q+1
     ///
     /// Folding naively there reads one element late, which is both a wrong
     /// answer and a read one past the span the bounds-hoist guard proved.
@@ -1980,9 +2052,9 @@ pub const IRCodegen = struct {
     /// An instruction that merely *reads* the offset needs no reaction here,
     /// however tempting it looks. Out of SSA the step usually arrives as
     ///
-    ///     addr = @ptr_add(a, q)
+    ///     addr = a + q        // or addr = @ptr_add(a, q)
     ///     t = q + 1          // a different vreg, dead at the copy below
-    ///     v = @read_u8(addr)
+    ///     v = *addr
     ///     q = t
     ///
     /// and since `t` is a two-address add of `q` with no later reader of `q`,
@@ -2044,27 +2116,37 @@ pub const IRCodegen = struct {
             const blk = &ir_fn.blocks[bi];
             for (0..blk.inst_count) |ii| {
                 const acc = blk.insts[ii];
-                // The 64-bit forms and the byte forms. Both address memory, so
-                // both have an addressing mode to fold into; a byte load with an
-                // index is exactly `movzbl disp(base,index,scale)`. The u32
-                // forms stay out because nothing in the corpus uses them and
-                // every width added here is another encoding to audit.
+                // The 64-bit builtin and ordinary dereference forms, plus the
+                // byte builtins. Each has a native addressing mode to fold into;
+                // a byte load with an index is `movzbl disp(base,index,scale)`.
+                // The u32 builtins stay out: they need a separate encoding and
+                // nothing in the corpus currently uses them.
                 const is_byte: bool = switch (acc.op) {
                     .call_read_byte, .call_write_byte => true,
-                    .call_read_u64, .call_write_u64 => false,
+                    .call_read_u64, .call_write_u64, .deref_load, .deref_store => false,
                     else => continue,
                 };
-                if (acc.arg_count < 1) continue;
+                if ((acc.op == .call_read_byte or acc.op == .call_write_byte or
+                    acc.op == .call_read_u64 or acc.op == .call_write_u64) and acc.arg_count < 1) continue;
                 if ((acc.op == .call_write_u64 or acc.op == .call_write_byte) and acc.arg_count < 2) continue;
-                const addr = acc.args[0];
+                if ((acc.op == .call_write_u64 or acc.op == .call_write_byte or acc.op == .deref_store) and
+                    foldedAccessValue(acc) == 0) continue;
+                const addr = foldedAccessAddress(acc);
                 if (addr == 0 or addr >= MAX_VREGS) continue;
                 // One reader only. Anything else still needs the pointer as a
                 // value, so it has to be materialised regardless.
                 if (use_cnt[addr] != 1) continue;
                 const pa = self.singleDefBefore(ir_fn, addr, bi, ii) orelse continue;
-                if (pa.op != .call_ptr_add or pa.arg_count < 2) continue;
-                const base = pa.args[0];
-                const off = pa.args[1];
+                const base: u16 = switch (pa.op) {
+                    .call_ptr_add => if (pa.arg_count >= 2) pa.args[0] else continue,
+                    .add => pa.src1,
+                    else => continue,
+                };
+                const off: u16 = switch (pa.op) {
+                    .call_ptr_add => pa.args[1],
+                    .add => pa.src2,
+                    else => unreachable,
+                };
                 if (base == 0 or base >= MAX_VREGS) continue;
                 if (off == 0 or off >= MAX_VREGS) continue;
                 if (base == off) continue; // SIB wants two distinct registers
@@ -2115,10 +2197,9 @@ pub const IRCodegen = struct {
                         idx = src;
                         scale = sh;
                         // Not recorded yet: the window check below can still
-                        // refuse this fold, and an offset counted as consumed
-                        // by a fold that never happened is dropped by the
-                        // second sweep while the unfolded `call_ptr_add` still
-                        // needs it - the store then adds a zero offset.
+                        // refuse this fold. Only count the offset after the
+                        // address expression itself is definitely folded; an
+                        // unfolded `add`/`call_ptr_add` still needs its value.
                         consumed_off = true;
                     }
                 }
@@ -2131,7 +2212,7 @@ pub const IRCodegen = struct {
                 var win = pa_ii;
                 if (idx != 0 and idx != off) {
                     // The index is the pre-shift value, read by the shift that
-                    // defined `off`, which sits at or before the `call_ptr_add`.
+                    // defined `off`, which sits at or before the address add.
                     if (defIndexOf(blk, off, ii)) |sd_ii| win = @min(win, sd_ii);
                 }
                 const adj = self.foldWindowAdjust(blk, win, ii, base, idx, scale) orelse continue;
@@ -2201,12 +2282,12 @@ pub const IRCodegen = struct {
     /// recorded (64-bit or byte). Returns false when this access is not folded,
     /// so the caller runs its ordinary path.
     fn emitFoldedMemAccess(self: *IRCodegen, inst: IRInst, is_write: bool) bool {
-        if (inst.arg_count < 1) return false;
-        const addr = inst.args[0];
+        const addr = foldedAccessAddress(inst);
         if (addr == 0 or addr >= MAX_VREGS) return false;
         const base_v = self.vreg_fold_base[addr];
         if (base_v == 0) return false;
-        if (is_write and inst.arg_count < 2) return false;
+        const val_v = if (is_write) foldedAccessValue(inst) else 0;
+        if (is_write and val_v == 0) return false;
         const idx_v = self.vreg_fold_idx[addr];
         const scale: u2 = @intCast(self.vreg_fold_scale[addr]);
         const disp = self.vreg_fold_disp[addr];
@@ -2267,7 +2348,6 @@ pub const IRCodegen = struct {
             return true;
         }
 
-        const val_v = inst.args[1];
         // A byte store of a constant needs no register for the value at all:
         // `movb $imm8, disp(base,index,scale)` is one instruction. Buffer
         // clearing - the marking loops of 03_sieve - is exactly this shape.
@@ -2279,23 +2359,40 @@ pub const IRCodegen = struct {
                 self.emitMemStoreByteImmIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, imm8);
             }
         } else {
-            var val_reg: u8 = NO_REG;
-            if (val_v > 0 and val_v < MAX_VREGS) val_reg = self.vregPhys(val_v) orelse NO_REG;
-            if (val_reg == NO_REG) {
-                val_reg = self.pickScratchReg(taken);
-                taken |= @as(u16, 1) << @intCast(val_reg);
-                self.loadVregToReg(val_v, val_reg);
-            }
-            if (is_byte) {
+            // A cached f64 whose last use is this store can go straight from its
+            // SSE register to memory (one movq-to-memory instead of the GPR round
+            // trip). fpPublish skipped the home write-through for these vregs, so
+            // the home is not current — but it is never read again. Only the 8-byte
+            // form qualifies; a byte store never carries an f64 value.
+            if (!is_byte and val_v > 0 and val_v < MAX_VREGS and
+                self.fp_store_last_use[val_v] and self.fp_xmm[val_v] != NO_XMM)
+            {
+                const xc = self.fp_xmm[val_v];
                 if (mem_idx == NO_REG) {
-                    self.emitMemStoreByte(mem_base, val_reg);
+                    self.emitMemStoreXmmDisp(xc, mem_base, mem_disp);
                 } else {
-                    self.emitMemStoreByteIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+                    self.emitMemStoreXmmIdxScaleDisp(xc, mem_base, mem_idx, mem_scale, mem_disp);
                 }
-            } else if (mem_idx == NO_REG) {
-                self.emitMemStoreDisp(mem_base, val_reg, mem_disp);
+                self.fpCacheDropVregBare(val_v);
             } else {
-                self.emitMemStoreIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+                var val_reg: u8 = NO_REG;
+                if (val_v > 0 and val_v < MAX_VREGS) val_reg = self.vregPhys(val_v) orelse NO_REG;
+                if (val_reg == NO_REG) {
+                    val_reg = self.pickScratchReg(taken);
+                    taken |= @as(u16, 1) << @intCast(val_reg);
+                    self.loadVregToReg(val_v, val_reg);
+                }
+                if (is_byte) {
+                    if (mem_idx == NO_REG) {
+                        self.emitMemStoreByte(mem_base, val_reg);
+                    } else {
+                        self.emitMemStoreByteIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+                    }
+                } else if (mem_idx == NO_REG) {
+                    self.emitMemStoreDisp(mem_base, val_reg, mem_disp);
+                } else {
+                    self.emitMemStoreIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+                }
             }
         }
         if (inst.dest != 0) {
@@ -2390,7 +2487,7 @@ pub const IRCodegen = struct {
                 } else if (inst.dest > 0 and inst.dest < MAX_VREGS) {
                     const two_addr_s1: u16 = switch (inst.op) {
                         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => inst.src1,
-                        .@"mod" => if (inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2]) inst.src1 else 0,
+                        .mod => if (inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2]) inst.src1 else 0,
                         .call_ptr_add => if (inst.arg_count >= 1) inst.args[0] else 0,
                         else => 0,
                     };
@@ -2615,7 +2712,7 @@ pub const IRCodegen = struct {
                     }
                 }
                 // A folded access reads its base and its index *here*, not
-                // where the `call_ptr_add` it replaced sat. The two positions
+                // where the pointer-add instruction it replaced sat. The two
                 // can be separated by real work - `cen[q] = s / m` computes the
                 // quotient between building the pointer and using it - and a
                 // live range that ends at the pointer would let the allocator
@@ -2625,19 +2722,17 @@ pub const IRCodegen = struct {
                 // Deliberately keyed on the fold table, not on an op list: the
                 // emitter folds whatever planAddrFolds marked, so the live
                 // ranges have to cover exactly that set and no less.
-                if (inst.arg_count >= 1) {
-                    const fa = inst.args[0];
-                    if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
-                        const fold_ops = [2]u16{ self.vreg_fold_base[fa], self.vreg_fold_idx[fa] };
-                        for (fold_ops) |fv| {
-                            if (fv == 0 or fv >= MAX_VREGS or self.vreg_elided_const[fv]) continue;
-                            max_vreg = @max(max_vreg, @as(u32, fv));
-                            self.vreg_last_use[fv] = pos;
-                            if (!vreg_fused_skip[fv]) {
-                                self.vreg_start[fv] = @min(self.vreg_start[fv], pos);
-                                self.vreg_end[fv] = @max(self.vreg_end[fv], pos);
-                                vreg_weight[fv] +|= 1;
-                            }
+                const fa = foldedAccessAddress(inst);
+                if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
+                    const fold_ops = [2]u16{ self.vreg_fold_base[fa], self.vreg_fold_idx[fa] };
+                    for (fold_ops) |fv| {
+                        if (fv == 0 or fv >= MAX_VREGS or self.vreg_elided_const[fv]) continue;
+                        max_vreg = @max(max_vreg, @as(u32, fv));
+                        self.vreg_last_use[fv] = pos;
+                        if (!vreg_fused_skip[fv]) {
+                            self.vreg_start[fv] = @min(self.vreg_start[fv], pos);
+                            self.vreg_end[fv] = @max(self.vreg_end[fv], pos);
+                            vreg_weight[fv] +|= 1;
                         }
                     }
                 }
@@ -2725,6 +2820,30 @@ pub const IRCodegen = struct {
             self.vreg_abs_alias[rv] = @intCast(xv);
         }
 
+        // These checked vector builtins emit internal helper calls while the
+        // instruction is being lowered, then reload their operands for the
+        // actual SIMD loop. Keep their arguments out of caller-saved registers
+        // even though the IR-level last use is the call instruction itself.
+        // Without this implicit-call edge, a non-inlined vectorized loop can
+        // reload a clobbered pointer after the bounds-check helper returns.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                if (inst.op != .call_vec_axpy and inst.op != .call_vec_dot and inst.op != .call_vec_exp_sum) continue;
+                for (inst.args[0..@min(inst.arg_count, inst.args.len)]) |arg| {
+                    // Mark every arg as crossing the call, even elided consts.
+                    // An elided const materialised into a GPR has that register
+                    // clobbered by the call; if its live range extends past the
+                    // call (e.g. to a later store), the mapping must be
+                    // invalidated so the next read reloads from the spill slot.
+                    if (arg > 0 and arg < MAX_VREGS) {
+                        self.vreg_crosses_call[arg] = true;
+                    }
+                }
+            }
+        }
+
         var order: [MAX_VREGS]u16 = undefined;
         var order_count: usize = 0;
         var v: u32 = 1;
@@ -2736,7 +2855,7 @@ pub const IRCodegen = struct {
             // pushes a real value out.
             if (in_place_alias[v] != 0 or abs_alias[v] != 0) continue;
             for (call_positions[0..call_pos_count]) |cp| {
-                if (self.vreg_start[v] < cp and cp < self.vreg_end[v]) {
+                if (self.vreg_start[v] <= cp and cp < self.vreg_end[v]) {
                     self.vreg_crosses_call[v] = true;
                     break;
                 }
@@ -2746,6 +2865,22 @@ pub const IRCodegen = struct {
             }
             order[order_count] = @intCast(v);
             order_count += 1;
+        }
+
+        // Also compute vreg_crosses_call for elided consts. They are skipped in
+        // the allocation order, but their GPR homes can still be clobbered by a
+        // call that occurs between their definition and a later use (e.g. a
+        // store). If the elision status changes at codegen time, the vreg
+        // becomes a regular vreg with a stale GPR mapping after the call.
+        for (1..max_vreg + 1) |ev| {
+            if (!self.vreg_elided_const[ev]) continue;
+            if (self.vreg_start[ev] > self.vreg_end[ev]) continue;
+            for (call_positions[0..call_pos_count]) |cp| {
+                if (self.vreg_start[ev] <= cp and cp < self.vreg_end[ev]) {
+                    self.vreg_crosses_call[ev] = true;
+                    break;
+                }
+            }
         }
 
         // Record preferred hardware registers for arguments of calls and hardware div/mod
@@ -3366,6 +3501,27 @@ pub const IRCodegen = struct {
         if (self.fp_pin_active and self.fpWebOf(vreg) != NO_WEB) return;
         const x = self.fp_xmm[vreg];
         if (x == NO_XMM) return;
+        // A vreg whose last use is a direct-xmm store skipped the GPR write-through
+        // at its definition, so its home is stale. If the register is being dropped
+        // before the store fires (by a call, a block boundary, or an eviction), the
+        // home must be brought current here so the store's GPR fallback reads the
+        // right value.
+        if (self.fp_store_last_use[vreg]) {
+            const xc: u8 = @intCast(x);
+            self.fpStoreHomeFromXmm(vreg, xc);
+        }
+        self.fp_xmm[vreg] = NO_XMM;
+        if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
+    }
+
+    /// Drop a vreg's SSE mapping without writing its GPR home. Use only at a
+    /// direct-xmm store that has already read the value out of the register:
+    /// the home is stale by design (fpPublish skipped the write-through for
+    /// fp_store_last_use vregs), and the store never reads it again.
+    fn fpCacheDropVregBare(self: *IRCodegen, vreg: u16) void {
+        if (vreg == 0 or vreg >= MAX_VREGS) return;
+        const x = self.fp_xmm[vreg];
+        if (x == NO_XMM) return;
         self.fp_xmm[vreg] = NO_XMM;
         if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
     }
@@ -3396,7 +3552,11 @@ pub const IRCodegen = struct {
     fn fpCacheWriteBack(self: *IRCodegen, vreg: u16) void {
         const x = self.fp_xmm[vreg];
         if (x == NO_XMM) return;
-        if (self.fp_vreg[vreg] and !self.fp_escaped[vreg]) {
+        // A vreg whose last use is a direct-xmm store skipped the GPR write-through
+        // at its definition, so its home is stale. If the register is evicted
+        // before the store fires, the home must be brought current here so the
+        // store's GPR fallback reads the right value.
+        if (self.fp_vreg[vreg] and (!self.fp_escaped[vreg] or self.fp_store_last_use[vreg])) {
             self.fpStoreHomeFromXmm(vreg, x);
         }
         self.fpCacheDropVreg(vreg);
@@ -3414,19 +3574,60 @@ pub const IRCodegen = struct {
             if (v == 0 or v >= MAX_VREGS) continue;
             self.fpCacheWriteBack(v);
         }
-        self.fpCacheDropAll();
+        self.fpCacheDropAll(0xFFFF, 0xFFFF, true);
     }
 
     /// Forget every cached value, emitting nothing. Safe at any op that can
     /// clobber the SSE registers: a vreg live across such an op is escaped, so
     /// its home is already current, and one that is not live across it is never
     /// read again.
-    fn fpCacheDropAll(self: *IRCodegen) void {
+    ///
+    /// `cur_bi` is the block being entered and `prev_bi` the block emitted
+    /// immediately before it in emission order. A vreg whose last use is a
+    /// store in `cur_bi` keeps its mapping only when `prev_bi` is its
+    /// definition block AND `prev_bi` contains no call-clobbering op: the
+    /// emission order places fall-through targets right after their source, so
+    /// the SSE register physically still holds the value with no call in
+    /// between (vreg_crosses_call is already false). A call's codegen uses raw
+    /// SSE registers outside the cache machinery, so the registers are
+    /// physically clobbered even though the call-site drop clears the mappings;
+    /// preserving across such a boundary would resurrect a stale register. Any
+    /// other predecessor path would have dropped the mapping at its own
+    /// boundary. If the register is later evicted before the store fires,
+    /// fpCacheWriteBack writes the home and the store falls back to the GPR
+    /// path.
+    fn fpCacheDropAll(self: *IRCodegen, prev_bi: u16, cur_bi: u16, call_clobber: bool) void {
         for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
             const v = self.fp_xmm_owner[x];
             if (v == 0) continue;
+            if (self.fp_store_last_use[v] and
+                self.fp_store_block[v] == cur_bi and
+                self.fp_def_block[v] == prev_bi and
+                !self.fp_block_has_call[prev_bi])
+            {
+                continue;
+            }
+            // A vreg whose last use is a direct-xmm store skipped the GPR
+            // write-through at its definition, so its home is stale. If the
+            // register is being dropped before the store fires (by a call or a
+            // non-fall-through block boundary), the home must be brought current
+            // here so the store's GPR fallback reads the right value.
+            if (self.fp_store_last_use[v]) {
+                const xc: u8 = @intCast(x);
+                self.fpStoreHomeFromXmm(v, xc);
+            }
             self.fp_xmm[v] = NO_XMM;
             self.fp_xmm_owner[x] = 0;
+            // A call-clobbering op drops the whole FP cache but leaves GPR
+            // mappings intact. For fp_store_last_use vregs the home was never
+            // written through at definition, so a surviving GPR mapping points
+            // at a stale register. Clear it so the store's GPR fallback
+            // reloads from the spill slot instead of reading garbage. Only at
+            // call clobbers, not at block boundaries, where the GPR mapping
+            // is still valid for the next block's reads.
+            if (call_clobber and self.fp_store_last_use[v]) {
+                self.vreg_reg[v] = NO_REG;
+            }
         }
         // One register carries every member of a web, and an owner slot names
         // only one of them, so the rest are cleared here rather than left
@@ -3547,9 +3748,13 @@ pub const IRCodegen = struct {
 
     /// Publish an FP result: `xmm_src` holds `vreg`'s new value and belongs to
     /// it. An escaped vreg also gets the write-through to its GPR home, because
-    /// something outside the cache reads it from there.
+    /// something outside the cache reads it from there — unless its last use is
+    /// a memory store in this same block (fp_store_last_use), in which case the
+    /// store reads the value straight out of the SSE register and the home is
+    /// never consulted again, so the write-through is pure waste.
     fn fpPublish(self: *IRCodegen, vreg: u16, xmm_src: u8) void {
         if (!self.fp_escaped[vreg]) return;
+        if (self.fp_store_last_use[vreg]) return;
         self.fpStoreHomeFromXmm(vreg, xmm_src);
     }
 
@@ -3765,7 +3970,7 @@ pub const IRCodegen = struct {
                     // jump back into the block, so the SSE file would not
                     // survive them. Trap bodies do not come back, and the
                     // runtime routines stay inside xmm0..xmm3.
-                    .div, .udiv, .@"mod", .umod => return false,
+                    .div, .udiv, .mod, .umod => return false,
                     else => {},
                 }
                 if (!isFpCachedReadOp(inst.op)) continue;
@@ -4190,7 +4395,7 @@ pub const IRCodegen = struct {
 
     fn fpEmitPinLoadsAt(self: *IRCodegen, bi: u16) void {
         if (!self.isPinPred(bi)) return;
-        self.fpCacheDropAll();
+        self.fpCacheDropAll(0xFFFF, bi, true);
         self.fpEmitPinLoads();
     }
 
@@ -4231,8 +4436,26 @@ pub const IRCodegen = struct {
         @memset(self.fp_vreg[0..n_vregs], false);
         @memset(self.fp_escaped[0..n_vregs], false);
         @memset(self.fp_def_block[0..n_vregs], 0xFFFF);
+        @memset(self.fp_store_last_use[0..n_vregs], false);
+        @memset(self.fp_store_block[0..n_vregs], 0);
+        @memset(self.fp_block_has_call[0..ir_fn.block_count], false);
         self.fpCacheReset(n_vregs);
         if (!self.fp_xmm_cache_on) return;
+
+        // Mark blocks that contain a call-clobbering op. A call's codegen uses
+        // raw SSE registers outside the cache machinery, so the registers are
+        // physically clobbered even though the call-site drop clears the
+        // mappings. Preserving a mapping across such a boundary would resurrect
+        // a stale register.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                if (isCallClobberingOp(blk.insts[ii].op)) {
+                    self.fp_block_has_call[bi] = true;
+                    break;
+                }
+            }
+        }
 
         // Pass 1: the f64 producers, and how often each one is defined.
         for (0..ir_fn.block_count) |bi| {
@@ -4304,13 +4527,52 @@ pub const IRCodegen = struct {
             const pv = self.param_target_vreg[pi];
             if (pv != 0 and pv < n_vregs) self.fp_escaped[pv] = true;
         }
+
+        // Pass 4: a cached f64 whose *last* read is a memory store can be stored
+        // straight out of its SSE register, provided no call sits between the
+        // definition and the store. fpPublish then skips the GPR write-through
+        // and the store emits one movq-to-memory instead of the round trip. The
+        // definition and the store need not be in the same block: a fall-through
+        // that carries no call leaves the SSE register physically untouched, and
+        // the block-boundary drop preserves the mapping for exactly these vregs
+        // whose store sits in the block being entered. Soundness: if the
+        // register is evicted before the store, fpCacheWriteBack writes the
+        // (escaped) vreg's home, so the store's GPR fallback reads a current
+        // value either way.
+        var last_blk: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var last_is_store: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                const is_store = inst.op == .deref_store or inst.op == .field_store;
+                const n_reads: usize = 2 + @as(usize, @min(inst.arg_count, inst.args.len));
+                for (0..n_reads) |k| {
+                    const v: u16 = switch (k) {
+                        0 => inst.src1,
+                        1 => inst.src2,
+                        else => inst.args[k - 2],
+                    };
+                    if (v == 0 or v >= n_vregs) continue;
+                    last_blk[v] = @intCast(bi);
+                    last_is_store[v] = is_store and k == 1; // k==1 is src2, the stored value
+                }
+            }
+        }
+        for (0..n_vregs) |v| {
+            if (!self.fp_vreg[v]) continue;
+            if (!last_is_store[v]) continue;
+            if (self.vreg_crosses_call[v]) continue;
+            if (self.vreg_fold_away[v]) continue;
+            if (self.vreg_abs_alias[v] != 0) continue;
+            self.fp_store_last_use[v] = true;
+            self.fp_store_block[v] = last_blk[v];
+        }
     }
 
     // ═══════════════════════════════════════════════════════════
     // Compilation entry point & _start + ABI epilogues
     // ═══════════════════════════════════════════════════════════
-
-
 
     pub fn compile(self: *IRCodegen) void {
         if (@as(usize, self.ir.fn_count) > self.fns.len) {
@@ -4352,6 +4614,39 @@ pub const IRCodegen = struct {
             }
         }
 
+        self.uses_exp_sum = false;
+        for (0..self.ir.fn_count) |scan_i| {
+            const scan_fn = &self.ir.fns[scan_i];
+            for (0..scan_fn.block_count) |scan_bi| {
+                const scan_b = &scan_fn.blocks[scan_bi];
+                for (0..scan_b.inst_count) |scan_ii| {
+                    if (scan_b.insts[scan_ii].op == .call_vec_exp_sum) {
+                        self.uses_exp_sum = true;
+                        break;
+                    }
+                }
+                if (self.uses_exp_sum) break;
+            }
+            if (self.uses_exp_sum) break;
+        }
+        if (self.uses_exp_sum) {
+            const aligned = (@as(usize, self.rodata_len) + 7) & ~@as(usize, 7);
+            while (@as(usize, self.rodata_len) < aligned) {
+                self.rodata[self.rodata_len] = 0;
+                self.rodata_len += 1;
+            }
+            self.exp_sum_consts_rodata_off = self.rodata_len;
+            const byte_count = EXP_SUM_CONSTANTS.len * @sizeOf(u64);
+            if (byte_count > self.rodata.len - @as(usize, self.rodata_len)) {
+                self.overflowed = true;
+            } else {
+                for (EXP_SUM_CONSTANTS) |value| {
+                    std.mem.writeInt(u64, self.rodata[@as(usize, self.rodata_len)..][0..8], value, .little);
+                    self.rodata_len += 8;
+                }
+            }
+        }
+
         // Does anything in the module actually pop a bit count? The guard below
         // costs one CPUID at process start, which is nothing next to the work a
         // program does, but there is no reason to charge it to binaries that
@@ -4372,6 +4667,21 @@ pub const IRCodegen = struct {
             if (self.uses_popcount) break;
         }
 
+        self.uses_simd_dispatch = false;
+        if (self.cpu_simd_dispatch) {
+            for (0..self.ir.fn_count) |scan_i| {
+                const scan_fn = &self.ir.fns[scan_i];
+                for (0..scan_fn.block_count) |scan_bi| {
+                    const scan_b = &scan_fn.blocks[scan_bi];
+                    for (0..scan_b.inst_count) |scan_ii| {
+                        const inst = scan_b.insts[scan_ii];
+                        if (inst.op == .call_vec_axpy or inst.op == .call_vec_exp_sum or (inst.op == .call_vec_dot and inst.imm == 1)) {
+                            self.uses_simd_dispatch = true;
+                        }
+                    }
+                }
+            }
+        }
         self.emitStartStub();
         self.text_user_start = self.code_len;
 
@@ -4468,7 +4778,137 @@ pub const IRCodegen = struct {
         self.relocs[j_ok].target_id = self.code_len;
     }
 
+    /// Detect AVX2, FMA3, and OS-managed YMM state once. The zero-initialized
+    /// flags remain false on unsupported CPUs/OSes; generated vector ops then
+    /// take an AVX-512F, AVX2-only, or SSE2 path as appropriate. XGETBV is
+    /// legal only after OSXSAVE.
+    fn emitAvx2Detection(self: *IRCodegen) void {
+        self.emit8(0x31);
+        self.emit8(0xC0); // xor eax,eax
+        self.emit8(0x0F);
+        self.emit8(0xA2); // cpuid, maximum leaf
+        self.emit8(0x83);
+        self.emit8(0xF8);
+        self.emit8(0x07); // cmp eax,7
+        const no_leaf = self.emitJccReloc(0x2, .code_offset, 0, 0);
+        self.emit8(0xB8);
+        self.emit32(1);
+        self.emit8(0x31);
+        self.emit8(0xC9); // xor ecx,ecx
+        self.emit8(0x0F);
+        self.emit8(0xA2);
+        self.emit8(0x81);
+        self.emit8(0xE1);
+        self.emit32((1 << 27) | (1 << 28));
+        self.emit8(0x81);
+        self.emit8(0xF9);
+        self.emit32((1 << 27) | (1 << 28));
+        const no_avx_os = self.emitJccReloc(0x5, .code_offset, 0, 0);
+        self.emit8(0x31);
+        self.emit8(0xC9); // xgetbv: xcr0
+        self.emit8(0x0F);
+        self.emit8(0x01);
+        self.emit8(0xD0);
+        self.emit8(0x83);
+        self.emit8(0xE0);
+        self.emit8(0x06);
+        self.emit8(0x83);
+        self.emit8(0xF8);
+        self.emit8(0x06);
+        const no_ymm = self.emitJccReloc(0x5, .code_offset, 0, 0);
+        self.emit8(0xB8);
+        self.emit32(7);
+        self.emit8(0x31);
+        self.emit8(0xC9);
+        self.emit8(0x0F);
+        self.emit8(0xA2);
+        self.emit8(0xF7);
+        self.emit8(0xC3);
+        self.emit32(1 << 5); // AVX2
+        const no_avx2 = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        self.emit8(0xC6);
+        self.emit8(0x04);
+        self.emit8(0x25);
+        self.emit32(@intCast(DATA_VADDR + 0xB8));
+        self.emit8(1); // AVX2 + OS-enabled YMM state
+
+        // FMA is an independent CPUID feature. The FMA flag is only set after
+        // AVX2 and OS YMM-state checks have already succeeded, so a guarded
+        // FMA instruction can never execute on an unsupported CPU or OS.
+        self.emit8(0xB8);
+        self.emit32(1);
+        self.emit8(0x31);
+        self.emit8(0xC9);
+        self.emit8(0x0F);
+        self.emit8(0xA2); // cpuid leaf 1
+        self.emit8(0xF7);
+        self.emit8(0xC1);
+        self.emit32(1 << 12); // FMA3: leaf 1 ECX bit 12
+        const no_fma = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        self.emit8(0xC6);
+        self.emit8(0x04);
+        self.emit8(0x25);
+        self.emit32(@intCast(DATA_VADDR + 0xB9));
+        self.emit8(1);
+
+        self.relocs[no_leaf].target_id = self.code_len;
+        self.relocs[no_avx_os].target_id = self.code_len;
+        self.relocs[no_ymm].target_id = self.code_len;
+        self.relocs[no_avx2].target_id = self.code_len;
+        self.relocs[no_fma].target_id = self.code_len;
+    }
+
+    /// Detect AVX-512F and OS-managed opmask/ZMM state once at startup.
+    /// The `AVX512F` flag is usable only when XCR0 enables XMM, YMM, opmask,
+    /// ZMM_hi256, and hi16_ZMM (bits 1, 2, 5, 6, and 7). Every ZMM instruction
+    /// is behind this fail-closed flag; CPUs and OSes without the full state
+    /// continue through AVX2 or SSE2.
+    fn emitAvx512Detection(self: *IRCodegen) void {
+        self.emitBytes(&[_]u8{ 0x31, 0xC0 }); // xor eax,eax
+        self.emitBytes(&[_]u8{ 0x0F, 0xA2 }); // cpuid, maximum leaf
+        self.emitBytes(&[_]u8{ 0x83, 0xF8, 0x07 }); // cmp eax,7
+        const no_leaf = self.emitJccReloc(0x2, .code_offset, 0, 0); // jb done
+
+        self.emitBytes(&[_]u8{ 0xB8, 1, 0, 0, 0 }); // mov eax,1
+        self.emitBytes(&[_]u8{ 0x31, 0xC9 }); // xor ecx,ecx
+        self.emitBytes(&[_]u8{ 0x0F, 0xA2 }); // cpuid, leaf 1
+        self.emitBytes(&[_]u8{ 0x81, 0xE1 });
+        self.emit32((1 << 27) | (1 << 28)); // and ecx, OSXSAVE | AVX
+        self.emitBytes(&[_]u8{ 0x81, 0xF9 });
+        self.emit32((1 << 27) | (1 << 28)); // cmp ecx, OSXSAVE | AVX
+        const no_avx_os = self.emitJccReloc(0x5, .code_offset, 0, 0); // jnz done
+
+        self.emitBytes(&[_]u8{ 0x31, 0xC9 }); // xor ecx,ecx
+        self.emitBytes(&[_]u8{ 0x0F, 0x01, 0xD0 }); // xgetbv: xcr0
+        self.emitBytes(&[_]u8{ 0x25 });
+        self.emit32(0xE6); // and eax, XMM | YMM | opmask | ZMM_hi256 | hi16_ZMM
+        self.emitBytes(&[_]u8{ 0x3D });
+        self.emit32(0xE6); // cmp eax, all required state bits
+        const no_zmm_state = self.emitJccReloc(0x5, .code_offset, 0, 0); // jnz done
+
+        self.emitBytes(&[_]u8{ 0xB8, 7, 0, 0, 0 }); // mov eax,7
+        self.emitBytes(&[_]u8{ 0x31, 0xC9 }); // xor ecx,ecx
+        self.emitBytes(&[_]u8{ 0x0F, 0xA2 }); // cpuid, leaf 7 subleaf 0
+        self.emitBytes(&[_]u8{ 0xF7, 0xC3 });
+        self.emit32(1 << 16); // test ebx, AVX512F
+        const no_avx512f = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz done
+
+        self.emitBytes(&[_]u8{ 0xC6, 0x04, 0x25 });
+        self.emit32(@intCast(DATA_VADDR + 0xBA));
+        self.emit8(1); // AVX512F + OS-enabled opmask/ZMM state
+
+        const done = self.code_len;
+        self.relocs[no_leaf].target_id = done;
+        self.relocs[no_avx_os].target_id = done;
+        self.relocs[no_zmm_state].target_id = done;
+        self.relocs[no_avx512f].target_id = done;
+    }
+
     fn emitStartStub(self: *IRCodegen) void {
+        if (self.uses_simd_dispatch) {
+            self.emitAvx2Detection();
+            self.emitAvx512Detection();
+        }
         // CPUID clobbers eax/ecx/edx, and nothing has been computed yet, so the
         // guard goes first; the argc load below re-establishes rax.
         if (self.cpu_popcnt and self.uses_popcount) self.emitCpuFeatureGuard();
@@ -5257,7 +5697,25 @@ pub const IRCodegen = struct {
             // chains and the repeated literal factors that pay off are all
             // inside one block - and it is what makes a constant loaded in a
             // conditional block unreadable as though it were loaded everywhere.
-            self.fpCacheDropAll();
+            // The block being entered and the block emitted immediately before
+            // it are passed so a vreg whose last use is a store in this block
+            // keeps its SSE mapping when the definition block is the immediately
+            // preceding block in emission order (a fall-through): no call sits
+            // in between, so the register physically still holds the value. Any
+            // other predecessor path drops the mapping at its own boundary, so
+            // preserving here would resurrect a stale register.
+            const prev_emit_bi: u16 = if (ord_i > 0) emit_order[ord_i - 1] else 0xFFFF;
+            // An unreachable block (a lone `unreachable_trap`) never executes,
+            // so its trap instruction does not physically clobber the SSE file.
+            // Skipping the drop here lets a fp_store_last_use mapping survive
+            // across the dead block to its store in the next live block, which
+            // is what the preservation logic above already assumes.
+            const blk_entry = &ir_fn.blocks[bi];
+            const entry_unreachable = blk_entry.inst_count == 0 or
+                (blk_entry.inst_count == 1 and blk_entry.insts[0].op == .unreachable_trap);
+            if (!entry_unreachable) {
+                self.fpCacheDropAll(prev_emit_bi, bi, false);
+            }
             // A block of the pinned loop is the one place the cache does not
             // start empty: its literal factors were loaded in the tail of
             // whichever block jumped in, or came round the back edge.
@@ -5274,7 +5732,7 @@ pub const IRCodegen = struct {
                 // and the allocator was told to skip it.
                 if (inst.dest > 0 and inst.dest < MAX_VREGS and self.vreg_fold_away[inst.dest]) {
                     switch (inst.op) {
-                        .call_ptr_add, .shl, .mul => {
+                        .add, .call_ptr_add, .shl, .mul => {
                             ii += 1;
                             continue;
                         },
@@ -5504,7 +5962,7 @@ pub const IRCodegen = struct {
                         // reads the position from cur_inst_pos, which the loop
                         // only assigns further down, just before compileIRInst.
                         self.cur_inst_pos = cur_pos;
-                                        self.compileFusedFcmpBranch(inst, next_inst, @intCast(bi), fi);
+                        self.compileFusedFcmpBranch(inst, next_inst, @intCast(bi), fi);
                         ii += 2;
                         continue;
                     }
@@ -5788,7 +6246,7 @@ pub const IRCodegen = struct {
                 }
 
                 self.cur_inst_pos = cur_pos;
-                        self.compileIRInst(inst, @intCast(bi), fi);
+                self.compileIRInst(inst, @intCast(bi), fi);
                 if (self.overflowed) return;
                 ii += 1;
             }
@@ -5797,7 +6255,7 @@ pub const IRCodegen = struct {
         // Emit out-of-line 64-bit division fallbacks so fast 32-bit division has zero taken jumps
         // Out-of-line region, same as the cold trap bodies: no inherited state.
         self.fp_pin_active = false;
-        self.fpCacheDropAll();
+        self.fpCacheDropAll(0xFFFF, 0xFFFF, true);
         for (self.deferred_div64[0..self.deferred_div64_count]) |dd| {
             self.relocs[dd.j_div64].target_id = self.code_len;
             if (!(dd.known_c and dd.known_imm != -1)) {
@@ -6128,6 +6586,480 @@ pub const IRCodegen = struct {
         return self.findFn(callee_name);
     }
 
+    /// Emit a YMM reduction for dot IR that explicitly permits reassociation.
+    /// Two independent accumulators process eight values per iteration; the
+    /// caller selects this only after AVX2 and OS-managed YMM state are proven.
+    /// Exact-order automatic dot loops deliberately use the sequential helper.
+    fn emitVecDotAvxLoop(self: *IRCodegen, fi: u32, use_fma: bool) u32 {
+        self.emit8(0xC5);
+        self.emit8(0xFD);
+        self.emit8(0x57);
+        self.emit8(0xC0); // vxorpd ymm0,ymm0,ymm0
+        self.emit8(0xC5);
+        self.emit8(0xF5);
+        self.emit8(0x57);
+        self.emit8(0xC9); // vxorpd ymm1,ymm1,ymm1
+        const loop = self.code_len;
+        self.emit8(0x48);
+        self.emit8(0x83);
+        self.emit8(0xF9);
+        self.emit8(0x08); // cmp rcx,8
+        const tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+        self.emit8(0xC5);
+        self.emit8(0xFD);
+        self.emit8(0x10);
+        self.emit8(0x17); // vmovupd ymm2,[rdi]
+        self.emit8(0xC5);
+        self.emit8(0xFD);
+        self.emit8(0x10);
+        self.emit8(0x5F);
+        self.emit8(0x20); // vmovupd ymm3,[rdi+32]
+        if (use_fma) {
+            self.emit8(0xC4);
+            self.emit8(0xE2);
+            self.emit8(0xED);
+            self.emit8(0xB8);
+            self.emit8(0x06); // vfmadd231pd ymm0,ymm2,[rsi]
+            self.emit8(0xC4);
+            self.emit8(0xE2);
+            self.emit8(0xE5);
+            self.emit8(0xB8);
+            self.emit8(0x4E);
+            self.emit8(0x20); // vfmadd231pd ymm1,ymm3,[rsi+32]
+        } else {
+            self.emit8(0xC5);
+            self.emit8(0xED);
+            self.emit8(0x59);
+            self.emit8(0x16); // vmulpd ymm2,ymm2,[rsi]
+            self.emit8(0xC5);
+            self.emit8(0xFD);
+            self.emit8(0x58);
+            self.emit8(0xC2); // vaddpd ymm0,ymm0,ymm2
+            self.emit8(0xC5);
+            self.emit8(0xE5);
+            self.emit8(0x59);
+            self.emit8(0x5E);
+            self.emit8(0x20); // vmulpd ymm3,ymm3,[rsi+32]
+            self.emit8(0xC5);
+            self.emit8(0xF5);
+            self.emit8(0x58);
+            self.emit8(0xCB); // vaddpd ymm1,ymm1,ymm3
+        }
+        self.emit8(0x48);
+        self.emit8(0x83);
+        self.emit8(0xC7);
+        self.emit8(0x40); // add rdi,64
+        self.emit8(0x48);
+        self.emit8(0x83);
+        self.emit8(0xC6);
+        self.emit8(0x40); // add rsi,64
+        self.emit8(0x48);
+        self.emit8(0x83);
+        self.emit8(0xE9);
+        self.emit8(0x08); // sub rcx,8
+        _ = self.emitJmpReloc(.code_offset, loop, fi);
+        self.relocs[tail].target_id = self.code_len;
+        self.emit8(0xC5);
+        self.emit8(0xFD);
+        self.emit8(0x58);
+        self.emit8(0xC1); // vaddpd ymm0,ymm0,ymm1
+        self.emit8(0xC4);
+        self.emit8(0xE3);
+        self.emit8(0x7D);
+        self.emit8(0x19);
+        self.emit8(0xC1);
+        self.emit8(0x01); // vextractf128 xmm1,ymm0,1
+        self.emit8(0xC5);
+        self.emit8(0xF9);
+        self.emit8(0x58);
+        self.emit8(0xC1); // vaddpd xmm0,xmm0,xmm1
+        self.emit8(0xC5);
+        self.emit8(0xF9);
+        self.emit8(0x7C);
+        self.emit8(0xC0); // vhaddpd xmm0,xmm0,xmm0
+        self.emit8(0xC5);
+        self.emit8(0xF8);
+        self.emit8(0x77); // vzeroupper
+        return self.emitJmpReloc(.code_offset, 0, fi);
+    }
+
+    /// Emit exact, elementwise f64 addition for the native auto-vectorizer.
+    /// The complete spans are checked first. Forward overlap is kept scalar so
+    /// each lane observes the same earlier writes as the source loop.
+    fn emitVecAdd(self: *IRCodegen, inst: IRInst, fi: u32) void {
+        if (inst.arg_count != 4) {
+            self.invalid_reference = true;
+            return;
+        }
+        self.emitRegArgsLoad(&inst.args, 4); // rdi=dst, rsi=a, rdx=b, rcx=n
+        self.emitBytes(&[_]u8{ 0x48, 0x85, 0xC9 }); // test rcx,rcx
+        const no_elements = self.emitJccReloc(0xE, .code_offset, 0, fi); // jle -> zero result
+        self.mov64imm(0, 0x0FFF_FFFF_FFFF_FFFF);
+        self.emitBytes(&[_]u8{ 0x48, 0x39, 0xC1 }); // cmp rcx,rax
+        const span_ok = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
+        self.emitBytes(&[_]u8{ 0x0F, 0x0B }); // ud2: n*8 cannot be represented
+        self.relocs[span_ok].target_id = self.code_len;
+        inline for (0..3) |ai| {
+            self.loadVregToReg(inst.args[3], 1);
+            self.emitBytes(&[_]u8{ 0x48, 0xC1, 0xE1, 0x03 }); // shl rcx,3
+            self.loadVregToReg(inst.args[ai], 0);
+            self.emitCheckPtrSpanCachedRegs(0, 1);
+        }
+        self.emitRegArgsLoad(&inst.args, 4);
+        // byte_count = n*8. If dst begins inside a source span at a higher
+        // address, scalar forward order is observable and must be retained.
+        self.movRegReg(8, 1);
+        self.emitBytes(&[_]u8{ 0x49, 0xC1, 0xE0, 0x03 }); // shl r8,3
+        var overlap_fallbacks: [2]?u32 = .{ null, null };
+        self.emitBytes(&[_]u8{ 0x48, 0x39, 0xF7 }); // cmp rdi,rsi
+        const dst_before_a = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe next source
+        self.movRegReg(0, 7);
+        self.emitBytes(&[_]u8{ 0x48, 0x29, 0xF0 }); // sub rax,rsi
+        self.emitBytes(&[_]u8{ 0x4C, 0x39, 0xC0 }); // cmp rax,r8
+        overlap_fallbacks[0] = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+        self.relocs[dst_before_a].target_id = self.code_len;
+        self.emitBytes(&[_]u8{ 0x48, 0x39, 0xD7 }); // cmp rdi,rdx
+        const dst_before_b = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe vector
+        self.movRegReg(0, 7);
+        self.emitBytes(&[_]u8{ 0x48, 0x29, 0xD0 }); // sub rax,rdx
+        self.emitBytes(&[_]u8{ 0x4C, 0x39, 0xC0 }); // cmp rax,r8
+        overlap_fallbacks[1] = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+        self.relocs[dst_before_b].target_id = self.code_len;
+
+        if (self.cpu_simd_dispatch) {
+            // The shared CPU probe enables this only when AVX2 and OS YMM state
+            // are both available; SSE2 below remains the portable x86-64 path.
+            self.emitBytes(&[_]u8{ 0x80, 0x3C, 0x25 });
+            self.emit32(@intCast(DATA_VADDR + 0xB8));
+            self.emit8(0); // cmp byte [avx2_state], 0
+            const no_avx2 = self.emitJccReloc(0x4, .code_offset, 0, fi); // jz SSE2
+            const avx_loop = self.code_len;
+            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x08 }); // cmp rcx,8
+            const avx_tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb vzeroupper
+            self.emitBytes(&[_]u8{ 0xC5, 0xFD, 0x10, 0x06 }); // vmovupd ymm0,[rsi]
+            self.emitBytes(&[_]u8{ 0xC5, 0xFD, 0x58, 0x02 }); // vaddpd ymm0,ymm0,[rdx]
+            self.emitBytes(&[_]u8{ 0xC5, 0xFD, 0x11, 0x07 }); // vmovupd [rdi],ymm0
+            self.emitBytes(&[_]u8{ 0xC5, 0xFD, 0x10, 0x4E, 0x20 }); // vmovupd ymm1,[rsi+32]
+            self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x58, 0x4A, 0x20 }); // vaddpd ymm1,ymm1,[rdx+32]
+            self.emitBytes(&[_]u8{ 0xC5, 0xFD, 0x11, 0x4F, 0x20 }); // vmovupd [rdi+32],ymm1
+            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC7, 0x40 }); // add rdi,64
+            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC6, 0x40 }); // add rsi,64
+            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC2, 0x40 }); // add rdx,64
+            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xE9, 0x08 }); // sub rcx,8
+            _ = self.emitJmpReloc(.code_offset, avx_loop, fi);
+            self.relocs[avx_tail].target_id = self.code_len;
+            self.emitBytes(&[_]u8{ 0xC5, 0xF8, 0x77 }); // vzeroupper
+            const avx_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
+            const sse_entry = self.code_len;
+            self.relocs[no_avx2].target_id = sse_entry;
+            self.relocs[avx_to_sse].target_id = sse_entry;
+        }
+
+        const sse_loop = self.code_len;
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x02 }); // cmp rcx,2
+        const sse_tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+        self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x10, 0x06 }); // movupd xmm0,[rsi]
+        self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x58, 0x02 }); // addpd xmm0,[rdx]
+        self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x11, 0x07 }); // movupd [rdi],xmm0
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC7, 0x10 }); // add rdi,16
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC6, 0x10 }); // add rsi,16
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC2, 0x10 }); // add rdx,16
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xE9, 0x02 }); // sub rcx,2
+        _ = self.emitJmpReloc(.code_offset, sse_loop, fi);
+
+        const scalar_loop = self.code_len;
+        self.relocs[sse_tail].target_id = scalar_loop;
+        for (overlap_fallbacks) |reloc| {
+            if (reloc) |j| self.relocs[j].target_id = scalar_loop;
+        }
+        self.emitBytes(&[_]u8{ 0x48, 0x85, 0xC9 }); // test rcx,rcx
+        const scalar_empty = self.emitJccReloc(0x4, .code_offset, 0, fi); // jz done
+        self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x10, 0x06 }); // movsd xmm0,[rsi]
+        self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x58, 0x02 }); // addsd xmm0,[rdx]
+        self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x11, 0x07 }); // movsd [rdi],xmm0
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC7, 0x08 }); // add rdi,8
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC6, 0x08 }); // add rsi,8
+        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC2, 0x08 }); // add rdx,8
+        self.emitBytes(&[_]u8{ 0x48, 0xFF, 0xC9 }); // dec rcx
+        _ = self.emitJmpReloc(.code_offset, scalar_loop, fi);
+        const done = self.code_len;
+        self.relocs[no_elements].target_id = done;
+        self.relocs[scalar_empty].target_id = done;
+        self.xorReg(0, 0);
+        if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+    }
+
+    /// Emit the compiler-generated Noema shifted-exp/store/source-order-sum
+    /// operation. AVX2 and AVX-512 lanes use the same range reduction and
+    /// Horner steps as nv3_exp; each lane is then added to the scalar
+    /// accumulator in source order so the helper remains bit-identical to its
+    /// original loop.
+    fn emitVecExpSum(self: *IRCodegen, inst: IRInst, fi: u32) void {
+        if (inst.arg_count != 4) {
+            self.invalid_reference = true;
+            return;
+        }
+        const exp_fi = self.resolveCallTarget(inst) orelse {
+            self.invalid_reference = true;
+            return;
+        };
+
+        // A non-positive trip count has no accesses and returns the zero seed.
+        self.emitRegArgsLoad(&inst.args, 4); // rdi=src, rsi=dst, rdx=shift bits, rcx=n
+        self.emitBytes(&[_]u8{ 0x48, 0x85, 0xC9 }); // test rcx,rcx
+        const no_elements = self.emitJccReloc(0xE, .code_offset, 0, fi); // jle
+
+        // n*8 must fit in a positive signed byte span before either full-span
+        // check is called. The vectorizer's dispatch uses the stricter 2^59 cap.
+        self.mov64imm(0, 0x0FFF_FFFF_FFFF_FFFF);
+        self.emitBytes(&[_]u8{ 0x48, 0x39, 0xC1 }); // cmp rcx,rax
+        const span_ok = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
+        self.emitBytes(&[_]u8{ 0x0F, 0x0B }); // ud2
+        self.relocs[span_ok].target_id = self.code_len;
+        self.emitBytes(&[_]u8{ 0x48, 0xC1, 0xE1, 0x03 }); // shl rcx,3
+        self.loadVregToReg(inst.args[0], 0);
+        self.emitCheckPtrSpanCachedRegs(0, 1);
+        self.loadVregToReg(inst.args[1], 0);
+        self.emitCheckPtrSpanCachedRegs(0, 1);
+        self.emitRegArgsLoad(&inst.args, 4);
+
+        // Preserve every callee-saved register used below. The extra r10 push
+        // keeps rsp 16-byte aligned for the scalar nv3_exp call.
+        self.pushReg(3);
+        self.pushReg(12);
+        self.pushReg(13);
+        self.pushReg(14);
+        self.pushReg(15);
+        self.pushReg(10);
+        self.movRegReg(12, 7); // r12=src
+        self.movRegReg(13, 6); // r13=dst
+        self.movRegReg(14, 1); // r14=n
+        self.movRegReg(15, 2); // r15=shift bits
+        self.xorReg(3, 3); // rbx=running sum bits
+
+        var no_avx512: ?u32 = null;
+        var short_avx512: ?u32 = null;
+        var avx512_overlap_scalar: ?u32 = null;
+        var avx512_to_scalar: ?u32 = null;
+        if (self.cpu_simd_dispatch) {
+            // AVX-512F handles eight exponentials per iteration. Keep short
+            // tails on the established AVX2 path; the XCR0/CPUID flag is set
+            // only when the OS saves the complete opmask and ZMM state.
+            self.emitBytes(&[_]u8{ 0x80, 0x3C, 0x25 });
+            self.emit32(@intCast(DATA_VADDR + 0xBA));
+            self.emit8(0);
+            no_avx512 = self.emitJccReloc(0x4, .code_offset, 0, fi); // jz AVX2
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xFE, 0x10 }); // cmp r14,16
+            short_avx512 = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb AVX2
+
+            // Match the scalar forward-update order for overlapping ranges.
+            self.emitBytes(&[_]u8{ 0x4D, 0x39, 0xE5 }); // cmp r13,r12
+            const avx512_ordered = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe vector
+            self.emitBytes(&[_]u8{ 0x4C, 0x89, 0xE8 }); // mov rax,r13
+            self.emitBytes(&[_]u8{ 0x4C, 0x29, 0xE0 }); // sub rax,r12
+            self.emitBytes(&[_]u8{ 0x4C, 0x89, 0xF2 }); // mov rdx,r14
+            self.emitBytes(&[_]u8{ 0x48, 0xC1, 0xE2, 0x03 }); // shl rdx,3
+            self.emitBytes(&[_]u8{ 0x48, 0x39, 0xD0 }); // cmp rax,rdx
+            avx512_overlap_scalar = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+            self.relocs[avx512_ordered].target_id = self.code_len;
+
+            self.movqGprToXmm(0, 15);
+            self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xC0 }); // vbroadcastsd zmm0,xmm0
+            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x57, 0xFF }); // xorpd xmm7,xmm7 (ordered scalar sum)
+            self.leaRipRodataOffset(11, self.exp_sum_consts_rodata_off);
+
+            const avx512_loop = self.code_len;
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xFE, 0x08 }); // cmp r14,8
+            const avx512_tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb tail
+            self.emitBytes(&[_]u8{ 0x62, 0xD1, 0xFD, 0x48, 0x10, 0x0C, 0x24 }); // vmovupd zmm1,[r12]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x5C, 0xC8 }); // vsubpd zmm1,zmm1,zmm0
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x73, 0x01 }); // vbroadcastsd zmm6,[r11+8]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0xC2, 0xCE, 0x12 }); // vcmple_oqpd k1,zmm1,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x73, 0x02 }); // vbroadcastsd zmm6,[r11+16]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0xC2, 0xD6, 0x1D }); // vcmpge_oqpd k2,zmm1,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x33 }); // vbroadcastsd zmm6,[r11]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x5E, 0xD6 }); // vdivpd zmm2,zmm1,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0xE6, 0xDA }); // vcvttpd2dq ymm3,zmm2
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0x7E, 0x48, 0xE6, 0xD3 }); // vcvtdq2pd zmm2,ymm3
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xED, 0x48, 0x59, 0xD6 }); // vmulpd zmm2,zmm2,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x5C, 0xCA }); // vsubpd zmm1,zmm1,zmm2
+            self.emitBytes(&[_]u8{ 0x62, 0xF2, 0x7D, 0x48, 0x25, 0xE3 }); // vpmovsxdq zmm4,ymm3
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x59, 0x6B, 0x10 }); // vpbroadcastq zmm5,[r11+128]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xDD, 0x48, 0xD4, 0xE5 }); // vpaddq zmm4,zmm4,zmm5
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xDD, 0x48, 0x73, 0xF4, 0x34 }); // vpsllq zmm4,zmm4,52
+
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x6B, 0x03 }); // vbroadcastsd zmm5,[r11+24]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x59, 0xE9 }); // vmulpd zmm5,zmm5,zmm1
+            var avx512_coeff_off: u8 = 4;
+            while (avx512_coeff_off <= 15) : (avx512_coeff_off += 1) {
+                self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x73, avx512_coeff_off }); // vbroadcastsd zmm6,[r11+8*off]
+                self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x58, 0xEE }); // vaddpd zmm5,zmm5,zmm6
+                self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x59, 0xE9 }); // vmulpd zmm5,zmm5,zmm1
+            }
+            // Keep the same two explicit one coefficients and Horner order as nv3_exp.
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x73, 0x11 }); // vbroadcastsd zmm6,[r11+136]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x58, 0xEE }); // vaddpd zmm5,zmm5,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x59, 0xE9 }); // vmulpd zmm5,zmm5,zmm1
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x73, 0x11 }); // vbroadcastsd zmm6,[r11+136]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x58, 0xEE }); // vaddpd zmm5,zmm5,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xD5, 0x48, 0x59, 0xEC }); // vmulpd zmm5,zmm5,zmm4
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0x4D, 0x48, 0xEF, 0xF6 }); // vpxord zmm6,zmm6,zmm6
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x49, 0x28, 0xEE }); // vmovapd zmm5{k1},zmm6 (low clamp)
+            self.emitBytes(&[_]u8{ 0x62, 0xD2, 0xFD, 0x48, 0x19, 0x73, 0x12 }); // vbroadcastsd zmm6,[r11+144]
+            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x4A, 0x28, 0xEE }); // vmovapd zmm5{k2},zmm6 (high clamp)
+            self.emitBytes(&[_]u8{ 0x62, 0xD1, 0xFD, 0x48, 0x11, 0x6D, 0x00 }); // vmovupd [r13],zmm5
+
+            // Add all eight exponentials to the scalar accumulator in source order.
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFD }); // vaddsd xmm7,xmm7,xmm5 (lane 0)
+            self.emitBytes(&[_]u8{ 0xC5, 0xD1, 0x15, 0xF5 }); // vunpckhpd xmm6,xmm5,xmm5 (lane 1)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 1
+            self.emitBytes(&[_]u8{ 0xC4, 0xE3, 0x7D, 0x19, 0xEE, 0x01 }); // vextractf128 xmm6,ymm5,1 (lane 2)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 2
+            self.emitBytes(&[_]u8{ 0xC5, 0xC9, 0x15, 0xF6 }); // vunpckhpd xmm6,xmm6,xmm6 (lane 3)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 3
+            self.emitBytes(&[_]u8{ 0x62, 0xF3, 0xFD, 0x48, 0x1B, 0xEE, 0x01 }); // vextractf64x4 ymm6,zmm5,1 (lanes 4..7)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 4
+            self.emitBytes(&[_]u8{ 0xC5, 0xC9, 0x15, 0xF6 }); // vunpckhpd xmm6,xmm6,xmm6 (lane 5)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 5
+            self.emitBytes(&[_]u8{ 0xC4, 0xE3, 0x7D, 0x19, 0xF6, 0x01 }); // vextractf128 xmm6,ymm6,1 (lane 6)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 6
+            self.emitBytes(&[_]u8{ 0xC5, 0xC9, 0x15, 0xF6 }); // vunpckhpd xmm6,xmm6,xmm6 (lane 7)
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd lane 7
+
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xC4, 0x40 }); // add r12,64
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xC5, 0x40 }); // add r13,64
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xEE, 0x08 }); // sub r14,8
+            _ = self.emitJmpReloc(.code_offset, avx512_loop, fi);
+            self.relocs[avx512_tail].target_id = self.code_len;
+            self.movqXmmToGpr(3, 7); // preserve the source-order sum for the scalar tail
+            self.emitBytes(&[_]u8{ 0xC5, 0xF8, 0x77 }); // vzeroupper
+            avx512_to_scalar = self.emitJmpReloc(.code_offset, 0, fi);
+        }
+
+        var no_avx: ?u32 = null;
+        var overlap_scalar: ?u32 = null;
+        if (self.cpu_simd_dispatch) {
+            const avx2_path = self.code_len;
+            if (no_avx512) |reloc| self.relocs[reloc].target_id = avx2_path;
+            if (short_avx512) |reloc| self.relocs[reloc].target_id = avx2_path;
+            self.emitBytes(&[_]u8{ 0x80, 0x3C, 0x25 });
+            self.emit32(@intCast(DATA_VADDR + 0xB8));
+            self.emit8(0);
+            no_avx = self.emitJccReloc(0x4, .code_offset, 0, fi); // jz scalar
+
+            // If dst starts inside the unread suffix of src, retain forward
+            // scalar order. In-place and dst-before-src are safe to vectorize.
+            self.emitBytes(&[_]u8{ 0x4D, 0x39, 0xE5 }); // cmp r13,r12
+            const ordered = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe vector
+            self.emitBytes(&[_]u8{ 0x4C, 0x89, 0xE8 }); // mov rax,r13
+            self.emitBytes(&[_]u8{ 0x4C, 0x29, 0xE0 }); // sub rax,r12
+            self.emitBytes(&[_]u8{ 0x4C, 0x89, 0xF2 }); // mov rdx,r14
+            self.emitBytes(&[_]u8{ 0x48, 0xC1, 0xE2, 0x03 }); // shl rdx,3
+            self.emitBytes(&[_]u8{ 0x48, 0x39, 0xD0 }); // cmp rax,rdx
+            overlap_scalar = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+            self.relocs[ordered].target_id = self.code_len;
+
+            self.movqGprToXmm(0, 15);
+            self.emitBytes(&[_]u8{ 0xC4, 0xE2, 0x7D, 0x19, 0xC0 }); // vbroadcastsd ymm0,xmm0
+            self.emitBytes(&[_]u8{ 0xC5, 0xC1, 0x57, 0xFF }); // vxorpd xmm7,xmm7,xmm7
+            self.leaRipRodataOffset(11, self.exp_sum_consts_rodata_off);
+
+            const vector_loop = self.code_len;
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xFE, 0x04 }); // cmp r14,4
+            const vector_done = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb
+            self.emitBytes(&[_]u8{ 0xC4, 0xC1, 0x7D, 0x10, 0x0C, 0x24 }); // vmovupd ymm1,[r12]
+            self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x5C, 0xC8 }); // vsubpd ymm1,ymm1,ymm0
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0x73, 0x08 }); // vbroadcastsd ymm6,[r11+8]
+            self.emitBytes(&[_]u8{ 0xC5, 0x75, 0xC2, 0xC6, 0x12 }); // vcmple_oqpd ymm8,ymm1,ymm6
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0x73, 0x10 }); // vbroadcastsd ymm6,[r11+16]
+            self.emitBytes(&[_]u8{ 0xC5, 0x75, 0xC2, 0xCE, 0x1D }); // vcmpge_oqpd ymm9,ymm1,ymm6
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0x33 }); // vbroadcastsd ymm6,[r11]
+            self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x5E, 0xD6 }); // vdivpd ymm2,ymm1,ymm6
+            self.emitBytes(&[_]u8{ 0xC5, 0xFD, 0xE6, 0xDA }); // vcvttpd2dq xmm3,ymm2
+            self.emitBytes(&[_]u8{ 0xC5, 0xFE, 0xE6, 0xD3 }); // vcvtdq2pd ymm2,xmm3
+            self.emitBytes(&[_]u8{ 0xC5, 0xED, 0x59, 0xD6 }); // vmulpd ymm2,ymm2,ymm6
+            self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x5C, 0xCA }); // vsubpd ymm1,ymm1,ymm2
+            self.emitBytes(&[_]u8{ 0xC4, 0xE2, 0x7D, 0x25, 0xE3 }); // vpmovsxdq ymm4,xmm3
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x59, 0xAB, 0x80, 0x00, 0x00, 0x00 }); // vpbroadcastq ymm5,[r11+128]
+            self.emitBytes(&[_]u8{ 0xC5, 0xDD, 0xD4, 0xE5 }); // vpaddq ymm4,ymm4,ymm5
+            self.emitBytes(&[_]u8{ 0xC5, 0xDD, 0x73, 0xF4, 0x34 }); // vpsllq ymm4,ymm4,52
+
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0x6B, 0x18 }); // vbroadcastsd ymm5,[r11+24]
+            self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x59, 0xE9 }); // vmulpd ymm5,ymm5,ymm1
+            var coeff_off: u8 = 32;
+            while (coeff_off <= 120) : (coeff_off += 8) {
+                self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0x73, coeff_off }); // vbroadcastsd ymm6,[r11+off]
+                self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x58, 0xEE }); // vaddpd ymm5,ymm5,ymm6
+                self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x59, 0xE9 }); // vmulpd ymm5,ymm5,ymm1
+            }
+            // nv3_exp ends its Horner polynomial with p = 1 + r*p, then
+            // sum = 1 + r*p. The two explicit one coefficients are both needed.
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0xB3, 0x88, 0x00, 0x00, 0x00 }); // vbroadcastsd ymm6,[r11+136]
+            self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x58, 0xEE }); // vaddpd ymm5,ymm5,ymm6
+            self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x59, 0xE9 }); // vmulpd ymm5,ymm5,ymm1
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0xB3, 0x88, 0x00, 0x00, 0x00 }); // vbroadcastsd ymm6,[r11+136]
+            self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x58, 0xEE }); // vaddpd ymm5,ymm5,ymm6
+            self.emitBytes(&[_]u8{ 0xC5, 0xD5, 0x59, 0xEC }); // vmulpd ymm5,ymm5,ymm4
+            self.emitBytes(&[_]u8{ 0xC5, 0xBD, 0x55, 0xED }); // vandnpd ymm5,ymm8,ymm5
+            self.emitBytes(&[_]u8{ 0xC4, 0xC2, 0x7D, 0x19, 0xB3, 0x90, 0x00, 0x00, 0x00 }); // vbroadcastsd ymm6,[r11+144]
+            self.emitBytes(&[_]u8{ 0xC4, 0xE3, 0x55, 0x4B, 0xEE, 0x90 }); // vblendvpd ymm5,ymm5,ymm6,ymm9
+            self.emitBytes(&[_]u8{ 0xC4, 0xC1, 0x7D, 0x11, 0x6D, 0x00 }); // vmovupd [r13],ymm5
+
+            // Accumulate one lane at a time, in the exact order used by the
+            // source loop; a horizontal reduction would alter sum_exp bits.
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFD }); // vaddsd xmm7,xmm7,xmm5
+            self.emitBytes(&[_]u8{ 0xC5, 0xD1, 0x15, 0xF5 }); // vunpckhpd xmm6,xmm5,xmm5
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd xmm7,xmm7,xmm6
+            self.emitBytes(&[_]u8{ 0xC4, 0xE3, 0x7D, 0x19, 0xEE, 0x01 }); // vextractf128 xmm6,ymm5,1
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd xmm7,xmm7,xmm6
+            self.emitBytes(&[_]u8{ 0xC5, 0xC9, 0x15, 0xF6 }); // vunpckhpd xmm6,xmm6,xmm6
+            self.emitBytes(&[_]u8{ 0xC5, 0xC3, 0x58, 0xFE }); // vaddsd xmm7,xmm7,xmm6
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xC4, 0x20 }); // add r12,32
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xC5, 0x20 }); // add r13,32
+            self.emitBytes(&[_]u8{ 0x49, 0x83, 0xEE, 0x04 }); // sub r14,4
+            _ = self.emitJmpReloc(.code_offset, vector_loop, fi);
+            self.relocs[vector_done].target_id = self.code_len;
+            self.movqXmmToGpr(3, 7); // rbx=sum bits
+            self.emitBytes(&[_]u8{ 0xC5, 0xF8, 0x77 }); // vzeroupper
+        }
+
+        const scalar_loop = self.code_len;
+        if (no_avx) |reloc| self.relocs[reloc].target_id = scalar_loop;
+        if (overlap_scalar) |reloc| self.relocs[reloc].target_id = scalar_loop;
+        if (avx512_overlap_scalar) |reloc| self.relocs[reloc].target_id = scalar_loop;
+        if (avx512_to_scalar) |reloc| self.relocs[reloc].target_id = scalar_loop;
+        self.emitBytes(&[_]u8{ 0x4D, 0x85, 0xF6 }); // test r14,r14
+        const scalar_done = self.emitJccReloc(0xE, .code_offset, 0, fi); // jle
+        self.emitBytes(&[_]u8{ 0xF2, 0x41, 0x0F, 0x10, 0x04, 0x24 }); // movsd xmm0,[r12]
+        self.movRegReg(0, 15);
+        self.movqGprToXmm(1, 0);
+        self.sse2ArithXmm(.fsub, 0, 1); // xmm0=src[i]-shift
+        self.movqXmmToGpr(7, 0); // rdi=nv3_exp argument bits
+        self.emitCallReloc(.fn_call, exp_fi);
+        self.emitMemStoreDisp(13, 0, 0); // dst[i]=exp result bits in rax
+        self.movqGprToXmm(1, 0);
+        self.movqGprToXmm(0, 3);
+        self.sse2ArithXmm(.fadd, 0, 1);
+        self.movqXmmToGpr(3, 0); // rbx += e
+        self.emitBytes(&[_]u8{ 0x49, 0x83, 0xC4, 0x08 }); // add r12,8
+        self.emitBytes(&[_]u8{ 0x49, 0x83, 0xC5, 0x08 }); // add r13,8
+        self.emitBytes(&[_]u8{ 0x49, 0xFF, 0xCE }); // dec r14
+        _ = self.emitJmpReloc(.code_offset, scalar_loop, fi);
+        self.relocs[scalar_done].target_id = self.code_len;
+        self.movRegReg(0, 3); // rax=sum bits
+        self.popReg(10);
+        self.popReg(15);
+        self.popReg(14);
+        self.popReg(13);
+        self.popReg(12);
+        self.popReg(3);
+        const result_ready = self.emitJmpReloc(.code_offset, 0, fi);
+        self.relocs[no_elements].target_id = self.code_len;
+        self.xorReg(0, 0);
+        self.relocs[result_ready].target_id = self.code_len;
+        if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+    }
+
     // ═══════════════════════════════════════════════════════════
     // IR instruction selection
     // ═══════════════════════════════════════════════════════════
@@ -6138,7 +7070,7 @@ pub const IRCodegen = struct {
         // allocator uses for `vreg_crosses_call`, which is what makes emptying
         // the cache here cost no code: a vreg live across this op is escaped, so
         // its GPR home is already current and the next read simply reloads.
-        if (isCallClobberingOp(inst.op)) self.fpCacheDropAll();
+        if (isCallClobberingOp(inst.op)) self.fpCacheDropAll(0xFFFF, 0xFFFF, true);
         switch (inst.op) {
             .const_int => {
                 if (inst.dest > 0 and inst.dest < MAX_VREGS) {
@@ -6241,27 +7173,59 @@ pub const IRCodegen = struct {
                 }
             },
             .deref_load => {
-                const ptr_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
-                    self.loadVregToReg(inst.src1, 0);
-                    break :blk 0;
-                };
-                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
-                const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
-                self.emitMemLoadDisp(dst_reg, ptr_reg, 0);
-                if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                if (!self.emitFoldedMemAccess(inst, false)) {
+                    const ptr_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
+                        self.loadVregToReg(inst.src1, 0);
+                        break :blk 0;
+                    };
+                    if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
+                    self.emitMemLoadDisp(dst_reg, ptr_reg, 0);
+                    if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                }
             },
             .deref_store => {
-                const ptr_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
-                    self.loadVregToReg(inst.src1, 0);
-                    break :blk 0;
-                };
-                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
-                const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
-                    self.loadVregToReg(inst.src2, r);
-                    break :blk r;
-                };
-                self.emitMemStoreDisp(ptr_reg, val_reg, 0);
+                if (!self.emitFoldedMemAccess(inst, true)) {
+                    const ptr_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
+                        self.loadVregToReg(inst.src1, 0);
+                        break :blk 0;
+                    };
+                    if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
+                    // A cached f64 whose last use is this store can go straight
+                    // from its SSE register to memory: one movq-to-memory instead
+                    // of the GPR round trip. The publish skipped the home
+                    // write-through for exactly these vregs, so the home is not
+                    // current — but it is never read again, so that is fine. If
+                    // the register was evicted in between, fpCacheWriteBack wrote
+                    // the home and the GPR fallback below reads a current value.
+                    const sv = inst.src2;
+                    if (sv > 0 and sv < MAX_VREGS and self.fp_store_last_use[sv] and
+                        self.fp_xmm[sv] != NO_XMM)
+                    {
+                        self.emitMemStoreXmmDisp(self.fp_xmm[sv], ptr_reg, 0);
+                        self.fpCacheDropVregBare(sv);
+                    } else {
+                        // Route through loadVregToReg so an elided const is
+                        // re-materialised and a stale GPR (e.g. clobbered by a
+                        // call whose FP-cache drop did not invalidate the
+                        // mapping) is reloaded from the spill slot.
+                        const val_reg: u8 = blk: {
+                            if (self.vregPhys(inst.src2)) |r| {
+                                if (!self.vreg_elided_const[inst.src2]) break :blk r;
+                                // Elided const in a GPR: the register may be
+                                // stale after a call clobber. Reload from the
+                                // spill slot via loadVregToReg.
+                                const scratch: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
+                                self.loadVregToReg(inst.src2, scratch);
+                                break :blk scratch;
+                            }
+                            const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
+                            self.loadVregToReg(inst.src2, r);
+                            break :blk r;
+                        };
+                        self.emitMemStoreDisp(ptr_reg, val_reg, 0);
+                    }
+                }
             },
             .field_access => {
                 const ptr_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
@@ -6293,19 +7257,29 @@ pub const IRCodegen = struct {
                         self.emitPtrTrapN(11, 8);
                     }
                 }
-                const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
-                    self.loadVregToReg(inst.src2, r);
-                    break :blk r;
-                };
-                self.emitMemStoreDisp(ptr_reg, val_reg, @intCast(inst.field_offset));
+                // Direct SSE-register store for a cached f64 whose last use is
+                // this field store in its definition block (see deref_store).
+                const sv = inst.src2;
+                if (sv > 0 and sv < MAX_VREGS and self.fp_store_last_use[sv] and
+                    self.fp_xmm[sv] != NO_XMM)
+                {
+                    self.emitMemStoreXmmDisp(self.fp_xmm[sv], ptr_reg, @intCast(inst.field_offset));
+                    self.fpCacheDropVregBare(sv);
+                } else {
+                    const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
+                        const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
+                        self.loadVregToReg(inst.src2, r);
+                        break :blk r;
+                    };
+                    self.emitMemStoreDisp(ptr_reg, val_reg, @intCast(inst.field_offset));
+                }
             },
 
             // ── Arithmetic & Bitwise ──
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {
                 self.compileRegBinOp(inst);
             },
-            .div, .@"mod" => {
+            .div, .mod => {
                 const known_c = inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2];
                 const known_imm: i64 = if (known_c) self.vreg_const_imm[inst.src2] else 0;
                 const known_u: u64 = if (known_imm > 0) @intCast(known_imm) else 0;
@@ -6313,7 +7287,7 @@ pub const IRCodegen = struct {
                     const sh: u6 = @intCast(@ctz(known_u));
                     const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                     self.loadVregToReg(inst.src1, 0);
-                    if (inst.op == .@"mod") self.movRegReg(11, 0);
+                    if (inst.op == .mod) self.movRegReg(11, 0);
                     self.emit8(0x48);
                     self.emit8(0x99); // cqo (rdx = sign mask)
                     if (sh <= 63) {
@@ -6330,7 +7304,7 @@ pub const IRCodegen = struct {
                     self.emit8(0xC1);
                     self.emit8(0xF8);
                     self.emit8(sh); // sar rax, sh
-                    if (inst.op == .@"mod") {
+                    if (inst.op == .mod) {
                         self.emit8(0x48);
                         self.emit8(0xC1);
                         self.emit8(0xE0);
@@ -6405,7 +7379,7 @@ pub const IRCodegen = struct {
                     self.emit8(0x48);
                     self.emit8(0x01);
                     self.emit8(0xC2); // add rdx, rax
-                    if (inst.op == .@"mod") {
+                    if (inst.op == .mod) {
                         if (fitsI32NonMin(known_imm)) {
                             self.emitRex(0, 2);
                             self.emit8(0x69);
@@ -6455,7 +7429,7 @@ pub const IRCodegen = struct {
                 self.emit8(0xD2); // xor edx, edx
                 self.emit8(0xF7);
                 self.emit8(0xF1); // div ecx (fast 32-bit div: ~10 cycles)
-                const res_reg: u8 = if (inst.op == .@"mod") 2 else 0;
+                const res_reg: u8 = if (inst.op == .mod) 2 else 0;
                 self.storeRegToVreg(res_reg, inst.dest);
                 if (self.deferred_div64_count < self.deferred_div64.len) {
                     self.deferred_div64[self.deferred_div64_count] = .{
@@ -6644,6 +7618,55 @@ pub const IRCodegen = struct {
                     else => 0x58,
                 });
                 self.emit8(0xC1);
+                // movq dst_reg, xmm0
+                self.emit8(0x66);
+                self.emit8(if (dst_reg >= 8) 0x49 else 0x48);
+                self.emit8(0x0F);
+                self.emit8(0x7E);
+                self.emit8(0xC0 | (dst_reg & 7));
+                if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                self.fpWebSyncAfterGpr(inst.dest);
+            },
+            .fmadd => {
+                const acc_vreg: u16 = @intCast(inst.imm);
+                self.fpHomeRepair(inst.src1);
+                self.fpHomeRepair(inst.src2);
+                self.fpHomeRepair(acc_vreg);
+                const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
+                    self.loadVregToReg(inst.src1, 0);
+                    break :blk 0;
+                };
+                const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
+                    self.loadVregToReg(inst.src2, 1);
+                    break :blk 1;
+                };
+                const acc_reg: u8 = self.vregPhys(acc_vreg) orelse blk: {
+                    self.loadVregToReg(acc_vreg, 2);
+                    break :blk 2;
+                };
+                const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
+                // movq xmm1, s1_reg; movq xmm2, s2_reg; movq xmm0, acc_reg
+                self.emit8(0x66);
+                self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
+                self.emit8(0x0F);
+                self.emit8(0x6E);
+                self.emit8(0xC8 | (s1_reg & 7));
+                self.emit8(0x66);
+                self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
+                self.emit8(0x0F);
+                self.emit8(0x6E);
+                self.emit8(0xD0 | (s2_reg & 7));
+                self.emit8(0x66);
+                self.emit8(if (acc_reg >= 8) 0x49 else 0x48);
+                self.emit8(0x0F);
+                self.emit8(0x6E);
+                self.emit8(0xC0 | (acc_reg & 7));
+                // vfmadd231sd xmm0, xmm1, xmm2 (C4 E2 F1 B9 C2)
+                self.emit8(0xC4);
+                self.emit8(0xE2);
+                self.emit8(0xF1);
+                self.emit8(0xB9);
+                self.emit8(0xC2);
                 // movq dst_reg, xmm0
                 self.emit8(0x66);
                 self.emit8(if (dst_reg >= 8) 0x49 else 0x48);
@@ -8653,6 +9676,575 @@ pub const IRCodegen = struct {
                 self.emit8(0xC0); // movq rax, xmm0
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
+            .call_fmin, .call_fmax => {
+                self.loadVregToReg(inst.args[0], 0);
+                self.emit8(0x66);
+                self.emit8(0x48);
+                self.emit8(0x0F);
+                self.emit8(0x6E);
+                self.emit8(0xC0); // movq xmm0, rax
+                self.loadVregToReg(inst.args[1], 1);
+                self.emit8(0x66);
+                self.emit8(0x48);
+                self.emit8(0x0F);
+                self.emit8(0x6E);
+                self.emit8(0xC9); // movq xmm1, rcx
+                self.emit8(0xF2);
+                self.emit8(0x0F);
+                self.emit8(if (inst.op == .call_fmin) 0x5D else 0x5F);
+                self.emit8(0xC1); // minsd/maxsd xmm0, xmm1
+                self.emit8(0x66);
+                self.emit8(0x48);
+                self.emit8(0x0F);
+                self.emit8(0x7E);
+                self.emit8(0xC0); // movq rax, xmm0
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .call_vec_exp_sum => self.emitVecExpSum(inst, fi),
+            .call_vec_axpy, .call_vec_dot => {
+                if (inst.op == .call_vec_axpy and inst.imm == 5) {
+                    self.emitVecAdd(inst, fi);
+                } else {
+                // Portable, sequential fallback. Prove both complete spans
+                // before touching memory; do not assume AVX or FMA support.
+                const axpy = inst.op == .call_vec_axpy;
+                const scaled_axpy = axpy and inst.imm == 4;
+                const scaled_dot = !axpy and inst.imm == 3;
+                const n_arg: usize = if (scaled_axpy) 4 else if (axpy or scaled_dot) 3 else 2;
+                const other_arg: usize = if (axpy) 2 else 1;
+                self.loadVregToReg(inst.args[n_arg], 1);
+                self.emit8(0x48);
+                self.emit8(0x85);
+                self.emit8(0xC9); // test rcx,rcx
+                const empty = self.emitJccReloc(0xE, .code_offset, 0, fi); // jle
+                // n*8 must fit in a positive signed span.
+                self.mov64imm(0, 0x0FFF_FFFF_FFFF_FFFF);
+                self.emit8(0x48);
+                self.emit8(0x39);
+                self.emit8(0xC1); // cmp rcx,rax
+                const size_ok = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
+                self.emit8(0x0F);
+                self.emit8(0x0B);
+                self.relocs[size_ok].target_id = self.code_len;
+                self.emit8(0x48);
+                self.emit8(0xC1);
+                self.emit8(0xE1);
+                self.emit8(0x03); // shl rcx,3
+                self.loadVregToReg(inst.args[0], 0);
+                self.emitCheckPtrSpanCachedRegs(0, 1);
+                self.loadVregToReg(inst.args[other_arg], 0);
+                self.emitCheckPtrSpanCachedRegs(0, 1);
+                self.loadVregToReg(inst.args[0], 7);
+                self.loadVregToReg(inst.args[other_arg], 6);
+                self.loadVregToReg(inst.args[n_arg], 1);
+                if (scaled_dot) {
+                    self.loadVregToReg(inst.args[2], 2);
+                    self.emitBytes(&[_]u8{ 0x66, 0x48, 0x0F, 0x6E, 0xDA }); // movq xmm3,rdx
+                    self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x14, 0xDB }); // unpcklpd xmm3,xmm3
+                }
+                var no_tail_reloc: ?u32 = null;
+                var dot_no_tail_reloc: ?u32 = null;
+                var avx512_to_sse: ?u32 = null;
+                if (axpy) {
+                    self.loadVregToReg(inst.args[1], 0);
+                    self.emit8(0x66);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x6E);
+                    self.emit8(0xC0); // xmm0=scale
+                    if (scaled_axpy) {
+                        self.loadVregToReg(inst.args[3], 0);
+                        self.emitBytes(&[_]u8{ 0x66, 0x48, 0x0F, 0x6E, 0xE0 }); // movq xmm4,rax (second scale)
+                    }
+                    // A forward-overlapping destination observes earlier writes;
+                    // that case must retain the scalar loop's ordering.
+                    self.emit8(0x48);
+                    self.emit8(0x39);
+                    self.emit8(0xF7); // cmp rdi,rsi
+                    const safe_order = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
+                    self.movRegReg(0, 7);
+                    self.emit8(0x48);
+                    self.emit8(0x29);
+                    self.emit8(0xF0); // sub rax,rsi
+                    self.movRegReg(2, 1);
+                    self.emit8(0x48);
+                    self.emit8(0xC1);
+                    self.emit8(0xE2);
+                    self.emit8(0x03); // shl rdx,3
+                    self.emit8(0x48);
+                    self.emit8(0x39);
+                    self.emit8(0xD0); // cmp rax,rdx
+                    const overlap = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+                    self.relocs[safe_order].target_id = self.code_len;
+                    if (self.cpu_simd_dispatch and inst.imm != 1) {
+                        // AVX-512F processes eight f64 values per ZMM instruction.
+                        // Keep very short spans on the AVX2/SSE2 paths, preserve
+                        // source rounding (separate muls and add), and go directly
+                        // to the SSE tail after the ZMM loop. `imm = 1` retains its
+                        // existing FMA-specific dispatch below.
+                        self.emitBytes(&[_]u8{ 0x80, 0x3C, 0x25 });
+                        self.emit32(@intCast(DATA_VADDR + 0xBA));
+                        self.emit8(0);
+                        const no_avx512 = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x10 }); // cmp rcx,16
+                        const short_avx512 = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb AVX2
+                        self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xC0 }); // vbroadcastsd zmm0,xmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xE4 }); // vbroadcastsd zmm4,xmm4
+                        const avx512_loop = self.code_len;
+                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x08 }); // cmp rcx,8
+                        const avx512_tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb tail
+                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0x10, 0x0E }); // vmovupd zmm1,[rsi]
+                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x59, 0xC8 }); // vmulpd zmm1,zmm1,zmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x59, 0xCC }); // vmulpd zmm1,zmm1,zmm4
+                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x58, 0x0F }); // vaddpd zmm1,zmm1,[rdi]
+                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0x11, 0x0F }); // vmovupd [rdi],zmm1
+                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC7, 0x40 }); // add rdi,64
+                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC6, 0x40 }); // add rsi,64
+                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xE9, 0x08 }); // sub rcx,8
+                        _ = self.emitJmpReloc(.code_offset, avx512_loop, fi);
+                        self.relocs[avx512_tail].target_id = self.code_len;
+                        self.emitBytes(&[_]u8{ 0xC5, 0xF8, 0x77 }); // vzeroupper before SSE2 tail
+                        avx512_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
+                        self.relocs[no_avx512].target_id = self.code_len;
+                        self.relocs[short_avx512].target_id = self.code_len;
+                    }
+                    if (self.cpu_simd_dispatch) {
+                        // Runtime dispatch keeps one portable artifact: CPUs or
+                        // kernels without YMM state take the SSE2 path below.
+                        self.emit8(0x80);
+                        self.emit8(0x3C);
+                        self.emit8(0x25);
+                        self.emit32(@intCast(DATA_VADDR + 0xB8));
+                        self.emit8(0);
+                        const sse = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                        var fma_to_sse: ?u32 = null;
+                        if (inst.imm == 1) {
+                            // `imm = 1` is reserved for IR that explicitly permits
+                            // fused AXPY rounding. Automatic scalar AXPY uses `imm = 2`
+                            // and retains the source's separate multiply/add rounding.
+                            self.emit8(0x80);
+                            self.emit8(0x3C);
+                            self.emit8(0x25);
+                            self.emit32(@intCast(DATA_VADDR + 0xB9));
+                            self.emit8(0);
+                            const no_fma = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                            // vbroadcastsd ymm0,xmm0
+                            self.emit8(0xC4);
+                            self.emit8(0xE2);
+                            self.emit8(0x7D);
+                            self.emit8(0x19);
+                            self.emit8(0xC0);
+                            const fma_loop = self.code_len;
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xF9);
+                            self.emit8(0x08);
+                            const fma_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                            self.emit8(0xC5);
+                            self.emit8(0xFD);
+                            self.emit8(0x10);
+                            self.emit8(0x0E); // vmovupd ymm1,[rsi]
+                            self.emit8(0xC5);
+                            self.emit8(0xFD);
+                            self.emit8(0x10);
+                            self.emit8(0x56);
+                            self.emit8(0x20); // vmovupd ymm2,[rsi+32]
+                            self.emit8(0xC4);
+                            self.emit8(0xE2);
+                            self.emit8(0xFD);
+                            self.emit8(0xA8);
+                            self.emit8(0x0F); // vfmadd213pd ymm1,ymm0,[rdi]
+                            self.emit8(0xC4);
+                            self.emit8(0xE2);
+                            self.emit8(0xFD);
+                            self.emit8(0xA8);
+                            self.emit8(0x57);
+                            self.emit8(0x20); // vfmadd213pd ymm2,ymm0,[rdi+32]
+                            self.emit8(0xC5);
+                            self.emit8(0xFD);
+                            self.emit8(0x11);
+                            self.emit8(0x0F); // vmovupd [rdi],ymm1
+                            self.emit8(0xC5);
+                            self.emit8(0xFD);
+                            self.emit8(0x11);
+                            self.emit8(0x57);
+                            self.emit8(0x20); // vmovupd [rdi+32],ymm2
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xC7);
+                            self.emit8(0x40);
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xC6);
+                            self.emit8(0x40);
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xE9);
+                            self.emit8(0x08);
+                            _ = self.emitJmpReloc(.code_offset, fma_loop, fi);
+                            self.relocs[fma_tail].target_id = self.code_len;
+                            self.emit8(0xC5);
+                            self.emit8(0xF8);
+                            self.emit8(0x77); // vzeroupper
+                            fma_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
+                            self.relocs[no_fma].target_id = self.code_len;
+                        }
+                        // AVX2-only path for CPUs that lack FMA3.
+                        self.emit8(0xC4);
+                        self.emit8(0xE2);
+                        self.emit8(0x7D);
+                        self.emit8(0x19);
+                        self.emit8(0xC0);
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC4, 0xE2, 0x7D, 0x19, 0xE4 }); // vbroadcastsd ymm4,xmm4
+                        const avx_loop = self.code_len;
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xF9);
+                        self.emit8(0x08);
+                        const avx_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                        // Separate multiply and add retain scalar IEEE rounding.
+                        self.emit8(0xC5);
+                        self.emit8(0xFD);
+                        self.emit8(0x10);
+                        self.emit8(0x0E); // vmovupd ymm1,[rsi]
+                        self.emit8(0xC5);
+                        self.emit8(0xFD);
+                        self.emit8(0x10);
+                        self.emit8(0x56);
+                        self.emit8(0x20); // vmovupd ymm2,[rsi+32]
+                        self.emit8(0xC5);
+                        self.emit8(0xF5);
+                        self.emit8(0x59);
+                        self.emit8(0xC8); // vmulpd ymm1,ymm1,ymm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x59, 0xCC }); // vmulpd ymm1,ymm1,ymm4
+                        self.emit8(0xC5);
+                        self.emit8(0xED);
+                        self.emit8(0x59);
+                        self.emit8(0xD0); // vmulpd ymm2,ymm2,ymm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC5, 0xED, 0x59, 0xD4 }); // vmulpd ymm2,ymm2,ymm4
+                        self.emit8(0xC5);
+                        self.emit8(0xF5);
+                        self.emit8(0x58);
+                        self.emit8(0x0F); // vaddpd ymm1,ymm1,[rdi]
+                        self.emit8(0xC5);
+                        self.emit8(0xED);
+                        self.emit8(0x58);
+                        self.emit8(0x57);
+                        self.emit8(0x20); // vaddpd ymm2,ymm2,[rdi+32]
+                        self.emit8(0xC5);
+                        self.emit8(0xFD);
+                        self.emit8(0x11);
+                        self.emit8(0x0F); // vmovupd [rdi],ymm1
+                        self.emit8(0xC5);
+                        self.emit8(0xFD);
+                        self.emit8(0x11);
+                        self.emit8(0x57);
+                        self.emit8(0x20); // vmovupd [rdi+32],ymm2
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xC7);
+                        self.emit8(0x40);
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xC6);
+                        self.emit8(0x40);
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xE9);
+                        self.emit8(0x08);
+                        _ = self.emitJmpReloc(.code_offset, avx_loop, fi);
+                        self.relocs[avx_tail].target_id = self.code_len;
+                        self.emit8(0xC5);
+                        self.emit8(0xF8);
+                        self.emit8(0x77); // vzeroupper
+                        const sse_tail = self.code_len;
+                        if (fma_to_sse) |reloc| self.relocs[reloc].target_id = sse_tail;
+                        if (avx512_to_sse) |reloc| self.relocs[reloc].target_id = sse_tail;
+                        self.relocs[sse].target_id = sse_tail;
+                    }
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x14);
+                    self.emit8(0xC0); // unpcklpd xmm0,xmm0
+                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x14, 0xE4 }); // unpcklpd xmm4,xmm4
+                    // Process four elements per branch with two independent
+                    // SSE2 registers, then leave the last 0..3 to the 2-wide
+                    // and scalar tails. Overlap was excluded above.
+                    const vector4_loop = self.code_len;
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xF9);
+                    self.emit8(0x04); // cmp rcx,4
+                    const vector2_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x0E); // movupd xmm1,[rsi]
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x56);
+                    self.emit8(0x10); // movupd xmm2,[rsi+16]
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x59);
+                    self.emit8(0xC8); // mulpd xmm1,xmm0
+                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xCC }); // mulpd xmm1,xmm4
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x59);
+                    self.emit8(0xD0); // mulpd xmm2,xmm0
+                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xD4 }); // mulpd xmm2,xmm4
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x1F); // movupd xmm3,[rdi]
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x58);
+                    self.emit8(0xCB); // addpd xmm1,xmm3
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x5F);
+                    self.emit8(0x10); // movupd xmm3,[rdi+16]
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x58);
+                    self.emit8(0xD3); // addpd xmm2,xmm3
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x11);
+                    self.emit8(0x0F); // movupd [rdi],xmm1
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x11);
+                    self.emit8(0x57);
+                    self.emit8(0x10); // movupd [rdi+16],xmm2
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xC7);
+                    self.emit8(0x20);
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xC6);
+                    self.emit8(0x20);
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xE9);
+                    self.emit8(0x04);
+                    _ = self.emitJmpReloc(.code_offset, vector4_loop, fi);
+                    self.relocs[vector2_tail].target_id = self.code_len;
+                    const vector_loop = self.code_len;
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xF9);
+                    self.emit8(0x02); // cmp rcx,2
+                    const tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar tail
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x0E); // movupd xmm1,[rsi]
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x59);
+                    self.emit8(0xC8); // mulpd xmm1,xmm0
+                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xCC }); // mulpd xmm1,xmm4
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x1F); // movupd xmm3,[rdi]
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x58);
+                    self.emit8(0xCB); // addpd xmm1,xmm3
+                    self.emit8(0x66);
+                    self.emit8(0x0F);
+                    self.emit8(0x11);
+                    self.emit8(0x0F); // movupd [rdi],xmm1
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xC7);
+                    self.emit8(0x10);
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xC6);
+                    self.emit8(0x10);
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xE9);
+                    self.emit8(0x02);
+                    _ = self.emitJmpReloc(.code_offset, vector_loop, fi);
+                    self.relocs[tail].target_id = self.code_len;
+                    self.relocs[overlap].target_id = self.code_len;
+                    self.emit8(0x48);
+                    self.emit8(0x85);
+                    self.emit8(0xC9); // test rcx,rcx
+                    no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                } else {
+                    if (inst.imm == 2 or inst.imm == 3) {
+                        // Exact-order automatic dot: calculate two independent
+                        // products with SSE2, then add the low and high lanes to
+                        // the scalar accumulator in source order. This removes
+                        // half the loop branches without reassociating the sum.
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x57);
+                        self.emit8(0xC0); // xorpd xmm0,xmm0
+                        const exact_pair_loop = self.code_len;
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xF9);
+                        self.emit8(0x02); // cmp rcx,2
+                        const exact_pair_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                        if (scaled_dot) {
+                            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x28, 0xCB }); // movapd xmm1,xmm3 (scale)
+                            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0x0F }); // mulpd xmm1,[rdi] (scale * a)
+                            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0x0E }); // mulpd xmm1,[rsi] (* b)
+                        } else {
+                            self.emit8(0x66);
+                            self.emit8(0x0F);
+                            self.emit8(0x10);
+                            self.emit8(0x0E); // movupd xmm1,[rsi]
+                            self.emit8(0x66);
+                            self.emit8(0x0F);
+                            self.emit8(0x59);
+                            self.emit8(0x0F); // mulpd xmm1,[rdi]
+                        }
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x58);
+                        self.emit8(0xC1); // addsd xmm0,xmm1 (product 0)
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x15);
+                        self.emit8(0xC9); // unpckhpd xmm1,xmm1 (product 1 -> low lane)
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x58);
+                        self.emit8(0xC1); // addsd xmm0,xmm1 (product 1)
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xC7);
+                        self.emit8(0x10); // add rdi,16
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xC6);
+                        self.emit8(0x10); // add rsi,16
+                        self.emit8(0x48);
+                        self.emit8(0x83);
+                        self.emit8(0xE9);
+                        self.emit8(0x02); // sub rcx,2
+                        _ = self.emitJmpReloc(.code_offset, exact_pair_loop, fi);
+                        self.relocs[exact_pair_tail].target_id = self.code_len;
+                        self.emit8(0x48);
+                        self.emit8(0x85);
+                        self.emit8(0xC9); // test rcx,rcx
+                        dot_no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                    } else if (self.cpu_simd_dispatch and inst.imm == 1) {
+                        self.emit8(0x80);
+                        self.emit8(0x3C);
+                        self.emit8(0x25);
+                        self.emit32(@intCast(DATA_VADDR + 0xB8));
+                        self.emit8(0);
+                        const no_avx = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                        self.emit8(0x80);
+                        self.emit8(0x3C);
+                        self.emit8(0x25);
+                        self.emit32(@intCast(DATA_VADDR + 0xB9));
+                        self.emit8(0);
+                        const no_fma = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                        const fma_to_tail = self.emitVecDotAvxLoop(fi, true);
+                        self.relocs[no_fma].target_id = self.code_len;
+                        const avx_to_tail = self.emitVecDotAvxLoop(fi, false);
+                        const scalar_init = self.code_len;
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x57);
+                        self.emit8(0xC0); // xorpd xmm0,xmm0
+                        const scalar_loop_start = self.code_len;
+                        self.relocs[no_avx].target_id = scalar_init;
+                        self.relocs[fma_to_tail].target_id = scalar_loop_start;
+                        self.relocs[avx_to_tail].target_id = scalar_loop_start;
+                    } else {
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x57);
+                        self.emit8(0xC0); // xorpd xmm0,xmm0
+                    }
+                    if (self.cpu_simd_dispatch and inst.imm == 1) {
+                        self.emit8(0x48);
+                        self.emit8(0x85);
+                        self.emit8(0xC9); // test rcx,rcx (vector path may consume all elements)
+                        dot_no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                    }
+                }
+                const loop = self.code_len;
+                if (axpy) {
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x0E); // movsd xmm1,[rsi]
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x59);
+                    self.emit8(0xC8); // mulsd xmm1,xmm0
+                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0xCC }); // mulsd xmm1,xmm4
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x58);
+                    self.emit8(0x0F); // addsd xmm1,[rdi]
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x11);
+                    self.emit8(0x0F); // movsd [rdi],xmm1
+                } else if (scaled_dot) {
+                    self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x28, 0xCB }); // movapd xmm1,xmm3 (scale)
+                    self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0x0F }); // mulsd xmm1,[rdi] (scale * a)
+                    self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0x0E }); // mulsd xmm1,[rsi] (* b)
+                    self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0,xmm1
+                } else {
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x10);
+                    self.emit8(0x0E); // movsd xmm1,[rsi]
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x59);
+                    self.emit8(0x0F); // mulsd xmm1,[rdi]
+                    self.emit8(0xF2);
+                    self.emit8(0x0F);
+                    self.emit8(0x58);
+                    self.emit8(0xC1); // addsd xmm0,xmm1
+                }
+                self.emit8(0x48);
+                self.emit8(0x83);
+                self.emit8(0xC7);
+                self.emit8(0x08);
+                self.emit8(0x48);
+                self.emit8(0x83);
+                self.emit8(0xC6);
+                self.emit8(0x08);
+                self.emit8(0x48);
+                self.emit8(0xFF);
+                self.emit8(0xC9);
+                _ = self.emitJccReloc(0x5, .code_offset, loop, fi); // jnz
+                if (!axpy) {
+                    if (dot_no_tail_reloc) |reloc| self.relocs[reloc].target_id = self.code_len;
+                    self.emit8(0x66);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x7E);
+                    self.emit8(0xC0); // movq rax,xmm0
+                } else self.xorReg(0, 0);
+                const finished = self.emitJmpReloc(.code_offset, 0, fi);
+                self.relocs[empty].target_id = self.code_len;
+                if (no_tail_reloc) |reloc| self.relocs[reloc].target_id = self.code_len;
+                self.xorReg(0, 0);
+                self.relocs[finished].target_id = self.code_len;
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+                }
+            },
             .call_fabs => {
                 self.loadVregToReg(inst.args[0], 0);
                 self.mov64imm(1, 0x7FFF_FFFF_FFFF_FFFF);
@@ -9729,6 +11321,57 @@ pub const IRCodegen = struct {
         }
     }
 
+    /// movq m64, xmm<src> — 66 REX.W 0F 7E /r with a memory operand. Stores the
+    /// low 64 bits of an SSE register straight to memory, the single instruction
+    /// that replaces the GPR round trip (movq xmm->gpr; mov gpr->mem) when an f64
+    /// value is cached in SSE and its last use is this store. Mirrors
+    /// emitMemStoreDisp's displacement/SIB handling; the opcode is MOVQ with the
+    /// xmm as the source (reg field) and the memory as the destination (rm).
+    fn emitMemStoreXmmDisp(self: *IRCodegen, xmm_src: u8, base: u8, disp: i32) void {
+        self.emit8(0x66);
+        self.emitRexSse(true, xmm_src, base);
+        self.emit8(0x0F);
+        self.emit8(0x7E);
+        if (disp == 0 and (base & 7) != 5 and (base & 7) != 4) {
+            self.emitModRM(0, xmm_src, base);
+        } else if (disp >= -128 and disp <= 127) {
+            self.emitModRM(1, xmm_src, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+            self.emit8(@intCast(disp & 0xFF));
+        } else {
+            self.emitModRM(2, xmm_src, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// movq m64, xmm<src> with a base+index*scale+disp address — the indexed
+    /// counterpart of emitMemStoreXmmDisp. Mirrors emitMemStoreIdxScaleDisp; the
+    /// SIB byte (second operand byte) carries the index/scale/base.
+    fn emitMemStoreXmmIdxScaleDisp(self: *IRCodegen, xmm_src: u8, base: u8, idx: u8, scale_log2: u2, disp: i32) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x48;
+        if (xmm_src >= 8) rex |= 0x04;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(0x66);
+        self.emit8(rex);
+        self.emit8(0x0F);
+        self.emit8(0x7E);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04 | ((xmm_src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44 | ((xmm_src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84 | ((xmm_src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
     fn emitTestRegZeroTrap(self: *IRCodegen, reg: u8) void {
         self.emitRex(reg, reg);
         self.emit8(0x85);
@@ -9824,7 +11467,7 @@ pub const IRCodegen = struct {
     fn emitDeferredPtrCold(self: *IRCodegen, mid_stream: bool) void {
         // Out-of-line region: reached by a jump from somewhere inside a block,
         // so it inherits no SSE register state from the code emitted before it.
-        if (mid_stream) self.fpCacheFlushAll() else self.fpCacheDropAll();
+        if (mid_stream) self.fpCacheFlushAll() else self.fpCacheDropAll(0xFFFF, 0xFFFF, true);
         for (self.deferred_ptr_cold[0..self.deferred_ptr_cold_count]) |dc| {
             const body = self.code_len;
             self.relocs[dc.j_cold1].target_id = body;
@@ -10009,6 +11652,56 @@ pub const IRCodegen = struct {
         self.pushReg(ptr_reg);
         self.emitCallReloc(.chk_ptr_n_fn, 0);
         self.addRspImm(16);
+    }
+
+    /// Reuse the verifier's four-entry, single-thread chunk cache for a complete
+    /// f64 span before falling back to __lir_chk_ptr_n. The cache stores the
+    /// checked [chunk_start, chunk_end - 8] range; testing the first and last
+    /// element starts proves every element in this contiguous span is covered.
+    /// A vector op has already rejected non-positive lengths and overflow in
+    /// n * 8. Multithreaded code skips this shared cache, matching the runtime's
+    /// rule that only single-thread checks install cache entries.
+    fn emitCheckPtrSpanCachedRegs(self: *IRCodegen, ptr_reg: u8, len_reg: u8) void {
+        std.debug.assert(ptr_reg != len_reg and ptr_reg != 10 and len_reg != 10);
+        self.emit8(0x48);
+        self.emit8(0x83);
+        self.emit8(0x3C);
+        self.emit8(0x25);
+        self.emit32(@intCast(DATA_VADDR + 0xA0));
+        self.emit8(0); // cmp qword [is_multithreaded], 0
+        const no_cache = self.emitJccReloc(0x5, .code_offset, 0, self.cur_fn_idx); // jne .slow
+
+        // last_start = ptr + byte_len - sizeof(f64); overflow misses to verifier.
+        self.emitLeaRegIdxScaleDisp(10, ptr_reg, len_reg, 0, -8);
+        self.emitRex(ptr_reg, 10);
+        self.emit8(0x39);
+        self.emitModRM(3, ptr_reg, 10); // cmp r10, ptr
+        const overflow = self.emitJccReloc(0x2, .code_offset, 0, self.cur_fn_idx); // jb .slow
+
+        const cache_offsets = [_]u32{ 0xC0, 0xD0, 0xE0, 0xF0 };
+        var low_misses: [4]u32 = undefined;
+        var high_misses: [4]u32 = undefined;
+        var cache_hits: [4]u32 = undefined;
+        for (cache_offsets, 0..) |offset, i| {
+            if (i > 0) {
+                const next_entry = self.code_len;
+                self.relocs[low_misses[i - 1]].target_id = next_entry;
+                self.relocs[high_misses[i - 1]].target_id = next_entry;
+            }
+            self.emitCmpRegAbs(ptr_reg, @intCast(DATA_VADDR + offset));
+            low_misses[i] = self.emitJccReloc(0x2, .code_offset, 0, self.cur_fn_idx); // jb next
+            self.emitCmpRegAbs(10, @intCast(DATA_VADDR + offset + 8));
+            high_misses[i] = self.emitJccReloc(0x7, .code_offset, 0, self.cur_fn_idx); // ja next
+            cache_hits[i] = self.emitJmpReloc(.code_offset, 0, self.cur_fn_idx);
+        }
+        const slow = self.code_len;
+        self.relocs[no_cache].target_id = slow;
+        self.relocs[overflow].target_id = slow;
+        self.relocs[low_misses[3]].target_id = slow;
+        self.relocs[high_misses[3]].target_id = slow;
+        self.emitCheckPtrLenRegs(ptr_reg, len_reg);
+        const done = self.code_len;
+        for (cache_hits) |hit| self.relocs[hit].target_id = done;
     }
 
     fn emitByteZeroQwords(self: *IRCodegen) void {
@@ -14195,47 +15888,79 @@ pub const IRCodegen = struct {
         pos = 64;
 
         // PHDR 0: PT_LOAD (PF_R | PF_X) — headers + executable .text only
-        write32(output[pos..][0..4], 1); pos += 4;
-        write32(output[pos..][0..4], 5); pos += 4;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], code_vaddr); pos += 8;
-        write64(output[pos..][0..8], code_vaddr); pos += 8;
-        write64(output[pos..][0..8], code_file_offset + @as(u64, self.code_len)); pos += 8;
-        write64(output[pos..][0..8], code_file_offset + @as(u64, self.code_len)); pos += 8;
-        write64(output[pos..][0..8], 0x1000); pos += 8;
+        write32(output[pos..][0..4], 1);
+        pos += 4;
+        write32(output[pos..][0..4], 5);
+        pos += 4;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], code_vaddr);
+        pos += 8;
+        write64(output[pos..][0..8], code_vaddr);
+        pos += 8;
+        write64(output[pos..][0..8], code_file_offset + @as(u64, self.code_len));
+        pos += 8;
+        write64(output[pos..][0..8], code_file_offset + @as(u64, self.code_len));
+        pos += 8;
+        write64(output[pos..][0..8], 0x1000);
+        pos += 8;
 
         // PHDR 1 (if rodata present): PT_LOAD (PF_R ONLY) — Non-Executable, Read-Only .rodata
         if (has_rodata) {
             const rodata_vaddr = code_vaddr + rodata_file_offset;
-            write32(output[pos..][0..4], 1); pos += 4;
-            write32(output[pos..][0..4], 4); pos += 4; // PF_R only (no W, no X)
-            write64(output[pos..][0..8], rodata_file_offset); pos += 8;
-            write64(output[pos..][0..8], rodata_vaddr); pos += 8;
-            write64(output[pos..][0..8], rodata_vaddr); pos += 8;
-            write64(output[pos..][0..8], @as(u64, self.rodata_len)); pos += 8;
-            write64(output[pos..][0..8], @as(u64, self.rodata_len)); pos += 8;
-            write64(output[pos..][0..8], 0x1000); pos += 8;
+            write32(output[pos..][0..4], 1);
+            pos += 4;
+            write32(output[pos..][0..4], 4);
+            pos += 4; // PF_R only (no W, no X)
+            write64(output[pos..][0..8], rodata_file_offset);
+            pos += 8;
+            write64(output[pos..][0..8], rodata_vaddr);
+            pos += 8;
+            write64(output[pos..][0..8], rodata_vaddr);
+            pos += 8;
+            write64(output[pos..][0..8], @as(u64, self.rodata_len));
+            pos += 8;
+            write64(output[pos..][0..8], @as(u64, self.rodata_len));
+            pos += 8;
+            write64(output[pos..][0..8], 0x1000);
+            pos += 8;
         }
 
         // PT_LOAD (PF_R | PF_W) 64 KiB BSS/data page at DATA_VADDR (Non-Executable)
-        write32(output[pos..][0..4], 1); pos += 4;
-        write32(output[pos..][0..4], 6); pos += 4;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], DATA_VADDR); pos += 8;
-        write64(output[pos..][0..8], DATA_VADDR); pos += 8;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], 0x10000); pos += 8;
-        write64(output[pos..][0..8], 0x10000); pos += 8;
+        write32(output[pos..][0..4], 1);
+        pos += 4;
+        write32(output[pos..][0..4], 6);
+        pos += 4;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], DATA_VADDR);
+        pos += 8;
+        write64(output[pos..][0..8], DATA_VADDR);
+        pos += 8;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], 0x10000);
+        pos += 8;
+        write64(output[pos..][0..8], 0x10000);
+        pos += 8;
 
         // PT_GNU_STACK (PF_R | PF_W) — Non-Executable Stack
-        write32(output[pos..][0..4], 0x6474e551); pos += 4;
-        write32(output[pos..][0..4], 6); pos += 4;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], 0); pos += 8;
-        write64(output[pos..][0..8], 0x10); pos += 8;
+        write32(output[pos..][0..4], 0x6474e551);
+        pos += 4;
+        write32(output[pos..][0..4], 6);
+        pos += 4;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], 0);
+        pos += 8;
+        write64(output[pos..][0..8], 0x10);
+        pos += 8;
 
         while (pos < code_file_offset) {
             output[pos] = 0;
@@ -14257,7 +15982,6 @@ pub const IRCodegen = struct {
     }
 };
 
-
 var cg_us: [8]u64 = .{0} ** 8;
 var cg_on: bool = false;
 fn cgInit() void {
@@ -14267,7 +15991,9 @@ fn cgInit() void {
 fn cgAdd(slot: usize, t0: i64) void {
     if (slot < 8) cg_us[slot] += @intCast(@max(0, std.time.microTimestamp() - t0));
 }
-pub fn cgAddPub(slot: usize, t0: i64) void { cgAdd(slot, t0); }
+pub fn cgAddPub(slot: usize, t0: i64) void {
+    cgAdd(slot, t0);
+}
 pub fn cgDump() void {
     if (!cg_on) return;
     std.debug.print("---- codegen (us): regalloc={d} emit={d} runtime_routines={d} elf={d}\n", .{ cg_us[0], cg_us[1], cg_us[2], cg_us[3] });

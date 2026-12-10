@@ -83,23 +83,9 @@ fn main() -> i64 {
 struct Name { field: T }
 ```
 
-Fields are newline separated, not comma separated. Field declarations may not name another struct type (use a pointer to it). Layout is 8-byte slots with documented offsets (lir ast shows them). Maximum 32 fields.
+Fields are newline separated, not comma separated. Field declarations may not name another struct type (use a pointer to it). Layout is 8-byte slots with documented offsets (lir ast shows them). Maximum 32 fields. Struct literals allocate storage; at -O1/-O2 the compiler may release a literal when it proves that its aliases do not escape and a safe release point exists. Other literals may remain allocated until process exit, and -O0 does not run this optimization. Avoid creating escaping literals repeatedly in long-running loops.
 
 **Avoid:** struct A { b: B }  (field of struct type); store *B instead
-
-**Lifetime:** a struct literal allocates a block of 8-byte slots for its fields and the
-language has no destructor for it, so at the language level that block lives until the
-process exits. Since `freeProvenLocalStructs` (`src/bootstrap/ir_opt.zig`, `-O1`/`-O2`) the
-compiler releases it right after its last use, but only where it can prove the value does
-not escape: every use of the value and of its `copy`/`phi`/`@ptr_add` aliases sits in the
-block that built it, nothing returns it or stores it into another object or slot, and every
-function it is passed to is proven not to retain arguments. A literal whose value *does*
-escape (returned, stored into another aggregate, used in a later block) is still held for
-the life of the process, and at `-O0` nothing is released — so build such a value once,
-outside the loop, instead of per iteration. Measured effect of the release: a 17-field
-literal in a 200k-iteration loop went from 204 B/iteration retained to 0.6 B/iteration, and
-the NoemaV3 training step from 597 KB/step to flat
-(`ai/SCALABILITY_REPORT.md` §8, probes in `ai/noema_v3/perf/`).
 
 ```lir
 struct Point {
@@ -1675,6 +1661,9 @@ fn main() -> i64 {
 | `@open` | `@open(path, flags, mode=0) -> i64` | Open a file descriptor (-1 on failure). |
 | `@read` | `@read(fd, buf, n) -> i64` | Read up to n bytes into a buffer. |
 | `@write` | `@write(fd, buf, n) -> i64` | Write n bytes from a buffer. |
+| `@pread` | `@pread(fd, buf, n, offset) -> i64` | Positional read of n bytes at offset; stateless and thread-safe (does not move the shared file offset). O(1) in offset. |
+| `@pwrite` | `@pwrite(fd, buf, n, offset) -> i64` | Positional write of n bytes at offset; stateless and thread-safe. O(1) in offset. |
+| `@lseek` | `@lseek(fd, offset, whence) -> i64` | Reposition file offset (whence 0=SET,1=CUR,2=END); returns the new absolute offset. |
 | `@close` | `@close(fd) -> i64` | Close a file descriptor. |
 | `@unlink` | `@unlink(path) -> i64` | Delete a file. |
 | `@mkdir` | `@mkdir(path, mode) -> i64` | Create a directory (recursively). |

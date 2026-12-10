@@ -66,6 +66,14 @@ jobs:
             exit 1
           fi
 
+      - name: NOEMA native kernel equivalence
+        run: |
+          ./zig-out/bin/lir build ai/noema_v3/perf/linear_forward_vec_test.lir --backend=native -o /tmp/noema-linear-test
+          /tmp/noema-linear-test
+          ./zig-out/bin/lir run ai/noema_v3/perf/linear_forward_vec_test.lir --backend=vm
+          ./zig-out/bin/lir build ai/noema_v3/perf/softmax_ce_fusion.lir --backend=native -o /tmp/noema-softmax-test
+          /tmp/noema-softmax-test
+
       - name: Generated docs are up to date
         run: |
           ./zig-out/bin/lir lang --markdown > /tmp/LANGUAGE_REFERENCE.md
@@ -77,6 +85,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Chat session tests
+        run: node --test apps/noema-chat/session-store.test.mjs
 
       - name: CLI regression tests
         run: python3 tests/cli_test.py ./zig-out/bin/lir

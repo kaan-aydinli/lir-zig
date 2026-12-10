@@ -149,6 +149,7 @@ fn main() -> i64 {
     let ln_w = @malloc(d12 * NV3_VOCAB_UTF8 * 8) as *f64
     let ln_dw = @malloc(d12 * NV3_VOCAB_UTF8 * 8) as *f64
     let ln_db = @malloc(NV3_VOCAB_UTF8 * 8) as *f64
+    let ln_out = @malloc(NV3_VOCAB_UTF8 * 8) as *f64
     var zq: i64 = 0
     while zq < rows {
         gam_b[zq] = 1.0
@@ -302,8 +303,8 @@ fn main() -> i64 {
             acc = acc + sw_out[0]
         }
         if mode == 15 {
-            nv3_linear_forward(sw_x, ln_w, ln_db, sw_out, d12, NV3_VOCAB_UTF8)
-            acc = acc + sw_out[0]
+            nv3_linear_forward(sw_x, ln_w, ln_db, ln_out, d12, NV3_VOCAB_UTF8)
+            acc = acc + ln_out[0]
         }
         k = k + 1
     }
@@ -368,6 +369,7 @@ fn main() -> i64 {
     @free(ln_w as *u8)
     @free(ln_dw as *u8)
     @free(ln_db as *u8)
+    @free(ln_out as *u8)
     nv3_trainer_free(tr)
     return 0
 }

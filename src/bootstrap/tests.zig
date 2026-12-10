@@ -6,6 +6,7 @@ const main = @import("main.zig");
 const parser_mod = @import("parser.zig");
 const ir_mod = @import("ir.zig");
 const ir_verify = @import("ir_verify.zig");
+const ir_native_vectorizer = @import("ir_native_vectorizer.zig");
 const lexer_mod = @import("lexer.zig");
 
 const diag_mod = @import("diag.zig");
@@ -37,6 +38,17 @@ fn compileSourceCpuMode(source: []const u8, opt_level: main.OptLevel, cpu_mode: 
     var compiler = main.Compiler.initWithOpts(source, "<test>", opt_level);
     compiler.quiet = true;
     compiler.cpu_mode = cpu_mode;
+    const output = try compiler.compile();
+    defer std.heap.page_allocator.free(output);
+
+    return try std.testing.allocator.dupe(u8, output);
+}
+
+fn compileSourceFastMath(source: []const u8, cpu_mode: main.Backend.CpuMode) ![]u8 {
+    var compiler = main.Compiler.initWithOpts(source, "<fast_math_test>", .O2);
+    compiler.quiet = true;
+    compiler.cpu_mode = cpu_mode;
+    compiler.fast_math = true;
     const output = try compiler.compile();
     defer std.heap.page_allocator.free(output);
 
@@ -93,7 +105,6 @@ fn runElfExpectSigIll(allocator: std.mem.Allocator, elf: []const u8, name_suffix
     }
 }
 
-
 test "enum declarations and match expressions compile and execute" {
     const source =
         \\enum Color {
@@ -142,7 +153,6 @@ test "top-level and local const declarations fold and execute" {
     try std.testing.expectEqualStrings("50\n", run_res.stdout);
 }
 
-
 test "AST source range access rejects invalid indices and overflowing ranges" {
     const ast = try std.testing.allocator.create(parser_mod.AST);
     defer std.testing.allocator.destroy(ast);
@@ -166,7 +176,6 @@ test "AST struct lookup rejects out-of-range source spans" {
     ast.initInPlace();
     try std.testing.expect(ast.findStructByName("abc", std.math.maxInt(u32), 4) == null);
 }
-
 
 test "sized and unsigned types compile across parameters, returns, and structs" {
     const source =
@@ -271,10 +280,10 @@ test "lexer recognizes all operator tokens" {
     lexer.tokenize();
 
     const expected = [_]main.TokenKind{
-        .plus,       .minus,    .star,       .star_star, .star_star_eq,
-        .slash,      .percent,  .eq,         .ne,        .lt,
-        .gt,         .le,       .ge,         .assign,    .plus_eq,
-        .minus_eq,   .star_eq,  .slash_eq,   .and_and,   .pipe_pipe,
+        .plus,     .minus,   .star,     .star_star, .star_star_eq,
+        .slash,    .percent, .eq,       .ne,        .lt,
+        .gt,       .le,      .ge,       .assign,    .plus_eq,
+        .minus_eq, .star_eq, .slash_eq, .and_and,   .pipe_pipe,
         .bang,
     };
     for (expected, 0..) |k, i| {
@@ -632,7 +641,6 @@ test "optimizer: while false eliminated compiles" {
     try std.testing.expectEqual(@as(u8, 0x7F), elf[0]);
 }
 
-
 test "codegen uses disp32 for stack slots beyond signed disp8 range" {
     const source =
         \\fn seed() -> i64 {
@@ -673,7 +681,6 @@ test "codegen uses disp32 for stack slots beyond signed disp8 range" {
     try std.testing.expect(std.mem.indexOf(u8, elf, &store_disp32) != null);
     try std.testing.expect(std.mem.indexOf(u8, elf, &load_disp32) != null);
 }
-
 
 test "IR string table rejects entry-count overflow without writing out of bounds" {
     const module = try std.testing.allocator.create(ir_mod.IRModule);
@@ -735,7 +742,6 @@ test "IR string table deduplicates existing entries" {
     try std.testing.expect(!module.string_overflowed);
 }
 
-
 test "IR verifier rejects invalid branch targets before code generation" {
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
@@ -763,7 +769,6 @@ test "IR verifier rejects invalid string references" {
 
     try std.testing.expectError(error.InvalidStringIndex, ir_verify.verify(module, "fn"));
 }
-
 
 test "IR verifier rejects local slots outside the declared frame" {
     const module = try std.testing.allocator.create(ir_mod.IRModule);
@@ -796,7 +801,7 @@ test "IR verifier rejects virtual registers beyond the function register table" 
     module.fns[0].blocks[0].insts[0] = .{ .op = .add, .src1 = 1 };
     try std.testing.expectError(error.InvalidVirtualRegister, ir_verify.verify(module, "fn"));
 
-    module.fns[0].blocks[0].insts[0] = .{ .op = .call, .callee_fn_idx = 0, .arg_count = 1, .args = .{ 1 } ** 8 };
+    module.fns[0].blocks[0].insts[0] = .{ .op = .call, .callee_fn_idx = 0, .arg_count = 1, .args = .{1} ** 8 };
     try std.testing.expectError(error.InvalidVirtualRegister, ir_verify.verify(module, "fn"));
 }
 
@@ -1128,10 +1133,6 @@ test "VM enforces a non-zero step limit: while true {} fails with StepLimitExcee
     }
 }
 
-
-
-
-
 test "unreachable terminates block and does not accept following statements" {
     const source =
         \\fn main() -> i64 {
@@ -1177,8 +1178,8 @@ test "lexer distinguishes shift operators from comparisons" {
     lexer.* = lexer_mod.Lexer.init("1 << 2 >> 1 <= 4 >= 2");
     lexer.tokenize();
     const expected = [_]lexer_mod.TokenKind{
-        .int_literal, .lshift, .int_literal, .rshift, .int_literal,
-        .le, .int_literal, .ge, .int_literal, .eof,
+        .int_literal, .lshift,      .int_literal, .rshift,      .int_literal,
+        .le,          .int_literal, .ge,          .int_literal, .eof,
     };
     try std.testing.expectEqual(expected.len, lexer.token_count);
     for (expected, 0..) |kind, i| try std.testing.expectEqual(kind, lexer.get(@intCast(i)).kind);
@@ -1192,9 +1193,9 @@ test "lexer recognizes low-level systems keywords without splitting identifiers"
     lexer.tokenize();
 
     const expected = [_]lexer_mod.TokenKind{
-        .kw_unsafe, .kw_volatile, .kw_asm, .kw_align, .kw_packed, .kw_union,
-        .kw_unreachable, .kw_as, .kw_isize, .kw_usize, .kw_i128, .kw_u128,
-        .kw_never, .identifier, .eof,
+        .kw_unsafe,      .kw_volatile, .kw_asm,   .kw_align, .kw_packed, .kw_union,
+        .kw_unreachable, .kw_as,       .kw_isize, .kw_usize, .kw_i128,   .kw_u128,
+        .kw_never,       .identifier,  .eof,
     };
     try std.testing.expectEqual(expected.len, lexer.token_count);
     for (expected, 0..) |kind, i| {
@@ -3774,11 +3775,6 @@ test "Runtime security parity: exact CFI, ftoi NaN/OOB, bulk OOB, negative lengt
     }
 }
 
-
-
-
-
-
 test "Security hardening: compile-time overflow, non-canonical pointers, and VM heap canary checks" {
     // 1. Sema compile-time compound division overflow (MIN_I64 / -1)
     const div_ovf_src =
@@ -3849,6 +3845,156 @@ test "Security hardening: compile-time overflow, non-canonical pointers, and VM 
     try std.testing.expect(std.mem.indexOf(u8, c_code, "0x800000000000ULL") != null);
     // Cryptographically secure random reading from /dev/urandom present
     try std.testing.expect(std.mem.indexOf(u8, c_code, "/dev/urandom") != null);
+}
+
+test "VM heap bounds use physical capacity, not mutable string length metadata" {
+    const ir_vm_mod = @import("ir_vm.zig");
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    module.init();
+    const vm = try ir_vm_mod.VMState.init(std.testing.allocator, module, "");
+    defer vm.deinit();
+
+    // String values include a trailing NUL in their allocation even though
+    // the language-visible length excludes it.
+    const src =
+        \\fn main() -> i64 {
+        \\    let s = @string_new("abc", 3)
+        \\    let p = s as *u8
+        \\    if p[3] != 0 { return 1 }
+        \\    return 0
+        \\}
+    ;
+    var compiler = main.Compiler.initForTarget(src, "<vm_string_capacity>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var run_result = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer run_result.deinit(std.heap.page_allocator);
+    try std.testing.expect(!run_result.trapped);
+    try std.testing.expectEqual(@as(i64, 0), run_result.exit_code);
+
+    // Reproduce the string header/layout and verify that the allocator still
+    // checks the original 4-byte physical capacity and its canary on free.
+    const ptr = try vm.allocHeap(4);
+    var found = false;
+    for (vm.heap_allocs.items) |ha| {
+        if (ptr == ha.addr + 8) {
+            std.mem.writeInt(u64, ha.data[0..8], 3, .little);
+            @memcpy(ha.data[8..11], "abc");
+            ha.data[11] = 0;
+            found = true;
+            break;
+        }
+    }
+    try std.testing.expect(found);
+    const payload = try vm.resolveSlice(ptr, 4, false);
+    try std.testing.expectEqualSlices(u8, "abc\x00", payload);
+    try std.testing.expectError(error.MemoryFault, vm.resolveSlice(ptr, 5, false));
+    try vm.freeHeap(ptr);
+    try std.testing.expectError(error.MemoryFault, vm.resolveSlice(ptr, 1, false));
+    try std.testing.expectError(error.MemoryFault, vm.freeHeap(ptr));
+
+    // A forged logical length must not widen access or move the canary check.
+    const forged = try vm.allocHeap(4);
+    for (vm.heap_allocs.items) |ha| {
+        if (forged == ha.addr + 8) {
+            std.mem.writeInt(u64, ha.data[0..8], std.math.maxInt(u64), .little);
+            break;
+        }
+    }
+    try std.testing.expectError(error.MemoryFault, vm.resolveSlice(forged, 5, false));
+    try vm.freeHeap(forged);
+}
+
+test "VM rejects malformed module string-table spans without indexing out of bounds" {
+    const ir_vm_mod = @import("ir_vm.zig");
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+
+    module.init();
+    module.string_count = @intCast(module.string_offsets.len + 1);
+    try std.testing.expectError(error.InvalidFunction, ir_vm_mod.VMState.init(std.testing.allocator, module, ""));
+
+    module.init();
+    module.string_count = 1;
+    module.string_len = 1;
+    module.string_offsets[0] = 0;
+    module.string_lens[0] = 1; // missing the mandatory trailing NUL
+    module.strings[0] = 'x';
+    try std.testing.expectError(error.InvalidFunction, ir_vm_mod.VMState.init(std.testing.allocator, module, ""));
+
+    // Structural counts and register/local indices are checked before VM
+    // slices and register arrays are indexed.
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    module.fns[0].block_count = @intCast(ir_mod.MAX_BLOCKS_PER_FN + 1);
+    try std.testing.expectError(error.InvalidFunction, ir_vm_mod.VMState.init(std.testing.allocator, module, "main"));
+
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    module.fns[0].block_count = 1;
+    module.fns[0].blocks[0].inst_count = 1;
+    module.fns[0].blocks[0].insts[0] = .{ .op = .ret, .src1 = 2 };
+    try std.testing.expectError(error.InvalidFunction, ir_vm_mod.VMState.init(std.testing.allocator, module, "main"));
+}
+
+test "VM rejects oversized stack allocations before requesting host memory" {
+    const ir_vm_mod = @import("ir_vm.zig");
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    module.fns[0].block_count = 1;
+    module.fns[0].total_locals = std.math.maxInt(u32);
+    module.fns[0].blocks[0].inst_count = 1;
+    module.fns[0].blocks[0].insts[0] = .{ .op = .ret };
+    const vm = try ir_vm_mod.VMState.init(std.testing.allocator, module, "main");
+    defer vm.deinit();
+    try std.testing.expectError(error.StackOverflow, vm.run());
+
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    module.fns[0].block_count = 1;
+    module.fns[0].total_locals = 1;
+    module.fns[0].vreg_count = 2;
+    module.fns[0].blocks[0].inst_count = 2;
+    module.fns[0].blocks[0].insts[0] = .{ .op = .alloca, .dest = 1, .slot = 1, .imm = std.math.maxInt(i64) };
+    module.fns[0].blocks[0].insts[1] = .{ .op = .ret };
+    const alloca_vm = try ir_vm_mod.VMState.init(std.testing.allocator, module, "main");
+    defer alloca_vm.deinit();
+    try std.testing.expectError(error.StackOverflow, alloca_vm.run());
+}
+
+test "VM threads receive disjoint stacks and stale stack pointers trap" {
+    const ir_vm_mod = @import("ir_vm.zig");
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    const src =
+        \\fn main() -> i64 {
+        \\    let th = spawn {
+        \\        var item: i64 = 4
+        \\        @sleep_ms(1)
+        \\        item += 1
+        \\    }
+        \\    @thread_join(th)
+        \\    return 0
+        \\}
+    ;
+    var compiler = main.Compiler.initForTarget(src, "<vm_thread_stacks>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    try compiler.compileToIR(module);
+    const vm = try ir_vm_mod.VMState.init(std.testing.allocator, module, src);
+    defer vm.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try vm.run());
+    try std.testing.expectEqual(@as(usize, 1), vm.threads.items.len);
+    const thread_stack = &vm.threads.items[0].stack;
+    try std.testing.expect(thread_stack.base_addr != vm.main_stack.base_addr);
+    try std.testing.expectError(error.MemoryFault, vm.resolveSlice(thread_stack.base_addr, 1, false));
+    try std.testing.expectError(error.MemoryFault, vm.resolveSlice(vm.main_stack.base_addr, 1, false));
 }
 
 test "Security hardening: recursion depth limits, shift folding safety, and VM exit/string robustness" {
@@ -4151,6 +4297,89 @@ test "codegen: a folded [base + index*8] access keeps its operands live" {
     }
 }
 
+test "codegen: struct-field dereferences fold without moving their index or value" {
+    // `bucket.data[i]` lowers to a byte-offset add followed by a deref load/store,
+    // unlike the explicit @read_u64 path above. The fold removes that pointer
+    // add and reads the field-derived base plus scaled index at the access. Keep
+    // both addresses live across `next = i + 1`: if the allocator aliases that
+    // update onto i, the folded load/store silently drift to the next element.
+    // The expected sums are independent arithmetic: 3 * sum(1..16) = 408,
+    // then each of those sixteen cells is incremented by 100, giving 2008.
+    const src =
+        \\struct FoldBucket {
+        \\    data: *i64
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let raw = @malloc(128)
+        \\    if raw == 0 as *u8 { return 1 }
+        \\    var bucket = FoldBucket { data: raw as *i64 }
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        bucket.data[i] = (i + 1) * 3
+        \\        i = i + 1
+        \\    }
+        \\    var sum: i64 = 0
+        \\    i = 0
+        \\    while i < 16 {
+        \\        let rp = &bucket.data[i]
+        \\        let wp = &bucket.data[i]
+        \\        let next = i + 1
+        \\        let value = *rp
+        \\        *wp = value + 100
+        \\        sum = sum + value
+        \\        i = next
+        \\    }
+        \\    printInt(sum)
+        \\    var post: i64 = 0
+        \\    i = 0
+        \\    while i < 16 {
+        \\        post = post + bucket.data[i]
+        \\        i = i + 1
+        \\    }
+        \\    printInt(post)
+        \\    @free(raw)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "struct_deref_fold_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("408\n2008\n", res.stdout);
+    }
+}
+
+test "codegen: a folded struct-field dereference still traps outside its chunk" {
+    // The checked deref fold must preserve the same chunk boundary as the
+    // ordinary deref path. The eighth index is just beyond this 64-byte block.
+    const src =
+        \\struct FoldBucket {
+        \\    data: *i64
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let raw = @malloc(64)
+        \\    if raw == 0 as *u8 { return 1 }
+        \\    var bucket = FoldBucket { data: raw as *i64 }
+        \\    var i: i64 = 0
+        \\    while i < 9 {
+        \\        bucket.data[i] = i
+        \\        i = i + 1
+        \\    }
+        \\    @free(raw)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, "struct_deref_oob_" ++ @tagName(lvl));
+    }
+}
+
 test "codegen: a folded out-of-chunk store still traps at every -O level" {
     // The fold removes instructions, never checks. Writing one element past a
     // 64-byte chunk through `@ptr_add(buf, i * 8)` lands inside the heap arena
@@ -4338,6 +4567,82 @@ test "codegen: an in-place loop counter beside a swap in the same body" {
         defer std.testing.allocator.free(res.stdout);
         try std.testing.expectEqual(@as(u8, 0), res.exit_code);
         try std.testing.expectEqualStrings("-603\n369\n676\n", res.stdout);
+    }
+}
+
+test "opt: O2 unrolls copy-backed counted loops and preserves loop ifs" {
+    // After SSA destruction, `i = i + 1` commonly becomes `step = i + 1; i = copy step`.
+    // The counted-loop unroller must recognize that single-def copy form, not
+    // only a direct `i = add i, 1`, or ordinary while loops keep a compare and
+    // branch on every iteration. Keep an if-converted loop here as well: the
+    // `if` must still produce the same result when the surrounding loop is
+    // unrolled and lowered.
+    const src =
+        \\fn counted(n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    var total: i64 = 0
+        \\    while i < n {
+        \\        total = total + ((i * 17 + 13) & 255)
+        \\        i = i + 1
+        \\    }
+        \\    return total
+        \\}
+        \\
+        \\fn branched(n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    var total: i64 = 0
+        \\    while i < n {
+        \\        if (i & 3) == 0 { total = total + 7 } else { total = total + 1 }
+        \\        i = i + 1
+        \\    }
+        \\    return total
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    if counted(-1) != 0 or counted(0) != 0 or counted(1) != 13 or counted(3) != 90 or counted(4) != 154 { return 1 }
+        \\    if counted(5) != 235 or counted(7) != 448 or counted(8) != 580 or counted(9) != 729 or counted(41) != 5001 or counted(42) != 5199 { return 1 }
+        \\    if branched(-1) != 0 or branched(0) != 0 or branched(1) != 7 or branched(3) != 9 or branched(4) != 10 { return 1 }
+        \\    if branched(5) != 17 or branched(7) != 19 or branched(8) != 20 or branched(9) != 27 or branched(41) != 107 or branched(42) != 108 { return 1 }
+        \\    printInt(counted(41) + counted(42))
+        \\    printInt(branched(41) + branched(42))
+        \\    return 0
+        \\}
+    ;
+
+    // Check the optimizer actually expanded the single-step counted loop in
+    // the function body, rather than letting only the inlined call sites hide
+    // a missed optimization.
+    {
+        const module = try std.testing.allocator.create(ir_mod.IRModule);
+        defer std.testing.allocator.destroy(module);
+        var compiler = main.Compiler.initWithOpts(src, "<counted_loop_unroll>", .O2);
+        compiler.quiet = true;
+        try compiler.compileToIR(module);
+
+        var counted_unrolled = false;
+        var if_converted = false;
+        for (module.fns[0..module.fn_count]) |*f| {
+            const fsrc = module.sourceFor(f.source_id, src);
+            const fname = fsrc[f.name_start..][0..f.name_len];
+            if (std.mem.eql(u8, fname, "counted")) counted_unrolled = f.block_count > 4;
+            if (!std.mem.eql(u8, fname, "branched")) continue;
+            for (f.blocks[0..f.block_count]) |*block| {
+                for (block.insts[0..block.inst_count]) |inst| {
+                    if (inst.op == .select) if_converted = true;
+                }
+            }
+        }
+        try std.testing.expect(counted_unrolled);
+        try std.testing.expect(if_converted);
+    }
+
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "counted_loop_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("10200\n215\n", res.stdout);
     }
 }
 
@@ -5043,7 +5348,6 @@ test "langref: builtin catalogue matches the semantic analyzer" {
     }
 }
 
-
 // --- bounds-check hoisting and leaf-closure inlining ---------------------
 //
 // These two passes are what make int arithmetic in loops competitive: without
@@ -5053,6 +5357,141 @@ test "langref: builtin catalogue matches the semantic analyzer" {
 // timing.
 
 const ir_opt = @import("ir_opt.zig");
+
+fn buildByteFillLoopModule(module: *ir_mod.IRModule, hi: i64, alloc_size: i64, initial: i64, step: i64) void {
+    module.init();
+    var f = &module.fns[0];
+    ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+    f.block_count = 4;
+    f.vreg_count = 12;
+
+    f.blocks[0].label = 0;
+    f.blocks[0].inst_count = 7;
+    f.blocks[0].insts[0] = .{ .op = .const_int, .dest = 1, .imm = hi };
+    f.blocks[0].insts[1] = .{ .op = .const_int, .dest = 2, .imm = 0xA5 };
+    f.blocks[0].insts[2] = .{ .op = .const_int, .dest = 3, .imm = alloc_size };
+    f.blocks[0].insts[3] = .{ .op = .call_malloc, .dest = 4, .args = .{ 3, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1 };
+    f.blocks[0].insts[4] = .{ .op = .const_int, .dest = 5, .imm = initial };
+    f.blocks[0].insts[5] = .{ .op = .const_int, .dest = 11, .imm = step };
+    f.blocks[0].insts[6] = .{ .op = .jump, .target_block = 1 };
+
+    f.blocks[1].label = 1;
+    f.blocks[1].inst_count = 3;
+    f.blocks[1].insts[0] = .{ .op = .copy, .dest = 6, .src1 = 5 };
+    f.blocks[1].insts[1] = .{ .op = .cmp_le, .dest = 7, .src1 = 6, .src2 = 1 };
+    f.blocks[1].insts[2] = .{ .op = .cond_jump, .src1 = 7, .target_block = 2, .alt_block = 3 };
+
+    f.blocks[2].label = 2;
+    f.blocks[2].inst_count = 6;
+    f.blocks[2].insts[0] = .{ .op = .call_ptr_add, .dest = 8, .args = .{ 4, 6, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+    f.blocks[2].insts[1] = .{ .op = .call_write_byte, .args = .{ 8, 2, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+    f.blocks[2].insts[2] = .{ .op = .add, .dest = 9, .src1 = 6, .src2 = 11 };
+    f.blocks[2].insts[3] = .{ .op = .copy, .dest = 6, .src1 = 9 };
+    f.blocks[2].insts[4] = .{ .op = .cmp_le, .dest = 10, .src1 = 6, .src2 = 1 };
+    f.blocks[2].insts[5] = .{ .op = .cond_jump, .src1 = 10, .target_block = 2, .alt_block = 3 };
+
+    f.blocks[3].label = 3;
+    f.blocks[3].inst_count = 1;
+    f.blocks[3].insts[0] = .{ .op = .ret };
+    module.fn_count = 1;
+}
+
+test "constant byte-fill lowering requires an exact in-bounds zero-based loop" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+
+    buildByteFillLoopModule(module, 15, 16, 0, 1);
+    var stats = ir_opt.ByteFillLowerStats{};
+    try std.testing.expect(ir_opt.lowerConstantByteFillLoops(module, &stats));
+    try std.testing.expectEqual(@as(u32, 1), stats.loops_lowered);
+    try std.testing.expectEqual(@as(u16, 13), module.fns[0].vreg_count);
+    const entry = &module.fns[0].blocks[1];
+    try std.testing.expectEqual(ir_mod.IROp.call_memset, entry.insts[3].op);
+    try std.testing.expectEqual(@as(u16, 4), entry.insts[3].args[0]);
+    try std.testing.expectEqual(@as(u16, 2), entry.insts[3].args[1]);
+    try std.testing.expectEqual(@as(u16, 12), entry.insts[3].args[2]);
+    try std.testing.expectEqual(@as(i64, 16), entry.insts[2].imm);
+    try std.testing.expectEqual(ir_mod.IROp.jump, entry.insts[4].op);
+    try std.testing.expectEqual(@as(u16, 3), entry.insts[4].target_block);
+    try std.testing.expectEqual(ir_mod.IROp.jump, module.fns[0].blocks[2].insts[0].op);
+
+    // A requested fill extending beyond the allocation must retain checked
+    // per-access semantics; negative starts/bounds, the signed-overflow edge,
+    // and non-unit strides do not match this exact-loop conversion either.
+    inline for (.{
+        .{ 15, 15, 0, 1 },
+        .{ 15, 16, -1, 1 },
+        .{ -1, 16, 0, 1 },
+        .{ std.math.maxInt(i64), std.math.maxInt(i64), 0, 1 },
+        .{ 15, 16, 0, 2 },
+    }) |case| {
+        buildByteFillLoopModule(module, case[0], case[1], case[2], case[3]);
+        stats = .{};
+        try std.testing.expect(!ir_opt.lowerConstantByteFillLoops(module, &stats));
+        try std.testing.expectEqual(@as(u32, 0), stats.loops_lowered);
+        try std.testing.expectEqual(ir_mod.IROp.call_write_byte, module.fns[0].blocks[2].insts[1].op);
+        try std.testing.expect(!module.fns[0].blocks[2].insts[1].unchecked_access);
+    }
+
+    buildByteFillLoopModule(module, 15, 16, 0, 1);
+    module.fns[0].blocks[0].insts[3].struct_alloc = true;
+    stats = .{};
+    try std.testing.expect(!ir_opt.lowerConstantByteFillLoops(module, &stats));
+    try std.testing.expectEqual(@as(u32, 0), stats.loops_lowered);
+    try std.testing.expectEqual(ir_mod.IROp.call_write_byte, module.fns[0].blocks[2].insts[1].op);
+
+    // Publishing the allocation to a worker before the fill could make the
+    // store-by-store progress observable; do not coalesce that loop.
+    buildByteFillLoopModule(module, 15, 16, 0, 1);
+    module.fns[0].blocks[0].insts[6] = .{ .op = .copy, .dest = 12, .src1 = 4 };
+    module.fns[0].blocks[0].insts[7] = .{ .op = .call_thread_create, .args = .{ 3, 12, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+    module.fns[0].blocks[0].insts[8] = .{ .op = .jump, .target_block = 1 };
+    module.fns[0].blocks[0].inst_count = 9;
+    module.fns[0].vreg_count = 13;
+    stats = .{};
+    try std.testing.expect(!ir_opt.lowerConstantByteFillLoops(module, &stats));
+    try std.testing.expectEqual(@as(u32, 0), stats.loops_lowered);
+    try std.testing.expectEqual(ir_mod.IROp.call_write_byte, module.fns[0].blocks[2].insts[1].op);
+
+    // A free on the path from allocation to the preheader invalidates the
+    // whole-range proof; preserve the original per-store checks.
+    buildByteFillLoopModule(module, 15, 16, 0, 1);
+    module.fns[0].blocks[0].insts[6] = .{ .op = .call_free, .args = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1 };
+    module.fns[0].blocks[0].insts[7] = .{ .op = .jump, .target_block = 1 };
+    module.fns[0].blocks[0].inst_count = 8;
+    stats = .{};
+    try std.testing.expect(!ir_opt.lowerConstantByteFillLoops(module, &stats));
+    try std.testing.expectEqual(@as(u32, 0), stats.loops_lowered);
+    try std.testing.expectEqual(ir_mod.IROp.call_write_byte, module.fns[0].blocks[2].insts[1].op);
+}
+
+test "O2 byte-fill lowering preserves stored bytes" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(16)
+        \\    var i: i64 = 0
+        \\    while i <= 15 {
+        \\        @write_u8(@ptr_add(buf, i), 165)
+        \\        i += 1
+        \\    }
+        \\    var sum: i64 = 0
+        \\    var j: i64 = 0
+        \\    while j <= 15 {
+        \\        sum += @read_u8(@ptr_add(buf, j)) as i64
+        \\        j += 1
+        \\    }
+        \\    printInt(sum)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const result = try runElfCapture(std.testing.allocator, elf, "byte_fill_lowering");
+    defer std.testing.allocator.free(result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    try std.testing.expectEqualStrings("2640\n", result.stdout);
+}
 
 fn buildHoistLoopModule(module: *ir_mod.IRModule) void {
     module.init();
@@ -5133,6 +5572,102 @@ test "bounds-check hoisting stays disabled: no loop shape may produce unchecked 
     try std.testing.expect(!module.fns[0].blocks[2].insts[1].unchecked_access);
 }
 
+/// Build the canonical `while`-loop deref shape the hoist pass must now fire
+/// on: a preheader entry test, a header carrying the frontend's pointer-index
+/// wraparound guard (`cond_jump` to a pure `unreachable_trap` block), a body
+/// whose only access is `deref_load(base + i*8)`, and a backedge test. The
+/// trap block is the second "exit" that previously disqualified every real
+/// `while` kernel; step 2b now recognises it as a trap, not a control-flow
+/// exit, so the pass can hoist the access behind one span guard.
+fn buildHoistFireModule(module: *ir_mod.IRModule) void {
+    module.init();
+    const bias: i64 = @as(i64, 1) << 59;
+    const lim: i64 = @as(i64, 1) << 60;
+    var f = &module.fns[0];
+    ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+    f.block_count = 5;
+    f.vreg_count = 16;
+
+    // B0 preheader: base/n/iv consts, entry test `n > 0`, cond_jump -> header or exit.
+    f.blocks[0].label = 0;
+    f.blocks[0].inst_count = 5;
+    f.blocks[0].insts[0] = .{ .op = .const_int, .dest = 1, .imm = 1000 }; // base
+    f.blocks[0].insts[1] = .{ .op = .const_int, .dest = 2, .imm = 20 }; // n (bound)
+    f.blocks[0].insts[2] = .{ .op = .const_int, .dest = 3, .imm = 0 }; // iv init
+    f.blocks[0].insts[3] = .{ .op = .cmp_gt, .dest = 14, .src1 = 2, .src2 = 3 };
+    f.blocks[0].insts[4] = .{ .op = .cond_jump, .src1 = 14, .target_block = 1, .alt_block = 3 };
+
+    // B1 header: wraparound guard `iv + 2^59 < 2^60`, cond_jump -> body or trap.
+    f.blocks[1].label = 1;
+    f.blocks[1].inst_count = 5;
+    f.blocks[1].insts[0] = .{ .op = .const_int, .dest = 4, .imm = bias };
+    f.blocks[1].insts[1] = .{ .op = .const_int, .dest = 5, .imm = lim };
+    f.blocks[1].insts[2] = .{ .op = .add, .dest = 12, .src1 = 3, .src2 = 4 };
+    f.blocks[1].insts[3] = .{ .op = .ucmp_lt, .dest = 13, .src1 = 12, .src2 = 5 };
+    f.blocks[1].insts[4] = .{ .op = .cond_jump, .src1 = 13, .target_block = 2, .alt_block = 4 };
+
+    // B2 body: the single deref access `*(base + (iv<<3))`, then the increment
+    // and backedge test `iv < n`.
+    f.blocks[2].label = 2;
+    f.blocks[2].inst_count = 9;
+    f.blocks[2].insts[0] = .{ .op = .const_int, .dest = 6, .imm = 3 }; // shift
+    f.blocks[2].insts[1] = .{ .op = .const_int, .dest = 7, .imm = 1 }; // step
+    f.blocks[2].insts[2] = .{ .op = .shl, .dest = 8, .src1 = 3, .src2 = 6 };
+    f.blocks[2].insts[3] = .{ .op = .add, .dest = 9, .src1 = 1, .src2 = 8 }; // addr
+    f.blocks[2].insts[4] = .{ .op = .deref_load, .dest = 10, .src1 = 9 }; // the access
+    f.blocks[2].insts[5] = .{ .op = .add, .dest = 11, .src1 = 3, .src2 = 7 };
+    f.blocks[2].insts[6] = .{ .op = .copy, .dest = 3, .src1 = 11 }; // iv = iv + 1
+    f.blocks[2].insts[7] = .{ .op = .cmp_lt, .dest = 15, .src1 = 3, .src2 = 2 };
+    f.blocks[2].insts[8] = .{ .op = .cond_jump, .src1 = 15, .target_block = 1, .alt_block = 3 };
+
+    // B3 exit.
+    f.blocks[3].label = 3;
+    f.blocks[3].inst_count = 1;
+    f.blocks[3].insts[0] = .{ .op = .ret };
+
+    // B4 pure trap sink (the wraparound guard's alt edge).
+    f.blocks[4].label = 4;
+    f.blocks[4].inst_count = 1;
+    f.blocks[4].insts[0] = .{ .op = .unreachable_trap };
+    module.fn_count = 1;
+}
+
+test "bounds-check hoisting fires on a proven while-loop deref span" {
+    // Companion to "bounds-check hoisting stays disabled": that test pins the
+    // pass as a no-op on shapes it must reject; this one asserts it actually
+    // fires on the real `while`-loop deref shape (with the frontend's
+    // wraparound trap block) and replaces the per-access check with one span
+    // guard. Without the step 2b trap-exit relaxation this loop is rejected
+    // and `loops_hoisted` stays 0.
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    buildHoistFireModule(module);
+
+    var stats = ir_opt.BoundsHoistStats{};
+    const fired = ir_opt.hoistBoundsChecks(module, &stats);
+    try std.testing.expectEqual(true, fired);
+    try std.testing.expect(stats.loops_hoisted >= 1);
+    try std.testing.expect(stats.accesses_rewritten >= 1);
+
+    // The deref access lost its per-access check (the guard block's insertion
+    // shifts block indices, so scan for the access rather than indexing it).
+    var saw_unchecked = false;
+    var saw_guard = false;
+    for (0..module.fns[0].block_count) |bi| {
+        for (0..module.fns[0].blocks[bi].inst_count) |ii| {
+            const op = module.fns[0].blocks[bi].insts[ii].op;
+            if (op == .deref_load and module.fns[0].blocks[bi].insts[ii].unchecked_access) {
+                saw_unchecked = true;
+            }
+            if (op == .bounds_hoist_guard) {
+                saw_guard = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_unchecked);
+    try std.testing.expect(saw_guard);
+}
+
 test "heap-internal out-of-chunk loop traps identically at -O0, -O1 and -O2" {
     // Issue #2 PoC, end to end. A 64-byte chunk read through
     // @read_u64(@ptr_add(buf, i * 8)) for i in 0..15: from i = 8 the address
@@ -5202,6 +5737,12 @@ fn dedupRead64(dest: u16, addr: u16) ir_mod.IRInst {
 fn dedupWrite64(addr: u16, val: u16) ir_mod.IRInst {
     return .{ .op = .call_write_u64, .dest = 0, .args = .{ addr, val, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
 }
+fn dedupDerefRead64(dest: u16, addr: u16) ir_mod.IRInst {
+    return .{ .op = .deref_load, .dest = dest, .src1 = addr };
+}
+fn dedupDerefWrite64(addr: u16, val: u16) ir_mod.IRInst {
+    return .{ .op = .deref_store, .dest = 0, .src1 = addr, .src2 = val };
+}
 fn dedupRead8(dest: u16, addr: u16) ir_mod.IRInst {
     return .{ .op = .call_read_byte, .dest = dest, .args = .{ addr, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1 };
 }
@@ -5267,6 +5808,227 @@ test "dedupAccessChecks unchecks a second access to an already-checked address" 
         .{ .op = .ret },
     }, got[0..4]);
     try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, got[0..4]);
+}
+
+test "dedupAccessChecks shares checks across direct dereferences and equivalent adds" {
+    var got: [8]bool = undefined;
+
+    // The native ordinary-dereference path and the C backend both check these
+    // at 8-byte width. A read's check can cover a same-address dereference
+    // store until the store itself, after which anchors are deliberately reset.
+    try runDedup(std.testing.allocator, &.{
+        dedupDerefRead64(9, 7),
+        dedupDerefWrite64(7, 9),
+        dedupDerefRead64(10, 7),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, got[0..4]);
+
+    // Real f64 read-modify-write loops perform floating arithmetic between
+    // the load and store. Scalar FP instructions do not invalidate the checked
+    // chunk, so they should not prevent the store from reusing that proof.
+    try runDedup(std.testing.allocator, &.{
+        dedupDerefRead64(9, 7),
+        .{ .op = .fmul, .dest = 10, .src1 = 9, .src2 = 4 },
+        .{ .op = .fadd, .dest = 11, .src1 = 9, .src2 = 10 },
+        dedupDerefWrite64(7, 11),
+        dedupDerefRead64(12, 7),
+        .{ .op = .ret },
+    }, got[0..6]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, true, false, false }, got[0..6]);
+
+    // Ordinary pointer indexing can be lowered to `.add` rather than
+    // `@ptr_add`. Separate additions over the same unredefined operands name
+    // the same address, so the second access must not pay another check.
+    try runDedup(std.testing.allocator, &.{
+        .{ .op = .add, .dest = 7, .src1 = 1, .src2 = 3 },
+        .{ .op = .add, .dest = 8, .src1 = 1, .src2 = 3 },
+        dedupDerefRead64(9, 7),
+        dedupDerefWrite64(8, 9),
+        .{ .op = .ret },
+    }, got[0..5]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, true, false }, got[0..5]);
+
+    // Builtin and ordinary dereference forms use the same 8-byte check when
+    // they address the same pointer. This pins cross-op check coverage.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupDerefRead64(9, 7),
+        dedupWrite64(7, 9),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, got[0..4]);
+
+    // If an addition overwrites one of its input vregs, do not retain a
+    // structural identity that would refer to that vreg's new value.
+    try runDedup(std.testing.allocator, &.{
+        .{ .op = .add, .dest = 1, .src1 = 1, .src2 = 3 },
+        .{ .op = .add, .dest = 8, .src1 = 1, .src2 = 3 },
+        dedupDerefRead64(9, 1),
+        dedupDerefWrite64(8, 9),
+        .{ .op = .ret },
+    }, got[0..5]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false }, got[0..5]);
+}
+
+test "O2 redundant direct-dereference checks preserve native, VM, and C results" {
+    const source =
+        \\fn update(p: *i64, n: i64, reps: i64) -> i64 {
+        \\    var k: i64 = 0
+        \\    while k < reps {
+        \\        var i: i64 = 0
+        \\        while i < n {
+        \\            p[i] = p[i] + 1
+        \\            i += 1
+        \\        }
+        \\        k += 1
+        \\    }
+        \\    return p[n / 2]
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = @malloc(32) as *i64
+        \\    if p == 0 as *i64 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 4 { p[i] = i i += 1 }
+        \\    let result = update(p, 4, 5)
+        \\    printInt(result)
+        \\    @free(p as *u8)
+        \\    return 0
+        \\}
+    ;
+    const expected = "7\n";
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const native = try runElfCapture(std.testing.allocator, elf, "dedup_deref_native");
+    defer std.testing.allocator.free(native.stdout);
+    try std.testing.expectEqual(@as(u8, 0), native.exit_code);
+    try std.testing.expectEqualStrings(expected, native.stdout);
+
+    var vm_compiler = main.Compiler.initForTarget(source, "<dedup_vm>", .O2, main.Target.host(), .vm);
+    vm_compiler.quiet = true;
+    var vm = try vm_compiler.runInVM(&[_][]const u8{"dedup_vm"}, true);
+    defer vm.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm.exit_code);
+    try std.testing.expectEqualStrings(expected, vm.stdout);
+
+    var c_compiler = main.Compiler.initForTarget(source, "<dedup_c>", .O2, main.Target.host(), .c);
+    c_compiler.quiet = true;
+    const c_bin = try c_compiler.compile();
+    defer std.heap.page_allocator.free(c_bin);
+    const c_result = try runElfCapture(std.testing.allocator, c_bin, "dedup_deref_c");
+    defer std.testing.allocator.free(c_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), c_result.exit_code);
+    try std.testing.expectEqualStrings(expected, c_result.stdout);
+}
+
+test "an out-of-chunk direct-dereference read-modify-write traps identically at -O0, -O1 and -O2" {
+    // Safety half of the direct-dereference check-dedup path. `p[i] = p[i] + 1`
+    // lowers to `deref_load`/`deref_store`, which `accessCheckKind` now treats
+    // as 8-byte accesses. dedupAccessChecks may drop the *second* check of the
+    // pair, so a loop that walks past its 64-byte chunk must still trap at the
+    // first access, exactly as it does unoptimized. A pass that unchecked the
+    // leading `deref_load` instead would turn this into a silent out-of-bounds
+    // write — the release-only memory bug class Issue #2 pinned. The builtin
+    // `@write_u64(@ptr_add(...))` form is covered by the sibling test above;
+    // this one pins the ordinary-dereference lowering the dedup change targets.
+    const src =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(64) as *i64
+        \\    if p == 0 as *i64 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        p[i] = p[i] + 1
+        \\        i += 1
+        \\    }
+        \\    printInt(0)
+        \\    @free(p as *u8)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, "deref_rmw_oob_" ++ @tagName(lvl));
+    }
+
+    // Control: the same direct-dereference RMW fully inside the chunk must still
+    // compile and run correctly at -O2 (the dedup keeps the leading check, so a
+    // legitimate bulk loop is unaffected).
+    const ok_src =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(128) as *i64
+        \\    if p == 0 as *i64 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 16 { p[i] = i i += 1 }
+        \\    var s: i64 = 0
+        \\    i = 0
+        \\    while i < 16 { s = s + p[i] i += 1 }
+        \\    printInt(s)
+        \\    @free(p as *u8)
+        \\    return 0
+        \\}
+    ;
+    const ok_elf = try compileSourceWithOpt(ok_src, .O2);
+    defer std.testing.allocator.free(ok_elf);
+    const ok_res = try runElfCapture(std.testing.allocator, ok_elf, "deref_rmw_inbounds");
+    defer std.testing.allocator.free(ok_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), ok_res.exit_code);
+    try std.testing.expectEqualStrings("120\n", ok_res.stdout); // sum(0..15)
+}
+
+test "O2 floating direct-dereference check reuse preserves native, VM, and C results" {
+    const source =
+        \\fn update(p: *f64, n: i64, reps: i64) -> f64 {
+        \\    var k: i64 = 0
+        \\    while k < reps {
+        \\        var i: i64 = 0
+        \\        while i < n {
+        \\            p[i] = p[i] * 1.5 + 0.25
+        \\            i += 1
+        \\        }
+        \\        k += 1
+        \\    }
+        \\    return p[n / 2]
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = @malloc(24) as *f64
+        \\    if p == 0 as *f64 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 3 { p[i] = i as f64 i += 1 }
+        \\    let result = update(p, 3, 4)
+        \\    @free(p as *u8)
+        \\    if result <= 7.0 or result >= 7.1 { return 2 }
+        \\    printInt(1)
+        \\    return 0
+        \\}
+    ;
+    const expected = "1\n";
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const native = try runElfCapture(std.testing.allocator, elf, "dedup_fp_native");
+    defer std.testing.allocator.free(native.stdout);
+    try std.testing.expectEqual(@as(u8, 0), native.exit_code);
+    try std.testing.expectEqualStrings(expected, native.stdout);
+
+    var vm_compiler = main.Compiler.initForTarget(source, "<dedup_fp_vm>", .O2, main.Target.host(), .vm);
+    vm_compiler.quiet = true;
+    var vm = try vm_compiler.runInVM(&[_][]const u8{"dedup_fp_vm"}, true);
+    defer vm.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm.exit_code);
+    try std.testing.expectEqualStrings(expected, vm.stdout);
+
+    var c_compiler = main.Compiler.initForTarget(source, "<dedup_fp_c>", .O2, main.Target.host(), .c);
+    c_compiler.quiet = true;
+    const c_bin = try c_compiler.compile();
+    defer std.heap.page_allocator.free(c_bin);
+    const c_result = try runElfCapture(std.testing.allocator, c_bin, "dedup_fp_c");
+    defer std.testing.allocator.free(c_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), c_result.exit_code);
+    try std.testing.expectEqualStrings(expected, c_result.stdout);
 }
 
 test "dedupAccessChecks keeps every check it cannot prove redundant" {
@@ -5583,96 +6345,96 @@ test "a folded access whose index was spilled keeps its index" {
     // per iteration, so 100 iterations give 100. -O0 and -O1 do not fold and
     // were always right.
     const cases = .{
-        .{ .tag = "u64", .expected = "19801\n", .src =
-        \\fn main() -> i64 {
-        \\    let buf = @malloc(512)
-        \\    if buf == 0 as *u8 { return 1 }
-        \\    var w: i64 = 0
-        \\    while w < 64 {
-        \\        @write_u64(@ptr_add(buf, w * 8), w + 1)
-        \\        w += 1
-        \\    }
-        \\    var a0: i64 = 0
-        \\    var a1: i64 = 0
-        \\    var a2: i64 = 0
-        \\    var a3: i64 = 0
-        \\    var a4: i64 = 0
-        \\    var a5: i64 = 0
-        \\    var a6: i64 = 0
-        \\    var a7: i64 = 0
-        \\    var a8: i64 = 0
-        \\    var a9: i64 = 0
-        \\    var a10: i64 = 0
-        \\    var a11: i64 = 0
-        \\    var off: i64 = 2
-        \\    var j: i64 = 0
-        \\    while j < 32 {
-        \\        let p = @ptr_add(buf, (off + j) * 8)
-        \\        let v = @read_u64(p) as i64
-        \\        a0 += v
-        \\        a1 += v + 1
-        \\        a2 += v * 2
-        \\        a3 += v * 3
-        \\        a4 += v - j
-        \\        a5 += v + j
-        \\        a6 += v % 7
-        \\        a7 += v % 5
-        \\        a8 += v * j
-        \\        a9 += v - off
-        \\        a10 += v + off
-        \\        a11 += v * off
-        \\        j += 1
-        \\    }
-        \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
-        \\    @free(buf)
-        \\    return 0
-        \\}
-        },
-        .{ .tag = "u8", .expected = "19099\n", .src =
-        \\fn main() -> i64 {
-        \\    let buf = @malloc(512)
-        \\    if buf == 0 as *u8 { return 1 }
-        \\    var w: i64 = 0
-        \\    while w < 200 {
-        \\        @write_u8(@ptr_add(buf, w), (w % 7) as u8)
-        \\        w += 1
-        \\    }
-        \\    var a0: i64 = 0
-        \\    var a1: i64 = 0
-        \\    var a2: i64 = 0
-        \\    var a3: i64 = 0
-        \\    var a4: i64 = 0
-        \\    var a5: i64 = 0
-        \\    var a6: i64 = 0
-        \\    var a7: i64 = 0
-        \\    var a8: i64 = 0
-        \\    var a9: i64 = 0
-        \\    var a10: i64 = 0
-        \\    var a11: i64 = 0
-        \\    var off: i64 = 2
-        \\    var j: i64 = 0
-        \\    while j < 100 {
-        \\        let p = @ptr_add(buf, off + j)
-        \\        let v = @read_u8(p) as i64
-        \\        a0 += v
-        \\        a1 += v + 1
-        \\        a2 += v * 2
-        \\        a3 += v * 3
-        \\        a4 += v - j
-        \\        a5 += v + j
-        \\        a6 += v % 7
-        \\        a7 += v % 5
-        \\        a8 += v * j
-        \\        a9 += v - off
-        \\        a10 += v + off
-        \\        a11 += v * off
-        \\        j += 1
-        \\    }
-        \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
-        \\    @free(buf)
-        \\    return 0
-        \\}
-        },
+        .{ .tag = "u64", .expected = "19801\n", .src = (
+            \\fn main() -> i64 {
+            \\    let buf = @malloc(512)
+            \\    if buf == 0 as *u8 { return 1 }
+            \\    var w: i64 = 0
+            \\    while w < 64 {
+            \\        @write_u64(@ptr_add(buf, w * 8), w + 1)
+            \\        w += 1
+            \\    }
+            \\    var a0: i64 = 0
+            \\    var a1: i64 = 0
+            \\    var a2: i64 = 0
+            \\    var a3: i64 = 0
+            \\    var a4: i64 = 0
+            \\    var a5: i64 = 0
+            \\    var a6: i64 = 0
+            \\    var a7: i64 = 0
+            \\    var a8: i64 = 0
+            \\    var a9: i64 = 0
+            \\    var a10: i64 = 0
+            \\    var a11: i64 = 0
+            \\    var off: i64 = 2
+            \\    var j: i64 = 0
+            \\    while j < 32 {
+            \\        let p = @ptr_add(buf, (off + j) * 8)
+            \\        let v = @read_u64(p) as i64
+            \\        a0 += v
+            \\        a1 += v + 1
+            \\        a2 += v * 2
+            \\        a3 += v * 3
+            \\        a4 += v - j
+            \\        a5 += v + j
+            \\        a6 += v % 7
+            \\        a7 += v % 5
+            \\        a8 += v * j
+            \\        a9 += v - off
+            \\        a10 += v + off
+            \\        a11 += v * off
+            \\        j += 1
+            \\    }
+            \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
+            \\    @free(buf)
+            \\    return 0
+            \\}
+        ) },
+        .{ .tag = "u8", .expected = "19099\n", .src = (
+            \\fn main() -> i64 {
+            \\    let buf = @malloc(512)
+            \\    if buf == 0 as *u8 { return 1 }
+            \\    var w: i64 = 0
+            \\    while w < 200 {
+            \\        @write_u8(@ptr_add(buf, w), (w % 7) as u8)
+            \\        w += 1
+            \\    }
+            \\    var a0: i64 = 0
+            \\    var a1: i64 = 0
+            \\    var a2: i64 = 0
+            \\    var a3: i64 = 0
+            \\    var a4: i64 = 0
+            \\    var a5: i64 = 0
+            \\    var a6: i64 = 0
+            \\    var a7: i64 = 0
+            \\    var a8: i64 = 0
+            \\    var a9: i64 = 0
+            \\    var a10: i64 = 0
+            \\    var a11: i64 = 0
+            \\    var off: i64 = 2
+            \\    var j: i64 = 0
+            \\    while j < 100 {
+            \\        let p = @ptr_add(buf, off + j)
+            \\        let v = @read_u8(p) as i64
+            \\        a0 += v
+            \\        a1 += v + 1
+            \\        a2 += v * 2
+            \\        a3 += v * 3
+            \\        a4 += v - j
+            \\        a5 += v + j
+            \\        a6 += v % 7
+            \\        a7 += v % 5
+            \\        a8 += v * j
+            \\        a9 += v - off
+            \\        a10 += v + off
+            \\        a11 += v * off
+            \\        j += 1
+            \\    }
+            \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
+            \\    @free(buf)
+            \\    return 0
+            \\}
+        ) },
     };
     inline for (cases) |c| {
         inline for (.{ .O0, .O1, .O2 }) |lvl| {
@@ -5975,11 +6737,11 @@ test "freeProvenLocalStructs keeps a block published into another object" {
     try std.testing.expectEqual(false, freed_v21);
 }
 
-test "freeProvenLocalStructs keeps a block used outside its own block" {
+test "freeProvenLocalStructs releases a block after its cross-block last use" {
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
-    // The literal is built in B0 and consumed in B1, so no point in B0 runs
-    // exactly once after the last use.
+    // The literal is built in B0 and consumed in its single-successor B1.
+    // The free can be placed after that use, before the return.
     const caller_b0 = [_]ir_mod.IRInst{
         slConst(20, 24),
         slMalloc(21, 20, true),
@@ -5995,7 +6757,12 @@ test "freeProvenLocalStructs keeps a block used outside its own block" {
     _ = ir_opt.freeProvenLocalStructs(module);
 
     try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
-    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 1, .call_free));
+    const b = &module.fns[1].blocks[1];
+    try std.testing.expectEqual(@as(usize, 1), slCountOp(&module.fns[1], 1, .call_free));
+    try std.testing.expectEqual(ir_mod.IROp.call, b.insts[0].op);
+    try std.testing.expectEqual(ir_mod.IROp.call_free, b.insts[1].op);
+    try std.testing.expectEqual(@as(u16, 21), b.insts[1].args[0]);
+    try std.testing.expectEqual(ir_mod.IROp.ret, b.insts[2].op);
 }
 
 test "freeProvenLocalStructs leaves a plain @malloc alone" {
@@ -6372,4 +7139,899 @@ test "a runtime modulo's divisor survives an inlined zero-fill" {
     try std.testing.expect(!vm_res.trapped);
     try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+test "VM vector operations use checked virtual memory and preserve writes" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(16) as *f64
+        \\    p[0] = 2.0
+        \\    p[1] = 3.0
+        \\    @vec_axpy(p, 2.0, p, 2)
+        \\    let sum = @vec_dot(p, p, 2)
+        \\    @free(p as *u8)
+        \\    if sum == 117.0 { return 0 }
+        \\    return 1
+        \\}
+    ;
+    var compiler = main.Compiler.initForTarget(source, "<vec_vm>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var result = try compiler.runInVM(&[_][]const u8{"vec_vm"}, true);
+    defer result.deinit(std.heap.page_allocator);
+    try std.testing.expect(!result.trapped);
+    try std.testing.expectEqual(@as(i64, 0), result.exit_code);
+}
+
+test "native vector fallback is portable and preserves scalar results" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(40) as *f64
+        \\    p[0] = 1.0
+        \\    p[1] = 2.0
+        \\    p[2] = 3.0
+        \\    p[3] = 4.0
+        \\    p[4] = 5.0
+        \\    @vec_axpy(p, 2.0, p, 5)
+        \\    let sum = @vec_dot(p, p, 5)
+        \\    @free(p as *u8)
+        \\    if sum == 495.0 { return 0 }
+        \\    return 1
+        \\}
+    ;
+    const elf = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(elf);
+    const result = try runElfCapture(std.testing.allocator, elf, "vec_fallback");
+    defer std.testing.allocator.free(result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+}
+
+test "native vector fallback checks allocation bounds" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(8) as *f64
+        \\    p[0] = 1.0
+        \\    let sum = @vec_dot(p, p, 2)
+        \\    @free(p as *u8)
+        \\    if sum > 0.0 { return 1 }
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(source, .O0);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "vec_oob");
+}
+
+test "native vec axpy preserves sequential results for overlap and tails" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(80) as *f64
+        \\    let q = @malloc(80) as *f64
+        \\    var n: i64 = 0
+        \\    while n <= 9 {
+        \\        var mode: i64 = 0
+        \\        while mode < 3 {
+        \\            var i: i64 = 0
+        \\            while i < 10 { p[i] = (i + 1) as f64 q[i] = (i + 1) as f64 i = i + 1 }
+        \\            let dest = if mode == 1 { @ptr_add(p as *u8, 8) as *f64 } else { p }
+        \\            let src = if mode == 2 { @ptr_add(p as *u8, 8) as *f64 } else { p }
+        \\            let refdest = if mode == 1 { @ptr_add(q as *u8, 8) as *f64 } else { q }
+        \\            let refsrc = if mode == 2 { @ptr_add(q as *u8, 8) as *f64 } else { q }
+        \\            @vec_axpy(dest, 0.5, src, n)
+        \\            i = 0
+        \\            while i < n { refdest[i] = refdest[i] + 0.5 * refsrc[i] i = i + 1 }
+        \\            i = 0
+        \\            while i < 10 { if p[i] != q[i] { return 1 } i = i + 1 }
+        \\            mode = mode + 1
+        \\        }
+        \\        n = n + 1
+        \\    }
+        \\    @free(p as *u8)
+        \\    @free(q as *u8)
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |level| {
+        for ([_]main.Backend.CpuMode{ .baseline, .host }) |mode| {
+            const elf = try compileSourceCpuMode(source, level, mode);
+            defer std.testing.allocator.free(elf);
+            const result = try runElfCapture(std.testing.allocator, elf, "vec_overlap");
+            defer std.testing.allocator.free(result.stdout);
+            try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+        }
+    }
+}
+
+test "native vec axpy checks both spans and accepts empty null spans" {
+    const sources = [_][]const u8{
+        \\fn main() -> i64 {
+        \\    let a = @malloc(8) as *f64
+        \\    let b = @malloc(16) as *f64
+        \\    @vec_axpy(a, 1.0, b, 2)
+        \\    @free(a as *u8) @free(b as *u8)
+        \\    return 0
+        \\}
+        ,
+        \\fn main() -> i64 {
+        \\    let a = @malloc(16) as *f64
+        \\    let b = @malloc(8) as *f64
+        \\    @vec_axpy(a, 1.0, b, 2)
+        \\    @free(a as *u8) @free(b as *u8)
+        \\    return 0
+        \\}
+        ,
+    };
+    for (sources) |source| {
+        const elf = try compileSourceCpuMode(source, .O2, .baseline);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, "vec_axpy_oob");
+    }
+    const empty =
+        \\fn main() -> i64 {
+        \\    let p = 0 as *f64
+        \\    @vec_axpy(p, 1.0, p, 0)
+        \\    @vec_axpy(p, 1.0, p, -1)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceCpuMode(empty, .O2, .baseline);
+    defer std.testing.allocator.free(elf);
+    const result = try runElfCapture(std.testing.allocator, elf, "vec_axpy_empty");
+    defer std.testing.allocator.free(result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+}
+
+test "native vec axpy four-lane path matches scalar on disjoint unaligned buffers" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let raw_p = @malloc(145)
+        \\    let raw_x = @malloc(145)
+        \\    let raw_q = @malloc(145)
+        \\    let p = @ptr_add(raw_p, 1) as *f64
+        \\    let x = @ptr_add(raw_x, 1) as *f64
+        \\    let q = @ptr_add(raw_q, 1) as *f64
+        \\    var n: i64 = 0
+        \\    while n <= 17 {
+        \\        var i: i64 = 0
+        \\        while i < 18 {
+        \\            p[i] = (i + 1) as f64
+        \\            q[i] = (i + 1) as f64
+        \\            x[i] = (18 - i) as f64
+        \\            i = i + 1
+        \\        }
+        \\        @vec_axpy(p, 0.5, x, n)
+        \\        i = 0
+        \\        while i < n { q[i] = q[i] + 0.5 * x[i] i = i + 1 }
+        \\        i = 0
+        \\        while i < 18 { if p[i] != q[i] { return 1 } i = i + 1 }
+        \\        n = n + 1
+        \\    }
+        \\    @free(raw_p) @free(raw_x) @free(raw_q)
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |level| {
+        for ([_]main.Backend.CpuMode{ .baseline, .host }) |mode| {
+            const elf = try compileSourceCpuMode(source, level, mode);
+            defer std.testing.allocator.free(elf);
+            const result = try runElfCapture(std.testing.allocator, elf, "vec_disjoint");
+            defer std.testing.allocator.free(result.stdout);
+            try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+        }
+    }
+}
+
+test "native vector dispatch selects AVX512, AVX2, and SSE2 with safe fallbacks" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(136) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 17 { p[i] = (i + 1) as f64 i = i + 1 }
+        \\    @vec_axpy(p, 0.5, p, 17)
+        \\    i = 0
+        \\    while i < 17 { if p[i] != ((i + 1) as f64) * 1.5 { return 1 } i = i + 1 }
+        \\    @free(p as *u8)
+        \\    return 0
+        \\}
+    ;
+    const host = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(host);
+    const base = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(base);
+    const mul_ymm = "\xc5\xf5\x59\xc8";
+    const mul_zmm = "\x62\xf1\xf5\x48\x59\xc8";
+    const load_zmm = "\x62\xf1\xfd\x48\x10\x0e";
+    const xgetbv = "\x0f\x01\xd0";
+    const set_avx2_flag = "\xc6\x04\x25\xb8\x00\x00\x01\x01";
+    const set_avx512_flag = "\xc6\x04\x25\xba\x00\x00\x01\x01";
+    try std.testing.expect(std.mem.indexOf(u8, host, mul_ymm) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, mul_zmm) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, load_zmm) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, xgetbv) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, set_avx2_flag) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, set_avx512_flag) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, "\xc4\xe2\xfd\xa8\x0f") == null);
+    try std.testing.expect(std.mem.indexOf(u8, base, mul_ymm) == null);
+    try std.testing.expect(std.mem.indexOf(u8, base, mul_zmm) == null);
+    try std.testing.expect(std.mem.indexOf(u8, base, xgetbv) == null);
+    try std.testing.expect(std.mem.indexOf(u8, base, set_avx512_flag) == null);
+    // Run the detected path first (AVX-512F on capable hosts; AVX2 otherwise).
+    const detected = try runElfCapture(std.testing.allocator, host, "vec_detected_cpu");
+    defer std.testing.allocator.free(detected.stdout);
+    try std.testing.expectEqual(@as(u8, 0), detected.exit_code);
+
+    // Keep AVX-512 detection enabled while forcing AVX2 off; AVX-512 must stand
+    // on its own guarded state check and still complete the exact update.
+    var avx512_only = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(avx512_only);
+    const avx2_off_for_zmm = std.mem.indexOf(u8, avx512_only, set_avx2_flag) orelse return error.MissingAvx2Dispatch;
+    avx512_only[avx2_off_for_zmm + set_avx2_flag.len - 1] = 0;
+    const avx512_result = try runElfCapture(std.testing.allocator, avx512_only, "vec_forced_avx512");
+    defer std.testing.allocator.free(avx512_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), avx512_result.exit_code);
+
+    // Force AVX-512 off to exercise the AVX2 path on this host.
+    var avx2_only = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(avx2_only);
+    const avx512_off = std.mem.indexOf(u8, avx2_only, set_avx512_flag) orelse return error.MissingAvx512Dispatch;
+    avx2_only[avx512_off + set_avx512_flag.len - 1] = 0;
+    const avx2_result = try runElfCapture(std.testing.allocator, avx2_only, "vec_forced_avx2");
+    defer std.testing.allocator.free(avx2_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), avx2_result.exit_code);
+
+    // Force both wide paths off to exercise the portable SSE2 fallback.
+    var fallback = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(fallback);
+    const avx2_off = std.mem.indexOf(u8, fallback, set_avx2_flag) orelse return error.MissingAvx2Dispatch;
+    const avx512_fallback_off = std.mem.indexOf(u8, fallback, set_avx512_flag) orelse return error.MissingAvx512Dispatch;
+    fallback[avx2_off + set_avx2_flag.len - 1] = 0;
+    fallback[avx512_fallback_off + set_avx512_flag.len - 1] = 0;
+    const sse_result = try runElfCapture(std.testing.allocator, fallback, "vec_forced_sse2");
+    defer std.testing.allocator.free(sse_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), sse_result.exit_code);
+}
+
+test "native O2 automatically vectorizes scalar AXPY loops with safe tails and overlap" {
+    const source =
+        \\fn axpy(dst: *f64, src: *f64, scale: f64, n: i64) -> i64 {
+        \\    var start: i64 = 0
+        \\    var i: i64 = start
+        \\    while i < n {
+        \\        dst[i] = dst[i] + scale * src[i]
+        \\        i = i + 1
+        \\    }
+        \\    return 0
+        \\}
+        \\fn reference(dst: *f64, src: *f64, scale: f64, n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        dst[i] = dst[i] + scale * src[i]
+        \\        i = i + 1
+        \\    }
+        \\    return i
+        \\}
+        \\fn main() -> i64 {
+        \\    let raw_p = @malloc(329)
+        \\    let raw_q = @malloc(329)
+        \\    let raw_x = @malloc(329)
+        \\    let raw_rx = @malloc(329)
+        \\    let p = @ptr_add(raw_p, 1) as *f64
+        \\    let q = @ptr_add(raw_q, 1) as *f64
+        \\    let x = @ptr_add(raw_x, 1) as *f64
+        \\    let rx = @ptr_add(raw_rx, 1) as *f64
+        \\    var n: i64 = 0
+        \\    while n <= 40 {
+        \\        var mode: i64 = 0
+        \\        while mode < 4 {
+        \\            var i: i64 = 0
+        \\            while i < 41 {
+        \\                p[i] = (i + 1) as f64
+        \\                q[i] = (i + 1) as f64
+        \\                x[i] = (2 * i + 3) as f64
+        \\                rx[i] = x[i]
+        \\                i = i + 1
+        \\            }
+        \\            let dst = if mode == 1 { @ptr_add(p as *u8, 8) as *f64 } else { p }
+        \\            let ref_dst = if mode == 1 { @ptr_add(q as *u8, 8) as *f64 } else { q }
+        \\            let src = if mode == 1 { p } else { if mode == 2 { @ptr_add(p as *u8, 8) as *f64 } else { if mode == 3 { p } else { x } } }
+        \\            let ref_src = if mode == 1 { q } else { if mode == 2 { @ptr_add(q as *u8, 8) as *f64 } else { if mode == 3 { q } else { rx } } }
+        \\            axpy(dst, src, 0.5, n)
+        \\            let completed = reference(ref_dst, ref_src, 0.5, n)
+        \\            if completed != n { return 2 }
+        \\            i = 0
+        \\            while i < 41 {
+        \\                if p[i] != q[i] { return 3 }
+        \\                i = i + 1
+        \\            }
+        \\            mode = mode + 1
+        \\        }
+        \\        n = n + 1
+        \\    }
+        \\    @free(raw_p) @free(raw_q) @free(raw_x) @free(raw_rx)
+        \\    return 0
+        \\}
+    ;
+    const host = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(host);
+    const baseline = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(baseline);
+    try std.testing.expect(std.mem.indexOf(u8, host, "\xc5\xfd\x10\x0e") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, "\xc4\xe2\xfd\xa8\x0f") == null);
+    try std.testing.expect(std.mem.indexOf(u8, host, "\x0f\x01\xd0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, "\xc5\xfd\x10\x0e") == null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, "\xc4\xe2\xfd\xa8\x0f") == null);
+
+    for ([_][]const u8{ host, baseline }, 0..) |elf, idx| {
+        const suffix = if (idx == 0) "auto_axpy_host" else "auto_axpy_baseline";
+        const result = try runElfCapture(std.testing.allocator, elf, suffix);
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+}
+
+test "native O2 vectorizes two-scale AXPY loops with source-order tails" {
+    const source =
+        \\fn scaled_axpy(dst: *f64, src: *f64, scale1: f64, scale2: f64, n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        let first = scale1 * src[i]
+        \\        dst[i] = dst[i] + first * scale2
+        \\        i = i + 1
+        \\    }
+        \\    return 0
+        \\}
+        \\fn reference(dst: *f64, src: *f64, scale1: f64, scale2: f64, scratch: *f64, n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        scratch[i] = scale1 * src[i]
+        \\        i = i + 1
+        \\    }
+        \\    i = 0
+        \\    while i < n {
+        \\        dst[i] = dst[i] + scale2 * scratch[i]
+        \\        i = i + 1
+        \\    }
+        \\    return 0
+        \\}
+        \\fn main() -> i64 {
+        \\    let raw_p = @malloc(145)
+        \\    let raw_q = @malloc(145)
+        \\    let raw_x = @malloc(145)
+        \\    let raw_tmp = @malloc(145)
+        \\    let p = @ptr_add(raw_p, 1) as *f64
+        \\    let q = @ptr_add(raw_q, 1) as *f64
+        \\    let x = @ptr_add(raw_x, 1) as *f64
+        \\    let tmp = @ptr_add(raw_tmp, 1) as *f64
+        \\    var n: i64 = 0
+        \\    while n <= 17 {
+        \\        let scale1 = if n % 2 == 0 { 0.5 } else { -1.25 }
+        \\        let scale2 = if n % 3 == 0 { -0.75 } else { 0.125 }
+        \\        var i: i64 = 0
+        \\        while i < 18 {
+        \\            if i % 4 == 0 { p[i] = 10000000000000000.0 x[i] = 1.0 }
+        \\            else if i % 4 == 1 { p[i] = 1.0 x[i] = -10000000000000000.0 }
+        \\            else { p[i] = ((i - 7) as f64) * 0.125 x[i] = ((9 - i) as f64) * 0.25 }
+        \\            q[i] = p[i]
+        \\            i = i + 1
+        \\        }
+        \\        scaled_axpy(p, x, scale1, scale2, n)
+        \\        reference(q, x, scale1, scale2, tmp, n)
+        \\        i = 0
+        \\        while i < 18 { if p[i] != q[i] { return 1 } i = i + 1 }
+        \\        n = n + 1
+        \\    }
+        \\    @free(raw_p) @free(raw_q) @free(raw_x) @free(raw_tmp)
+        \\    return 0
+        \\}
+    ;
+    const host = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(host);
+    const baseline = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(baseline);
+    const fast = try compileSourceFastMath(source, .host);
+    defer std.testing.allocator.free(fast);
+    const first_scale = "\x66\x0f\x59\xc8"; // mulpd xmm1,xmm0
+    const second_scale = "\x66\x0f\x59\xcc"; // mulpd xmm1,xmm4
+    const avx_second_scale = "\xc5\xf5\x59\xcc"; // vmulpd ymm1,ymm1,ymm4
+    try std.testing.expect(std.mem.indexOf(u8, host, first_scale) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, second_scale) != null);
+    try std.testing.expect(std.mem.indexOf(u8, host, avx_second_scale) != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, first_scale) != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, second_scale) != null);
+
+    // Exercise the extended vector IR through the VM and portable C emitter,
+    // not only through native x86-64 code generation.
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    var compiler = main.Compiler.initWithOpts(source, "<scaled_axpy_backend_test>", .O2);
+    compiler.quiet = true;
+    try compiler.compileToIR(module);
+    _ = ir_native_vectorizer.vectorizeNative(module);
+    try ir_verify.verify(module, source);
+    var has_scaled_axpy = false;
+    for (module.fns[0..module.fn_count]) |*f| {
+        for (f.blocks[0..f.block_count]) |*block| {
+            for (block.insts[0..block.inst_count]) |inst| {
+                if (inst.op == .call_vec_axpy and inst.imm == 4 and inst.arg_count == 5) has_scaled_axpy = true;
+            }
+        }
+    }
+    try std.testing.expect(has_scaled_axpy);
+
+    const ir_vm_mod = @import("ir_vm.zig");
+    const vm_result = try ir_vm_mod.execute(std.testing.allocator, module, source, &[_][]const u8{}, false, .{});
+    try std.testing.expect(!vm_result.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_result.exit_code);
+
+    const c_elf = try main.CBackend.compileToBinary(std.testing.allocator, module, source, main.Target.host());
+    defer std.testing.allocator.free(c_elf);
+    const c_result = try runElfCapture(std.testing.allocator, c_elf, "scaled_axpy_c_backend");
+    defer std.testing.allocator.free(c_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), c_result.exit_code);
+
+    for ([_][]const u8{ host, baseline, fast }, 0..) |elf, idx| {
+        const suffix = if (idx == 0) "auto_scaled_axpy_host" else if (idx == 1) "auto_scaled_axpy_baseline" else "auto_scaled_axpy_fast_math";
+        const result = try runElfCapture(std.testing.allocator, elf, suffix);
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+
+    // Force a portable artifact off the AVX2 path so its SSE2 fallback and
+    // scalar tails are checked independently of the host CPU feature dispatch.
+    var forced_fallback = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(forced_fallback);
+    const set_flag = "\xc6\x04\x25\xb8\x00\x00\x01\x01";
+    const flag_off = std.mem.indexOf(u8, forced_fallback, set_flag) orelse return error.MissingDispatch;
+    forced_fallback[flag_off + set_flag.len - 1] = 0;
+    const fallback = try runElfCapture(std.testing.allocator, forced_fallback, "auto_scaled_axpy_forced_fallback");
+    defer std.testing.allocator.free(fallback.stdout);
+    try std.testing.expectEqual(@as(u8, 0), fallback.exit_code);
+}
+
+test "native O2 automatically vectorizes dot reductions without changing summation order" {
+    const source =
+        \\fn dot(a: *f64, b: *f64, n: i64) -> f64 {
+        \\    var i: i64 = 0
+        \\    var sum: f64 = 0.0
+        \\    while i < n {
+        \\        sum = sum + a[i] * b[i]
+        \\        i = i + 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn normsq(a: *f64, n: i64) -> f64 {
+        \\    var i: i64 = 0
+        \\    var sum: f64 = 0.0
+        \\    while i < n {
+        \\        sum = sum + a[i] * a[i]
+        \\        i = i + 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn normsq_cached(a: *f64, n: i64) -> f64 {
+        \\    var i: i64 = 0
+        \\    var sum: f64 = 0.0
+        \\    while i < n {
+        \\        let v = a[i]
+        \\        sum = sum + v * v
+        \\        i = i + 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn main() -> i64 {
+        \\    let raw_a = @malloc(329)
+        \\    let raw_b = @malloc(329)
+        \\    let a = @ptr_add(raw_a, 1) as *f64
+        \\    let b = @ptr_add(raw_b, 1) as *f64
+        \\    var n: i64 = 0
+        \\    while n <= 40 {
+        \\        var i: i64 = 0
+        \\        while i < 41 {
+        \\            a[i] = ((i * 7 - 13) as f64) * 0.1
+        \\            b[i] = ((i * 5 + 3) as f64) * 0.2
+        \\            i = i + 1
+        \\        }
+        \\        let got = dot(a, b, n)
+        \\        let expected = @vec_dot(a, b, n)
+        \\        if got != expected { return 1 }
+        \\        let norm_got = normsq(a, n)
+        \\        let norm_expected = @vec_dot(a, a, n)
+        \\        if norm_got != norm_expected { return 2 }
+        \\        let cached_got = normsq_cached(a, n)
+        \\        if cached_got != norm_expected { return 3 }
+        \\        n = n + 1
+        \\    }
+        \\    @free(raw_a) @free(raw_b)
+        \\    return 0
+        \\}
+    ;
+    const host = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(host);
+    const baseline = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(baseline);
+    const fma0 = "\xc4\xe2\xed\xb8\x06";
+    const fma1 = "\xc4\xe2\xe5\xb8\x4e\x20";
+    const avx2_mul = "\xc5\xed\x59\x16";
+    const xgetbv = "\x0f\x01\xd0";
+    // Auto dot's exact mode retains the source's serial multiply/add order;
+    // it must not opt into a horizontal tree reduction or fused rounding.
+    try std.testing.expect(std.mem.indexOf(u8, host, fma0) == null);
+    try std.testing.expect(std.mem.indexOf(u8, host, fma1) == null);
+    try std.testing.expect(std.mem.indexOf(u8, host, avx2_mul) == null);
+    try std.testing.expect(std.mem.indexOf(u8, host, xgetbv) == null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, fma0) == null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, avx2_mul) == null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, xgetbv) == null);
+
+    for ([_][]const u8{ host, baseline }, 0..) |elf, idx| {
+        const suffix = if (idx == 0) "auto_dot_host" else "auto_dot_baseline";
+        const result = try runElfCapture(std.testing.allocator, elf, suffix);
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+}
+
+test "native O2 fast math gates FMA, tolerates drift, and keeps feature fallbacks safe" {
+    const source =
+        \\fn dot_auto(a: *f64, b: *f64, n: i64) -> f64 {
+        \\    var i: i64 = 0
+        \\    var sum: f64 = 0.0
+        \\    while i < n {
+        \\        sum = sum + a[i] * b[i]
+        \\        i = i + 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn axpy_auto(dst: *f64, src: *f64, scale: f64, n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        dst[i] = dst[i] + scale * src[i]
+        \\        i = i + 1
+        \\    }
+        \\    return 0
+        \\}
+        \\fn main() -> i64 {
+        \\    let raw_a = @malloc(296)
+        \\    let raw_b = @malloc(296)
+        \\    let raw_p = @malloc(296)
+        \\    let raw_q = @malloc(296)
+        \\    let raw_x = @malloc(296)
+        \\    let a = raw_a as *f64
+        \\    let b = raw_b as *f64
+        \\    let p = raw_p as *f64
+        \\    let q = raw_q as *f64
+        \\    let x = raw_x as *f64
+        \\    let n: i64 = 37
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        a[i] = ((i * 7 - 13) as f64) * 0.1
+        \\        b[i] = ((i * 5 + 3) as f64) * 0.2
+        \\        p[i] = ((i - 19) as f64) * 0.03125
+        \\        q[i] = p[i]
+        \\        x[i] = ((23 - i) as f64) * 0.0625
+        \\        i = i + 1
+        \\    }
+        \\    let got = dot_auto(a, b, n)
+        \\    let expected = @vec_dot(a, b, n)
+        \\    if got < expected - 0.000001 { return 1 }
+        \\    if got > expected + 0.000001 { return 2 }
+        \\    axpy_auto(p, x, 0.125, n)
+        \\    @vec_axpy(q, 0.125, x, n)
+        \\    i = 0
+        \\    while i < n {
+        \\        let delta = p[i] - q[i]
+        \\        if delta < -0.000000000001 { return 3 }
+        \\        if delta > 0.000000000001 { return 4 }
+        \\        i = i + 1
+        \\    }
+        \\    @free(raw_a) @free(raw_b) @free(raw_p) @free(raw_q) @free(raw_x)
+        \\    return 0
+        \\}
+    ;
+    const exact = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(exact);
+    const fast = try compileSourceFastMath(source, .host);
+    defer std.testing.allocator.free(fast);
+
+    const dot_fma = "\xC4\xE2\xED\xB8\x06";
+    const axpy_fma = "\xC4\xE2\xFD\xA8\x0F";
+    try std.testing.expect(std.mem.indexOf(u8, exact, dot_fma) == null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, axpy_fma) == null);
+    try std.testing.expect(std.mem.indexOf(u8, fast, dot_fma) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fast, axpy_fma) != null);
+
+    for ([_][]const u8{ exact, fast }, 0..) |elf, idx| {
+        const suffix = if (idx == 0) "fast_math_exact" else "fast_math_host";
+        const result = try runElfCapture(std.testing.allocator, elf, suffix);
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+
+    // The host artifact must test its runtime FMA feature flag before entering
+    // the fused loop; clearing that flag exercises AVX2-without-FMA or scalar.
+    var no_fma = try std.testing.allocator.dupe(u8, fast);
+    defer std.testing.allocator.free(no_fma);
+    const fma_flag = "\xC6\x04\x25\xB9\x00\x00\x01\x01";
+    const flag_off = std.mem.indexOf(u8, no_fma, fma_flag) orelse return error.MissingFmaDispatch;
+    no_fma[flag_off + fma_flag.len - 1] = 0;
+    const fallback = try runElfCapture(std.testing.allocator, no_fma, "fast_math_no_fma");
+    defer std.testing.allocator.free(fallback.stdout);
+    try std.testing.expectEqual(@as(u8, 0), fallback.exit_code);
+
+    var unsupported = main.Compiler.initWithOpts(source, "<fast_math_o1>", .O1);
+    unsupported.quiet = true;
+    unsupported.fast_math = true;
+    try std.testing.expectError(error.FastMathRequiresNativeO2, unsupported.compile());
+}
+
+test "native O2 vectorizes scaled dot products in source order" {
+    const source =
+        \\fn dot_scaled(a: *f64, b: *f64, scale: f64, n: i64) -> f64 {
+        \\    var sum: f64 = 0.0
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        let scaled = scale * a[i]
+        \\        let product = scaled * b[i]
+        \\        sum = sum + product
+        \\        i = i + 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn reference(a: *f64, b: *f64, scale: f64, n: i64) -> f64 {
+        \\    var sum: f64 = 0.0
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        let scaled = scale * a[i]
+        \\        let product = scaled * b[i]
+        \\        sum = sum + product
+        \\        i = i + 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn main() -> i64 {
+        \\    let raw_a = @malloc(145)
+        \\    let raw_b = @malloc(145)
+        \\    let a = @ptr_add(raw_a, 1) as *f64
+        \\    let b = @ptr_add(raw_b, 1) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 18 {
+        \\        if i % 5 == 0 { a[i] = 10000000000000000.0 b[i] = 1.0 }
+        \\        else if i % 5 == 1 { a[i] = 1.0 b[i] = -10000000000000000.0 }
+        \\        else { a[i] = ((i - 7) as f64) * 0.125 b[i] = ((9 - i) as f64) * 0.25 }
+        \\        i = i + 1
+        \\    }
+        \\    var n: i64 = 0
+        \\    while n <= 17 {
+        \\        let scale = if n % 2 == 0 { 0.5 } else { -1.25 }
+        \\        let got = dot_scaled(a, b, scale, n)
+        \\        let expected = reference(a, b, scale, n)
+        \\        if got != expected { return 1 }
+        \\        n = n + 1
+        \\    }
+        \\    @free(raw_a) @free(raw_b)
+        \\    return 0
+        \\}
+    ;
+    const host = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(host);
+    const baseline = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(baseline);
+    const fast = try compileSourceFastMath(source, .host);
+    defer std.testing.allocator.free(fast);
+    const scaled_multiply = "\x66\x0f\x59\x0f"; // mulpd xmm1,[rdi] (scale * a)
+    // The exact-order dot path uses legacy SSE2, which is part of the x86-64
+    // baseline; neither CPU mode may depend on AVX/AVX2 for this operation.
+    try std.testing.expect(std.mem.indexOf(u8, host, scaled_multiply) != null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, scaled_multiply) != null);
+
+    for ([_][]const u8{ host, baseline, fast }, 0..) |elf, idx| {
+        const suffix = if (idx == 0) "auto_scaled_dot_host" else if (idx == 1) "auto_scaled_dot_baseline" else "auto_scaled_dot_fast_math";
+        const result = try runElfCapture(std.testing.allocator, elf, suffix);
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+}
+
+test "native O2 vectorizes Noema exp-store-sum with exact tails and scalar fallback" {
+    const source =
+        \\const NV3_LN2: f64 = 0.693147180559945309417232121458176568
+        \\fn nv3_exp(x: f64) -> f64 {
+        \\    if x <= -80.0 { return 0.0 }
+        \\    if x >= 80.0 { return 5.54062238439351e34 }
+        \\    let k = (x / NV3_LN2) as i64
+        \\    let r = x - (k as f64) * NV3_LN2
+        \\    var p: f64 = 1.0 / 87178291200.0
+        \\    p = 1.0 / 6227020800.0 + r * p
+        \\    p = 1.0 / 479001600.0 + r * p
+        \\    p = 1.0 / 39916800.0 + r * p
+        \\    p = 1.0 / 3628800.0 + r * p
+        \\    p = 1.0 / 362880.0 + r * p
+        \\    p = 1.0 / 40320.0 + r * p
+        \\    p = 1.0 / 5040.0 + r * p
+        \\    p = 1.0 / 720.0 + r * p
+        \\    p = 1.0 / 120.0 + r * p
+        \\    p = 1.0 / 24.0 + r * p
+        \\    p = 1.0 / 6.0 + r * p
+        \\    p = 0.5 + r * p
+        \\    var sum = 1.0 + r * (1.0 + r * p)
+        \\    var scale = k
+        \\    while scale >= 8 { sum = sum * 256.0 scale = scale - 8 }
+        \\    while scale > 0 { sum = sum * 2.0 scale = scale - 1 }
+        \\    while scale <= -8 { sum = sum * 0.00390625 scale = scale + 8 }
+        \\    while scale < 0 { sum = sum * 0.5 scale = scale + 1 }
+        \\    return sum
+        \\}
+        \\fn nv3_exp_shift_store_sum(src: *f64, dst: *f64, shift: f64, n: i64) -> f64 {
+        \\    var total: f64 = 0.0
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        let e = nv3_exp(src[i] - shift)
+        \\        dst[i] = e
+        \\        total = total + e
+        \\        i = i + 1
+        \\    }
+        \\    return total
+        \\}
+        \\fn main() -> i64 {
+        \\    let src = @malloc(144) as *f64
+        \\    let dst = @malloc(144) as *f64
+        \\    let reference = @malloc(144) as *f64
+        \\    src[0] = -80.0
+        \\    src[1] = -79.99999999999999
+        \\    src[2] = -56.0
+        \\    src[3] = -41.939598101468192
+        \\    src[4] = -20.0
+        \\    src[5] = -3.25
+        \\    src[6] = -0.5
+        \\    src[7] = -0.0
+        \\    src[8] = 0.5
+        \\    src[9] = 3.25
+        \\    src[10] = 40.0
+        \\    src[11] = 79.99999999999999
+        \\    src[12] = 80.0
+        \\    src[13] = -100.0
+        \\    src[14] = -60.0
+        \\    src[15] = 5.75
+        \\    src[16] = -1.75
+        \\    var n: i64 = 0
+        \\    while n <= 17 {
+        \\        var shift_idx: i64 = 0
+        \\        while shift_idx < 2 {
+        \\            let shift = if shift_idx == 0 { 0.0 } else { -1.0 }
+        \\            var expected_sum: f64 = 0.0
+        \\            var i: i64 = 0
+        \\            while i < n {
+        \\                let e = nv3_exp(src[i] - shift)
+        \\                reference[i] = e
+        \\                expected_sum = expected_sum + e
+        \\                i = i + 1
+        \\            }
+        \\            let got_sum = nv3_exp_shift_store_sum(src, dst, shift, n)
+        \\            if got_sum != expected_sum { return 1 }
+        \\            i = 0
+        \\            while i < n {
+        \\                if dst[i] != reference[i] { return 2 }
+        \\                i = i + 1
+        \\            }
+        \\            shift_idx = shift_idx + 1
+        \\        }
+        \\        n = n + 1
+        \\    }
+        \\    var alias_i: i64 = 0
+        \\    while alias_i < 18 {
+        \\        src[alias_i] = (alias_i as f64) - 8.0
+        \\        reference[alias_i] = src[alias_i]
+        \\        alias_i = alias_i + 1
+        \\    }
+        \\    var expected_alias_sum: f64 = 0.0
+        \\    alias_i = 0
+        \\    while alias_i < 17 {
+        \\        let e = nv3_exp(reference[alias_i] - 0.5)
+        \\        reference[alias_i + 1] = e
+        \\        expected_alias_sum = expected_alias_sum + e
+        \\        alias_i = alias_i + 1
+        \\    }
+        \\    let alias_dst = @ptr_add(src as *u8, 8) as *f64
+        \\    let alias_sum = nv3_exp_shift_store_sum(src, alias_dst, 0.5, 17)
+        \\    if alias_sum != expected_alias_sum { return 3 }
+        \\    alias_i = 0
+        \\    while alias_i < 17 {
+        \\        if src[alias_i + 1] != reference[alias_i + 1] { return 4 }
+        \\        alias_i = alias_i + 1
+        \\    }
+        \\    @free(src as *u8)
+        \\    @free(dst as *u8)
+        \\    @free(reference as *u8)
+        \\    return 0
+        \\}
+    ;
+    const host = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(host);
+    const baseline = try compileSourceCpuMode(source, .O2, .baseline);
+    defer std.testing.allocator.free(baseline);
+    try std.testing.expect(std.mem.indexOf(u8, host, "\xc5\xf5\x5e\xd6") != null); // AVX2 vdivpd
+    try std.testing.expect(std.mem.indexOf(u8, host, "\x62\xf1\xf5\x48\x5e\xd6") != null); // AVX-512F vdivpd
+    try std.testing.expect(std.mem.indexOf(u8, host, "\xc4\xe3\x55\x4b\xee\x90") != null); // blend boundary values
+    try std.testing.expect(std.mem.indexOf(u8, baseline, "\xc5\xf5\x5e\xd6") == null);
+    try std.testing.expect(std.mem.indexOf(u8, baseline, "\x62\xf1\xf5\x48\x5e\xd6") == null);
+
+    for ([_][]const u8{ host, baseline }, 0..) |elf, idx| {
+        const suffix = if (idx == 0) "auto_exp_sum_host" else "auto_exp_sum_baseline";
+        const result = try runElfCapture(std.testing.allocator, elf, suffix);
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+
+    const set_avx2_flag = "\xc6\x04\x25\xb8\x00\x00\x01\x01";
+    const set_avx512_flag = "\xc6\x04\x25\xba\x00\x00\x01\x01";
+
+    // Disable AVX2 while preserving safe runtime AVX-512 detection. This
+    // exercises the ZMM implementation on capable hosts and stays scalar on
+    // CPUs/OSes which do not support the full AVX-512F state contract.
+    var avx512_only = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(avx512_only);
+    const avx2_off = std.mem.indexOf(u8, avx512_only, set_avx2_flag) orelse return error.MissingAvx2Dispatch;
+    avx512_only[avx2_off + set_avx2_flag.len - 1] = 0;
+    const avx512_result = try runElfCapture(std.testing.allocator, avx512_only, "auto_exp_sum_avx512_only");
+    defer std.testing.allocator.free(avx512_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), avx512_result.exit_code);
+
+    // Force AVX-512 off to test the AVX2 implementation independently.
+    var avx2_only = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(avx2_only);
+    const avx512_off = std.mem.indexOf(u8, avx2_only, set_avx512_flag) orelse return error.MissingAvx512Dispatch;
+    avx2_only[avx512_off + set_avx512_flag.len - 1] = 0;
+    const avx2_result = try runElfCapture(std.testing.allocator, avx2_only, "auto_exp_sum_avx2_only");
+    defer std.testing.allocator.free(avx2_result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), avx2_result.exit_code);
+
+    // With both vector guards off, the exact scalar implementation remains a
+    // complete safe fallback; the overlapping case above checks ordered writes.
+    var forced_fallback = try std.testing.allocator.dupe(u8, host);
+    defer std.testing.allocator.free(forced_fallback);
+    const fallback_avx2_off = std.mem.indexOf(u8, forced_fallback, set_avx2_flag) orelse return error.MissingAvx2Dispatch;
+    const fallback_avx512_off = std.mem.indexOf(u8, forced_fallback, set_avx512_flag) orelse return error.MissingAvx512Dispatch;
+    forced_fallback[fallback_avx2_off + set_avx2_flag.len - 1] = 0;
+    forced_fallback[fallback_avx512_off + set_avx512_flag.len - 1] = 0;
+    const fallback = try runElfCapture(std.testing.allocator, forced_fallback, "auto_exp_sum_forced_fallback");
+    defer std.testing.allocator.free(fallback.stdout);
+    try std.testing.expectEqual(@as(u8, 0), fallback.exit_code);
+}
+
+test "native vectorizer declines inclusive loops and induction values used after a loop" {
+    const source =
+        \\fn inclusive(dst: *f64, src: *f64, scale: f64, n: i64) {
+        \\    var i: i64 = 0
+        \\    while i <= n {
+        \\        dst[i] = dst[i] + scale * src[i]
+        \\        i = i + 1
+        \\    }
+        \\}
+        \\fn returns_index(dst: *f64, src: *f64, scale: f64, n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        dst[i] = dst[i] + scale * src[i]
+        \\        i = i + 1
+        \\    }
+        \\    return i
+        \\}
+        \\fn main() -> i64 {
+        \\    let dst = @malloc(40) as *f64
+        \\    let src = @malloc(40) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 5 { dst[i] = 0.0 src[i] = 1.0 i = i + 1 }
+        \\    inclusive(dst, src, 1.0, 2)
+        \\    let count = returns_index(dst, src, 1.0, 3)
+        \\    if count != 3 { return 1 }
+        \\    if dst[0] != 2.0 or dst[1] != 2.0 or dst[2] != 2.0 { return 2 }
+        \\    if dst[3] != 0.0 { return 3 }
+        \\    @free(dst as *u8) @free(src as *u8)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceCpuMode(source, .O2, .host);
+    defer std.testing.allocator.free(elf);
+    try std.testing.expect(std.mem.indexOf(u8, elf, "\x0f\x01\xd0") == null);
+    const result = try runElfCapture(std.testing.allocator, elf, "auto_axpy_fallback");
+    defer std.testing.allocator.free(result.stdout);
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
 }
