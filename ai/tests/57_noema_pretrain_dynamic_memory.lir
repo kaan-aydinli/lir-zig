@@ -1,3 +1,4 @@
+// max-steps: 6000000000
 // Exemplar capacity grows beyond the legacy 256-slot default, persists in v4
 // checkpoints, and preserves earlier records through explicit expansion.
 import "../src/noema_pretrain.lir"

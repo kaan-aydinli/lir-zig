@@ -180,6 +180,7 @@ fn main() -> i64 {
     print("PT100_TRAIN_MBPS=") printFloat(train_mbps) println("")
     print("PT100_TRAIN_MB_PER_MIN=") printFloat(train_mbps*60.0) println("")
     print("PT100_TOTAL_MB_PER_MIN=") printFloat(total_mbps*60.0) println("")
+    print("PT100_LAST_OUTPUT_BYTES=") printInt(noema_pretrain_last_output_bytes(st)) println("")
     print("PT100_US_PER_RECORD=") printFloat(train_s*1000000.0/records as f64) println("")
     print("PT100_MACROS_MEAN=") printFloat(noema_pretrain_auto_macros_mean(st)) println("")
     print("PT100_STAGE=") printInt(noema_pretrain_stage(st)) println("")

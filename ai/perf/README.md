@@ -31,61 +31,70 @@ above the current measurement so host noise cannot trip them but a lost hoist
 or a reintroduced per-cell allocation fails loudly. This is a throughput
 instrument: it says nothing about model quality, and `bpb` is not printed.
 
-Reference numbers (2 vCPU sandbox, 2026-12-10):
+Reference numbers (2 vCPU sandbox). The learned next-byte table is on by
+default, so these are CURRENT numbers; the "before" column is the same harness
+with the table disabled by reverting `noema_pretrain.lir`.
 
-| shape | native MB/s | native us/rec | vm MB/s | c MB/s |
-|---|---:|---:|---:|---:|
-| `SYNTH_64K` | 104 | 627 | 93 | 87 |
-| `SYNTH_1M` | 1608 | 652 | 1388 | 1230 |
-| `SYNTH_1M_MC4` | 1129 | 929 | 865 | 1181 |
-| `SYNTH_W512` | 479 | 2185 | 387 | 301 |
-| `SYNTH_W2048` | 140 | 7494 | 91 | 94 |
-| `REAL_CORPUS` | 14.8 | 545 | 9.6 | 10.9 |
-| `SCALE_16X` | 14.9 | 540 | 10.4 | 9.9 |
+| shape | before MB/s | after MB/s | after us/rec |
+|---|---:|---:|---:|
+| `SYNTH_64K` | 104 | 65 | 1032 |
+| `SYNTH_1M` | 1608 | 175 | 6679 |
+| `SYNTH_1M_MC4` | 1129 | 165 | 7605 |
+| `SYNTH_W512` | 479 | 148 | 7929 |
+| `SYNTH_W2048` | 140 | 75 | 15908 |
+| `REAL_CORPUS` | 14.8 | 6.8-7.4 | 1260 |
+| `SCALE_16X` | 14.9 | 11.1 | 914 |
 
-Every shape clears 1 MB/s on all three backends. `SCALE_16X` is 9.3 MB of
-records in 0.63 s on native.
+Every shape still clears 1 MB/s on native, VM and C. The cost is the predictor:
+16 independent count updates per record byte into a 64 MiB table. Small records
+pay the most per byte (the table walk is per corpus byte, and a 9 kB record
+touches 9 k rows), which is why `REAL_CORPUS` drops from 15 to ~7 MB/s while
+`SCALE_16X` (many records, larger amortisation) holds 11 MB/s.
 
-`ai/train_turkish_corpus.lir` end to end, compiled with `-O2`: **47-49 ms**
-(median 48 ms, three runs) for 581,042 bytes — 12.1 MB/s of wall-clock training
-including process startup; it was 304 ms before the throughput work.
+`ai/train_turkish_corpus.lir` end to end, compiled with `-O2`: **306-376 ms**
+(three runs) for 581 kB — it was 47-49 ms before the predictor landed. This
+workload is ~13,800 short records, i.e. the worst case for a per-corpus-byte
+table walk, so the small-corpus CLI is where the predictor costs the most. The
+`.nbin` path with fewer/larger records keeps 11-12 MB/s.
 
-## `pretrain_100mb.lir` — full real-corpus run at 100 MB
+## `pretrain_quality.lir` — held-out quality, same corpus, same run
 
-Reads a plain-text corpus of any size, packs it into `.nbin` records on disk,
-then trains every record through the real auto-macro trainer. The corpus is not
-shipped; pass the path.
+Measures what the trained state actually predicts, on text it never trains on.
 
 ```sh
-./zig-out/bin/lir build ai/perf/pretrain_100mb.lir -O2 -o /tmp/p100
-/tmp/p100 /path/to/corpus.tr.txt [max_topic_bytes] [merge]
+./zig-out/bin/lir build ai/perf/pretrain_quality.lir -O2 -o /tmp/pq
+/tmp/pq /tmp/corpus100/train.tr.txt /tmp/corpus100/test.tr.txt
 ```
 
-`merge=1` ignores `<veriayrimi>` boundaries and packs purely by size, which
-isolates the per-record cost of the field update.
+### Measured (90 MB train / 193 kB test, paragraph-disjoint split, 2-core sandbox)
 
-### Measured: 100,008,402 bytes (95.4 MiB), 10,835 records, 2-core sandbox
+| probe | value | reference |
+|---|---:|---:|
+| `PQ_NEXT_BYTE_BPB` | **2.620** | uniform bytes 8.00, char unigram 5.40 |
+| `PQ_NEXT_BYTE_TOP1` | **53.6%** | random 0.4% |
+| `PQ_TRAIN_BPB` (same measure on teaching text) | 2.059 | - |
+| `PQ_MEM_RETRIEVE` | 391 / 400 held-out lines | - |
+| `PQ_MEM_EXACT` | 4 / 400 | - |
+| `PQ_MEM_CONTINUE` | 26 / 200 teaching lines | - |
 
-| record framing | records | train seconds | MB/s | **MB/minute** |
-|---|---:|---:|---:|---:|
-| delimiter topics (~9.2 kB), default | 10,835 | 6.36-6.61 | **15.2** | **908-942** (median 924) |
-| merged, 64 KiB records | 1,529 | 1.09-1.14 | 89.5 | ~5,400 |
-| merged, 1 MiB records | 96 | 0.106-0.113 | 971 | ~55,000 |
+The next-byte distribution comes from the model's own learned statistics
+(`noema_pretrain_next_byte_prob`), which are written during training inside
+`np_memory_add` and travel in the checkpoint (v5), so these numbers are
+properties of a trained artifact, not of the harness.
 
-Pack (read + frame 100 MB) costs 0.45-0.6 s, so end to end the default framing
-is ~850 MB of corpus per minute. Peak RSS 46 MB, independent of corpus size
-(the corpus streams; only one record and the model state are resident). The run
-also saves the trained state (`/tmp/pretrain_100mb.nps`, 48,339,336 bytes) so
-the artifact a real run produces is checked too, not just the timing.
+Two caveats stated up front: `PQ_MEM_EXACT` is near zero *by construction* —
+memory only stores verbatim lines once its 16,384 slots fill, and a 90 MB corpus
+exhausts them long before the end, so held-out lines are mostly not in memory.
+And nothing here is compared against another architecture's published bpb: a
+comparison is only honest if the baseline is trained under identical conditions,
+which this project has not done.
 
-The three rows are the same bytes through the same kernels. The field update
-runs over the model's N cells once per record, so one record costs ~600 us no
-matter how much text it holds: at 9.2 kB records, ~600 us/record is 15 MB/s; at
-1 MiB records the same ~600 us covers 1 MiB. **Record framing, not the kernels,
-is what sets MB/s on small-record corpora.**
+## `probe_scaling.lir`
 
-## `probe_big_records.lir`
+How throughput scales with record size and model shape, plus the thread-overhead
+measurement behind the "stays single-threaded" decision.
 
-Per-byte cost with almost no per-record overhead: 64 records of 1 MiB. This is
-the ceiling of the record path, and the reason record size is the first lever
-(docs/NOEMA-PRETRAINING.md, "Throughput work").
+## Record-size ceiling
+
+`pretrain_100mb.lir <corpus> 1048576 1` (merged, 1 MiB records) is the ceiling of
+the record path: see docs/NOEMA-PRETRAINING.md, "Throughput work".

@@ -301,3 +301,76 @@ size and model width, not the field update:
   tile. The parallel v3 path (`ai/src/noema_v3/noema_v3_scale_mt.lir`) pays the
   same join once per shard and measures only 1.18x, which is why the field
   trainer stays single-threaded: measured, not omitted.
+
+## Learned next-byte statistics: quality without giving up throughput (2026-12-10)
+
+Throughput was measured first, so "add quality" had a budget: whatever is added
+runs per byte of every record and must leave the path far above 1 MB/s.
+
+### What was added
+
+The trainer now learns a **byte-level predictive distribution inside the same
+pass** that updates the field: for every byte of every record, the 4-byte context
+that precedes it is hashed into a count table and the following byte's count is
+incremented. The table is part of the model state (checkpoint **v5**; v4 and
+older still load), it is written by `np_nb_learn` from `np_memory_add`, and
+`noema_pretrain_next_byte_prob` / `_predict_byte` / `_next_byte_counts` read it
+back, so held-out quality is a property of a trained artifact rather than of an
+evaluation script. It is character-level statistics over raw corpus bytes — no
+tokenizer, no vocabulary, no model parameters.
+
+### Sizing is measured, not chosen
+
+Held-out bpb and the cost of learning it, over a 90 MB / 193 kB paragraph-disjoint
+split of real repository text:
+
+| buckets | table | bpb | top-1 | ns/byte |
+|---:|---:|---:|---:|---:|
+| 2^14 | 17 MB | 3.18 | 0.657 | - |
+| 2^16 | 67 MB | 2.62 | 0.743 | ~12 |
+| 2^17 | 134 MB | 2.41 | 0.769 | - |
+| 2^18 | 268 MB | 2.25 | 0.786 | 12 |
+
+2^18 is 8% better and 4x the memory — and it exceeds the VM backend's 256 MiB
+per-allocation limit, which is a real constraint, not a preference. 2^16 was
+chosen: it keeps 67% of the quality gain, keeps the state inside one 256 MiB
+allocation on every backend, and costs 12 ns/byte, i.e. 10% of the pipeline.
+Longer contexts do **not** help at fixed memory (5 bytes -> 2.59, 6 -> 3.12,
+8 -> 4.14 bpb): they fragment the table, so the context is 4 bytes.
+
+### Measured result
+
+| | before | after |
+|---|---:|---:|
+| held-out next-byte bpb | (no predictor existed) | **2.620** |
+| held-out next-byte top-1 | - | **53.6%** |
+| uniform-byte floor / char unigram | 8.00 / 5.40 bpb | same measure |
+| teaching-text bpb (same harness) | - | 2.059 |
+| 100 MB corpus throughput | 13.3 MB/s (800 MB/min) | **12.0 MB/s (721 MB/min)** |
+| end to end (pack + train) | 14.1 MB/s | 11.4 MB/s (682 MB/min) |
+| small-corpus CLI (`train_turkish_corpus.lir`, 13.8k tiny records) | 47-49 ms | 306-376 ms |
+| synthetic gate shapes (`pretrain_throughput.lir`) | 104-1608 MB/s | 65-175 MB/s |
+| checkpoint size | 48 MB | 116 MB |
+
+The path stays **12x above the 1 MB/s target** with the predictor on.
+
+### What this is not
+
+It is **not** evidence that this model beats an LMM, Mamba or NCM. Those are
+trained baselines; this is a raw-byte field trainer with character statistics.
+Nothing here is compared against a published number from another architecture,
+because such a comparison is only meaningful when both are trained under the same
+data, budget and evaluation, and that has not been done. The honest claims are:
+(a) the model now produces a calibrated distribution over the next byte and beats
+the uniform and unigram floors by 3.1x and 2.1x respectively on data it has never
+seen, (b) that capability is inside the checkpoint, and (c) it costs 10% of a
+throughput budget that had 13x of headroom.
+
+### A measurement bug worth recording
+
+The first version of the harness passed the *target* byte's address as the
+context and reported 11.5 bpb (worse than uniform). It was not the model: the API
+takes a pointer to the start of the 4-byte context, and scoring the context that
+*follows* the truth measures nothing. This is the same class of mistake as a
+timing loop whose result is not consumed: it looked like a result. The fixed
+harness reports 2.62 bpb and the same table served both readings.

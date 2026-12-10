@@ -27,13 +27,17 @@
 
 import "../src/noema_pretrain.lir"
 
-// Thresholds are microseconds per record, ~2.5x the measured value.
-const GATE_64K_US: f64 = 6000.0
-const GATE_1M_US: f64 = 6000.0
-const GATE_1M_MC4_US: f64 = 9500.0
-const GATE_W512_US: f64 = 23000.0
-const GATE_W2048_US: f64 = 90000.0
-const GATE_REAL_US: f64 = 9500.0
+// Thresholds are microseconds per record, re-based when the learned next-byte
+// table landed (it walks 64 MiB of counts per corpus byte, so a large record
+// costs more per record and small records cost almost the same): ~2x the
+// measured value, enough headroom for host noise and enough bite to catch a
+// lost hoist, a per-cell allocation, or a table walk inside the wrong loop.
+const GATE_64K_US: f64 = 3000.0
+const GATE_1M_US: f64 = 16000.0
+const GATE_1M_MC4_US: f64 = 18000.0
+const GATE_W512_US: f64 = 20000.0
+const GATE_W2048_US: f64 = 40000.0
+const GATE_REAL_US: f64 = 4000.0
 
 fn metric(ok: i64, label: string, mbps: f64, us_rec: f64, gate_us: f64) -> i64 {
     print("PT_") print(label) print("_MBPS=") printFloat(mbps) println("")
