@@ -1,0 +1,98 @@
+// Exactness regression for the batched output-projection backward path.
+// Compare each cell against the alias-safe scalar API, including repeated
+// accumulation, a 256-wide vocabulary row, and widths with scalar tails.
+import "../src/noema_v3/noema_v3_kernels.lir"
+
+fn linear_backward_batch_case(rows: i64, in_dim: i64, out_dim: i64) -> i64 {
+    let x_count = rows * in_dim
+    let dy_count = rows * out_dim
+    let w_count = in_dim * out_dim
+    let x = @malloc(x_count * 8) as *f64
+    let dy = @malloc(dy_count * 8) as *f64
+    let w = @malloc(w_count * 8) as *f64
+    let dx_ref = @malloc(x_count * 8) as *f64
+    let dx_batch = @malloc(x_count * 8) as *f64
+    let dw_ref = @malloc(w_count * 8) as *f64
+    let dw_batch = @malloc(w_count * 8) as *f64
+    let db_ref = @malloc(out_dim * 8) as *f64
+    let db_batch = @malloc(out_dim * 8) as *f64
+
+    var i: i64 = 0
+    while i < x_count {
+        x[i] = ((i * 17 % 101) as f64) / 127.0 - 0.4
+        dx_ref[i] = ((i * 7 % 37) as f64) / 211.0
+        dx_batch[i] = dx_ref[i]
+        i = i + 1
+    }
+    i = 0
+    while i < dy_count {
+        dy[i] = ((i * 29 % 113) as f64) / 149.0 - 0.3
+        i = i + 1
+    }
+    i = 0
+    while i < w_count {
+        w[i] = ((i * 11 % 97) as f64) / 173.0 - 0.2
+        dw_ref[i] = ((i * 5 % 43) as f64) / 197.0 - 0.1
+        dw_batch[i] = dw_ref[i]
+        i = i + 1
+    }
+    i = 0
+    while i < out_dim {
+        db_ref[i] = ((i * 3 % 31) as f64) / 109.0
+        db_batch[i] = db_ref[i]
+        i = i + 1
+    }
+
+    var pass: i64 = 0
+    while pass < 2 {
+        var r: i64 = 0
+        while r < rows {
+            let dyt = @ptr_add(dy as *u8, r * out_dim * 8) as *f64
+            let xt = @ptr_add(x as *u8, r * in_dim * 8) as *f64
+            let dxr = @ptr_add(dx_ref as *u8, r * in_dim * 8) as *f64
+            nv3_linear_backward(dyt, xt, w,
+                Nv3LinearGrad { dx: dxr, dw: dw_ref, db: db_ref }, in_dim, out_dim)
+            r = r + 1
+        }
+        nv3_linear_backward_batch(dy, x, w,
+            Nv3LinearGrad { dx: dx_batch, dw: dw_batch, db: db_batch }, rows, in_dim, out_dim)
+        pass = pass + 1
+    }
+
+    var bad: i64 = 0
+    i = 0
+    while i < x_count {
+        if dx_ref[i] != dx_batch[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < w_count {
+        if dw_ref[i] != dw_batch[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < out_dim {
+        if db_ref[i] != db_batch[i] { bad = bad + 1 }
+        i = i + 1
+    }
+
+    @free(x as *u8) @free(dy as *u8) @free(w as *u8)
+    @free(dx_ref as *u8) @free(dx_batch as *u8)
+    @free(dw_ref as *u8) @free(dw_batch as *u8)
+    @free(db_ref as *u8) @free(db_batch as *u8)
+    return bad
+}
+
+fn main() -> i64 {
+    var bad: i64 = 0
+    bad = bad + linear_backward_batch_case(7, 12, 256)
+    bad = bad + linear_backward_batch_case(5, 3, 11)
+    bad = bad + linear_backward_batch_case(4, 3, 7)
+    print("LINEAR_BACKWARD_BATCH_MISMATCH=") printInt(bad) println("")
+    if bad == 0 {
+        println("LINEAR_BACKWARD_BATCH pass=1")
+        return 0
+    }
+    println("LINEAR_BACKWARD_BATCH pass=0")
+    return 1
+}

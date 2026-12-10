@@ -5,6 +5,27 @@ These are **not** part of `ai/run_tests.py` (that suite only discovers
 Each file is self-checking: it prints a numeric result *and* returns non-zero
 if the property it pins is violated.
 
+## `vec_axpy_bench.lir`
+
+This benchmark exercises the explicit `@vec_axpy` builtin on two disjoint
+4096-element f64 buffers for 20,000 iterations. Build with
+`lir build ai/noema_v3/perf/vec_axpy_bench.lir --backend=native -o /tmp/vec_axpy_bench`
+then run the executable repeatedly. `RESULT` and the exit status check the
+result; `MS` is the timed region, excluding process startup.
+
+On the current x86-64 host, six alternating before/after pairs gave median
+43.870 ms for the scalar native implementation and 29.786 ms for the SSE2
+implementation (about 1.47x on this microbenchmark). This is not an end-to-end
+training result. The new path retains whole-span bounds checks, uses a scalar
+fallback for forward-overlapping buffers, and does not require AVX or FMA.
+It vectorizes this explicit builtin, not arbitrary LIR loops.
+
+A subsequent 4-element unroll, using two independent SSE2 registers and
+unaligned-safe loads, measured 21.885 ms for the previous 2-element loop and
+19.677 ms for the unrolled loop (12 alternating pairs, medians, same benchmark).
+The test covers unaligned buffers, overlapping buffers, and lengths 0 through
+17 at all optimization levels. This result does not measure NOEMA training.
+
 ## `linear_bwd_shape.lir`
 
 ```
@@ -23,7 +44,9 @@ pointers bound once per call (`let dwp = grad.dw`) — and prints:
 | `SHAPE_RATIO` | struct ÷ hoisted, higher is better |
 | `SHAPE_RESULT` | `OK` / `FAIL` (exit code 1 on FAIL) |
 
-### Recorded on this host (Intel Xeon @ 2.60 GHz, Ice Lake-SP, 2 cores)
+### Historical standalone ratios before ordinary-dereference folding
+
+Recorded on this host (Intel Xeon @ 2.60 GHz, Ice Lake-SP, 2 cores):
 
 | backend | `SHAPE_RATIO` | `SHAPE_MISMATCH` |
 | --- | --- | --- |
@@ -39,6 +62,25 @@ Absolute numbers move with machine load; the ratio and the zero mismatch are
 the parts that are meant to be stable. Timings are wall-clock and single-run
 variance on this host is roughly ±10%, so re-measure with at least three runs
 before drawing a conclusion from a small delta.
+
+### Controlled native address-fold comparison (2026-12-04)
+
+Two ReleaseFast compiler binaries from the same checkout differed only in
+whether `planAddrFolds` admitted ordinary `.deref_load` / `.deref_store`
+accesses. The shape executable was rebuilt by each compiler and run in 21
+alternating pairs pinned to one CPU; every run reported `SHAPE_MISMATCH=0` and
+`SHAPE_RESULT=OK`.
+
+| metric | no deref fold | deref fold | median paired candidate / baseline |
+|---|---:|---:|---:|
+| `SHAPE_MS_STRUCT` | 7.926 ms | 7.369 ms | 0.935 |
+| `SHAPE_MS_HOISTED` | 7.596 ms | 7.071 ms | 0.929 |
+| `SHAPE_RATIO` median | 1.045 | 1.047 | 0.998 |
+
+The generic fold speeds up both spellings by about 6–7%; it does **not** remove
+the repeated field-pointer loads, so it does not close the struct-versus-hoisted
+gap. That is expected: field-load CSE is a distinct transformation and remains
+rejected below.
 
 ## Why `linear_bwd_shape.lir` exists
 
@@ -60,14 +102,16 @@ loop. The cost is in *addressing*: one checked element access cost 20
 instructions where 7 suffice (`cmp/jae` length check, `lea (base,idx,8)`, two
 heap-range compares, `mov (%rax),%dst`).
 
-`emitFoldedMemAccess` in `src/bootstrap/ir_codegen.zig` already emits that
-cheap form, but it is keyed on `vreg_fold_base[addr]` — a *stable base vreg*.
-With `grad.dw[idx]` the base is re-loaded from the struct's stack slot at every
-access (the disassembly shows `mov 0x8(%rsi),%rax` twice in a row, into two
-different slots), so the base is redefined inside the fold window, the fold
-refuses, and the generic spilling path runs instead. Binding the pointer once
-gives the fold a stable base and the loop shrinks from 496 to 418 instructions
-with heap compares down from 48 to 32.
+Before the 2026-12 address-fold change, `planAddrFolds` selected only builtin
+memory calls (`@read_u64`, `@write_u64`, byte twins) whose address came from
+`call_ptr_add`. Direct LIR indexing such as `grad.dw[idx]` lowers to an `.add`
+followed by `.deref_load` / `.deref_store`, so it was not considered for that
+fold at all. The repeated `*(grad + field_offset)` loads are real too, but are a
+separate optimization opportunity; the address fold neither CSEs nor hoists
+them. The updated native fold handles `.add`-based dereferences and removes the
+scaled-offset and pointer temporaries where possible. Binding a pointer once
+still removes repeated field loads, which is why the hoisted shape can remain
+faster even after both shapes use the address fold.
 
 ## `linear_bwd_shape`: things measured and rejected
 
@@ -91,21 +135,169 @@ with heap compares down from 48 to 32.
 
 ## Follow-up for the compiler (address fold)
 
-The source-level hoist is a workaround. The durable fix is to teach the address
-fold that a base loaded from a struct field slot is still a stable base when the
-field is never assigned in the function — then `grad.dw[idx]` folds on its own
-and kernel authors do not have to know that it matters. That belongs in
-`src/bootstrap/ir_codegen.zig` next to `vreg_fold_base`, and this file is the
-regression harness for it: after such a change `SHAPE_RATIO` should approach 1.0
-*because the struct form got faster*, not because the hoisted form regressed.
+The source-level pointer binding reduces repeated struct-field loads. Separately,
+the native address fold now handles ordinary `.add` + `.deref_load` /
+`.deref_store` pairs as well as the existing builtin memory calls. It accepts
+only a single-use address with a same-block single definition, applies the
+existing index-drift guard, extends base/index liveness through the access, and
+emits the same chunk bounds check before the folded memory operation. It does
+not CSE or hoist the pointer value loaded from a struct field. Consequently the
+fold helps both the struct and hoisted shapes; `SHAPE_RATIO` is not expected to
+approach 1.0 from this change alone.
+
+### Ordinary dereference address fold: correctness and measured impact (2026-12-04)
+
+Regression coverage exercises a field-derived `*i64` with indexed reads and
+writes, an index update between address formation and access, and an out-of-chunk
+store. `zig build -Doptimize=ReleaseFast test` passed (187/187); the LIR
+integration suite passed 234/234. The shape harness returned
+`SHAPE_MISMATCH=0` for all compared cells.
+
+The deciding measurement was the real training CLI, built with two ReleaseFast
+compilers from the same checkout that differed only in whether the planner
+considered `.deref_load` / `.deref_store`. After one discarded warm-up, seven
+alternating runs of
+`ai/noema_v3_train_cli.lir` (`20` pretrain, `8` self-play steps) gave:
+
+| compiler | median `q6_compute_cost_ms` |
+|---|---:|
+| no deref fold | 2483 ms |
+| deref fold | 2310 ms |
+
+The paired candidate/baseline median was `0.9308` (about 6.9% faster), with the
+candidate faster in 7/7 pairs. All reported training metrics and Q gates were
+identical in every pair. On the microbench, 21 pinned pairs gave candidate /
+baseline median ratios `0.935` for the struct form and `0.929` for the hoisted
+form; the within-run struct/hoisted ratio stayed effectively unchanged.
+
+As a broad guardrail, `bench/rust_compare/run_c.py --rounds 7` was not a clear
+win: LIR/GCC geomean was `1.034` without the fold versus `1.040` with it, and
+the faster-workload count changed from 6/11 to 5/11. A separate 15-round,
+CPU-pinned LIR-only pair across all 11 workloads gave a median-ratio geometric
+mean of `1.0005` and 5/11 workloads faster—effectively neutral. Do not credit
+this local compiler win toward the ≥2× full-corpus goal; continue watching the
+broad corpus for regressions.
+
+### Ordinary-dereference check reuse (2026-12-04)
+
+`dedupAccessChecks` now recognizes checked `.deref_load` / `.deref_store`
+operations (both 8-byte checks), not only `@read_u64` / `@write_u64`. It also
+tracks same-block address identities formed by ordinary `.add` as well as
+`@ptr_add`, and keeps a proof live across pure scalar floating-point arithmetic
+such as the `fmul` / `fadd` in f64 read-modify-write loops. Redefinitions,
+branches, calls, and stores still retire the relevant anchors. The native backend
+already honors `unchecked_access` for direct dereferences; the C backend now does
+too. The VM retains its per-access validation, which is conservative and keeps
+the same observable result.
+
+Regression coverage pins direct dereferences, structurally equivalent adds,
+mixed builtin/dereference accesses, floating-point operations between a load and
+store, in-place address redefinitions, and native/VM/C result parity. The
+self-checking workload is `deref_check_bench.lir` (1024 elements, 50,000
+read-modify-write passes; expected output `50512`). Reproduce a current native
+run with:
+
+```
+./zig-out/bin/lir build ai/noema_v3/perf/deref_check_bench.lir -O2 --backend=native -o /tmp/deref-check
+/tmp/deref-check
+```
+
+Two ReleaseFast compilers from the same checkout, differing only in this
+optimizer/backend change, were measured in 13 alternating pairs pinned to one
+CPU:
+
+| backend | before median | after median | paired after/before | after faster |
+|---|---:|---:|---:|---:|
+| native | 61.225 ms | 44.729 ms | 0.7398 | 13/13 |
+| C backend | 66.192 ms | 50.732 ms | 0.7588 | 13/13 |
+
+The optimized IR changes `update` from three checked access sites (load,
+store, and the final return load) to two checked and one unchecked. The store
+reuses the preceding read's exact 8-byte proof. These are focused
+compiler-to-compiler microbenchmarks, not comparisons against raw C/C++/Zig
+pointer loops: those earlier raw-pointer probes omit LIR's managed-heap
+validation and are not a fair safety/performance comparison.
+
+The FP-specific workload is `deref_f64_check_bench.lir` (1024 elements,
+50,000 passes, `fmul`/`fadd` between the checked read and store; expected
+output `512.261065`). It reduces the same `update` census from 3 checked / 0
+unchecked to 2 / 1. Reproduce the native run with:
+
+```
+./zig-out/bin/lir build ai/noema_v3/perf/deref_f64_check_bench.lir -O2 --backend=native -o /tmp/deref-f64
+/tmp/deref-f64
+```
+
+A temporary compiler build with only the FP operations removed from
+`isCheckTransparentOp` isolates the whitelist's effect:
+
+| comparison | before median | after median | paired after/before | after faster |
+|---|---:|---:|---:|---:|
+| f64 workload, native | 77.566 ms | 62.654 ms | 0.8046 | 13/13 |
+| f64 workload, C backend | 74.570 ms | 51.017 ms | 0.6760 | 13/13 |
+| f64 native, no FP whitelist → FP whitelist | 72.391 ms | 56.885 ms | 0.8059 | 13/13 |
+
+These are executable wall times including process startup. All runs returned
+the expected value; `LIR_OPTDBG_CHECKS=1` confirmed the
+check-site change. The no-FP/FP comparison is the direct evidence that scalar
+FP operations between accesses no longer prevent reuse.
+
+### Training and loop-hoist guardrails
+
+The real `ai/noema_v3_train_cli.lir` (`20` pretrain, `8` self-play steps) was
+built with the pre-dedup compiler, a temporary no-FP-dedup compiler, and the
+full FP-dedup compiler. In pinned, alternating pairs, the q6 ratios were:
+
+| comparison | pairs | paired candidate/baseline median | candidate faster |
+|---|---:|---:|---:|
+| no dedup → dedup without FP transparency | 13 | 0.9797 | 10/13 |
+| no-FP dedup → FP-transparent dedup | 13 | 1.0443 | 3/13 |
+| no dedup → full FP-transparent dedup | 21 | 1.0362 | 5/21 |
+
+Every run passed `q_gate_pass=1` and `all_splits_bpb_improved=1`; all quality,
+self-play, and Q-gate fields matched within every pair. q6 varies substantially
+on this host, and these deltas are within roughly the established 5% decision
+noise. This is **not** evidence of a general training speedup; the full variant
+is a possible small regression and needs more work before any broad win is
+claimed. The diagnostic census for direct-dereference/field-access IR sites
+(excluding builtin-call sites) moved from 3437 checked / 967 unchecked to 3359 /
+1045; the temporary no-FP variant was 3387 / 1017. These are static IR site
+counts, not dynamic execution counts or timing results.
+
+A fresh `linear_bwd_shape.lir` diagnostic run now reports
+`HOISTDBG loops_considered=24 loops_hoisted=4 accesses_rewritten=10`, with
+`bwd_struct=22/11`, `bwd_hoisted=19/8`, and `main=12/7` (checked/unchecked).
+Explicit loop hoisting is **enabled**: the step 2b single-exit gate was relaxed
+to treat the frontend's pointer-index wraparound trap block (`cond_jump` to a
+pure `unreachable_trap`) as a trap rather than a second control-flow exit, so
+the ordinary `while`-kernel shape is now hoisted. The `unchecked` counts come
+from the deref-check dedup pass layered on top; the 4 hoisted loops rewrite 10
+accesses behind one span guard each. The `bounds_hoist_guard` instructions also
+include the separate `elideStructParamChecks` proof (one guard per struct-value
+parameter), which is independent of loop hoisting.
+
+Paired A/B on `linear_bwd_shape.lir` (min of 30 runs, same compiler, native
+backend, hoist on vs `LIR_DISABLE_HOIST=1`): the struct shape runs **1.065×**
+faster and the hoisted shape **1.172×** faster with loop hoisting enabled, with
+`SHAPE_MISMATCH=0` in every run. The hoisted shape benefits more because it has
+more per-access checks to collapse. The native loop vectorizer was updated to
+look through the inserted guard block so AXPY/dot vectorization still fires on
+hoisted loops (the four `native O2 … vectorizes …` tests stay green).
+
+The full ReleaseFast Zig test target passed after these changes. The LIR
+integration suite passed **237 tests, 1 skipped, 0 failed** across native, VM,
+and C. No safety-equivalent C/C++/Zig implementation has been benchmarked yet,
+so the broader cross-language performance goal remains open.
 
 ## Measured and rejected: field-load CSE in the optimizer (2026-11-29)
 
-The follow-up above asks for a compiler-side fix so that `grad.dw[idx]` folds
-without the source-level hoist. It was implemented, measured, and **not
-shipped**. Recorded here because the result is not what either the diagnosis or
-the microbenchmark predicted, and because the two hypotheses for it were both
-tested and ruled out.
+A separate attempt added field-load CSE so `grad.dw[idx]` could reuse the
+pointer loaded from the struct. It was implemented, measured, and **not
+shipped**. The new address fold above does not revive that change: it only folds
+the element-address arithmetic into the dereference and leaves field loads
+unchanged. The CSE result is recorded below because the local microbenchmark
+predicted a win that the training workload did not deliver, and both proposed
+explanations were tested and ruled out.
 
 ### What the IR actually contains
 
@@ -591,8 +783,8 @@ okunur (birikimli ölçüm yapan betikler kullanılmaz).
 Modlar: 1 ileri · 2 ileri+geri · 3 tam adım · 4 yalnız `apply_grads` · 5 `soa_load`+free ·
 6 `nv3_trainer_run_soa` · 7 `top_fwd_bwd` geri · 9 `level_run` geri · 10
 `two_level_fwd_bwd` · 11 `swiglu_backward` · 12 `linear_backward` · 13
-`softmax_ce_fwd_bwd` · 14 `swiglu_forward` · 15 `linear_forward` (15'in çıkış tamponu
-`out_dim` boyunda değil, `exit=-4` trap'i beklenen davranış).
+`softmax_ce_fwd_bwd` · 14 `swiglu_forward` · 15 `linear_forward`. Mode 15 now
+uses an output buffer sized to `out_dim`; older versions trapped on that probe.
 
 İzolasyon modlarını (11-15) **en az 50.000-200.000 turla** koşun: 1.000 tur, 0,5 MB'lık
 bir sızıntıyı 10 MB'lık tabanın içinde gizliyor ve bu oturumda tam olarak bu yanılttı.
@@ -973,3 +1165,360 @@ Those are single runs, so they are shape rather than size: every computed value
 in every file in this directory is identical with the webs on and off, and the
 one that reads 0.99x is inside the noise this host produces.
 
+## Native training speed investigations (2026-12-04)
+
+The full-corpus baseline in `training_runs/noema_v3_pretrain_20261204/`
+trained 581,041 optimizer rows with 2,270 deep updates at chunk size 256,
+taking 147.967 seconds. Timers indicated approximately 62.095 ms per step
+for forward/backward versus 1.624 ms for the optimizer; speeding up only the
+optimizer cannot halve the total time.
+
+Two candidate changes were rejected and are not enabled:
+
+* Replacing scalar `nv3_axpy` with `@vec_axpy`: four alternating 50/10 runs
+  had median durations of 8052 ms before and 8012.5 ms after. Checkpoints were
+  identical, but the difference is too small to establish a training speedup.
+* Replacing the remaining power-of-two scaling loops in `nv3_exp` with binary
+  decomposed factors: alternating 32,768-row, 256-row-chunk runs took 12.296
+  and 12.810 s before versus 13.428 and 14.752 s after. The output checkpoint
+  hashes matched, but the candidate was slower.
+
+Changing chunk size is not an equivalent performance optimization: in a
+32,768-row run, chunks of 64, 256, 1024 and 4096 performed 512, 128, 32 and
+8 deep optimizer updates respectively, and produced different merged BPB
+(4.570041, 5.121214, 5.679584 and 5.970842). These are not comparable training
+workloads. No twofold end-to-end improvement has been demonstrated; the
+later compiler-managed vectorization experiment is recorded below.
+
+### Fused softmax scratch elimination
+
+The fused forward/backward path now stores exponentials directly in `dlogits`,
+as the separate backward path already does, removing one allocation per call.
+The native fusion probe compared 165,121 values including zero and negative
+weights and invalid targets, and found no mismatch. Its 1.97x ratio compares
+the existing fused algorithm with separate forward and backward, not this
+allocation change and not end-to-end training. Alternating 32,768-row native
+training runs, chunk 256: baseline 12.656/12.502 s, candidate 12.052/12.684 s;
+all produced merged BPB 5.121214 and checkpoint SHA256
+`24e2a6894b2711444fd49e6e4c68d3c653d997cab39f720b9c802a8e66e64334`.
+Two pairs are insufficient to claim a training speedup.
+
+### Byte readout forward vector path (2026-12-04)
+
+`nv3_linear_forward` uses the checked `@vec_axpy` path for 256 outputs; the
+other dimensions retain the existing loop. This is an explicit SSE2 intrinsic,
+not automatic AVX2/FMA vectorization. The regression probe
+`linear_forward_vec_test.lir` compares the scalar reference and implementation
+on native and VM, including empty/fallback dimensions and overlapping
+weight/output buffers. It is part of CI.
+
+Alternating full-corpus native uploads, one warm-start pass, identical corpus,
+chunk size 256 and all other settings (wall-clock includes ingest and output):
+
+| Order | Baseline (s) | Candidate (s) |
+|---|---:|---:|
+| baseline then candidate | 143.609 | 127.200 |
+| candidate then baseline | 138.392 | 126.698 |
+
+Median 141.001 s versus 126.949 s, **1.11x**, not 2x. Each run trained 581,041
+rows with 2,270 deep optimizer steps, zero untrained deep rows, `ok=1`, merged
+BPB 3.231196 and checkpoint SHA256
+`abfc75979b56e3335cff455125eaccf89ef9e425f968e8a64c824efa91c46093`.
+Logs: `training_runs/noema_native_speed_20261204/`. Two paired observations
+are not sufficient to quantify variability across machines.
+
+An experimental split readout backward pass using `@vec_axpy` was rejected:
+two 32,768-row comparisons had baseline 11.034/11.089 s versus candidate
+10.916/11.129 s, with identical checkpoints. The evidence does not establish
+an improvement and the split would impose extra aliasing constraints.
+
+### Runtime AVX2 dispatch for explicit `@vec_axpy`
+
+The native host-mode builtin now detects AVX, OSXSAVE, XCR0 SSE/YMM state,
+and AVX2 once at startup and dispatches its disjoint-buffer path to a 256-bit
+loop when available. The portable `--cpu=baseline` path stays SSE2. This is
+**not** general automatic loop vectorization, and the path deliberately uses
+separate multiply and add, not FMA, to preserve the builtin's existing rounding.
+Forward-overlap still uses the scalar loop; tail and span checks are retained.
+The host/fallback, unaligned and overlap cases are tested at all optimization
+levels; an additional test forces the runtime fallback flag off.
+
+On this host 12 alternating pairs of the 256-element axpy microbenchmark gave
+11.900 ms AVX2 versus 14.522 ms SSE2; the 4096-element benchmark gave 21.386
+ms AVX2 versus 19.542 ms SSE2. One full-corpus pair (AVX2 first, SSE2 second)
+took 129.133 s versus 125.612 s. Both trained 581,041 rows with 2,270 updates,
+BPB 3.231196, and the same checkpoint SHA256
+`abfc75979b56e3335cff455125eaccf89ef9e425f968e8a64c824efa91c46093`.
+Logs are in `training_runs/noema_avx2_dispatch_20261204/`. This pair shows no
+training speedup; use `--cpu=baseline` to select the SSE2 implementation.
+
+### Native O2 automatic loop vectorization (2026-12-04)
+
+The native x86-64 O2 pass now recognizes safe scalar f64 AXPY and dot loops.
+It keeps trip counts below 32 (and counts above the proven signed-index range)
+on the original scalar loop. Automatic AXPY uses multiply then add to preserve
+per-element rounding. Automatic dot is lowered through an exact sequential
+reduction helper rather than an FMA/tree reduction, so training artifacts stay
+identical; dot is therefore not SIMD-accelerated in this exact mode. Tests cover
+trip counts 0 through 40, including both sides of the vector threshold, and
+unaligned and overlapping AXPY buffers.
+
+A/B/A/B full-corpus native runs compared the same trainer build with the
+automatic pass enabled and with only the pass invocation disabled. Each run
+used the same 581,964-byte corpus, warm-start checkpoint, 256-row slices, and
+2,270 deep optimizer steps; wall time includes ingest and output:
+
+| Order | Auto disabled (s) | Auto enabled (s) |
+|---|---:|---:|
+| disabled then enabled | 164.424 | 163.004 |
+| enabled then disabled | 162.649 | 164.409 |
+| **Mean** | **164.417** | **162.827** |
+
+The measured ratio is **1.010x**, not the 2x target. All four runs passed with
+`ok=1`, `anti_verbatim_audit_ok=1`, and zero untrained deep rows. Auto and
+non-auto `.npg3` SHA-256 both equal
+`abfc75979b56e3335cff455125eaccf89ef9e425f968e8a64c824efa91c46093`; `.nv3g`
+SHA-256 matches at
+`672d33b95d254ca5de12a00ac612264d9f070b44a90a289196dacd90236a29b7`. The
+pair logs, timings, and hashes are in
+`training_runs/noema_auto_vectorization_20261204/auto_guard_pair*` and
+`noauto_guard_pair*`.
+
+### Large-row AXPY follow-up (2026-12-05)
+
+The 256-output linear-forward path now keeps its AXPY source loop scalar and
+routes widths `>= 32` through `nv3_axpy`, which the native O2 pass vectorizes;
+short rows stay on the unrolled scalar path. Linear-backward similarly exposes
+the independent weight-gradient AXPY only when the gradient span is disjoint
+from both operands; potentially aliasing calls retain the original interleaved
+scalar loop. `linear_forward_vec_test.lir` and
+`linear_backward_vec_test.lir` compare exact outputs, including overlap cases.
+
+A fresh A/B/A/B full-corpus run used the same 581,964-byte input
+(`ai/noema-training/pretrain_corpus_large.tr.txt`), promoted warm-start, full
+mode, 256-row chunks, and 2,270 deep optimizer steps. Timings include ingest
+and output:
+
+| Order | Auto disabled (s) | Auto enabled (s) |
+|---|---:|---:|
+| A then B | 141.413 | 109.205 |
+| A then B (repeat) | 144.299 | 104.980 |
+| **Mean** | **142.856** | **107.093** |
+
+The measured ratio is **1.334x**. Every run reported `ok=1`,
+`anti_verbatim_audit_ok=1`, `warm_start_ok=1`, 2,270 optimizer steps, zero
+untrained rows, and no deadline stop. All four `.npg3` files have SHA-256
+`abfc75979b56e3335cff455125eaccf89ef9e425f968e8a64c824efa91c46093`; all four
+`.nv3g` files have SHA-256
+`672d33b95d254ca5de12a00ac612264d9f070b44a90a289196dacd90236a29b7`. Full
+logs, wall times, and per-run hashes are in
+`training_runs/noema_auto_vectorization_20261205_splitforward/`. This improves
+the result materially over 1.010x, but the **2x acceptance criterion remains
+unmet**.
+
+### Small-width linear-backward split (2026-12-04)
+
+The disjoint weight-gradient path in `nv3_linear_backward` previously started at
+`out_dim >= 32`, leaving the upload trainer's repeated 8-, 12-, and 20-wide
+HAIB/SwiGLU projections on the interleaved loop. Lowering the gate to 8 keeps
+the original path for narrower rows and for any `dw` range that aliases `w` or
+`dy`. `ai/tests/noema_v3_17_linear_backward_small.lir` pins exact equality for
+production widths, a tail, the scalar fallback, and overlap cases.
+
+On the same full-corpus upload workload (581,041 deep rows, 2,270 updates,
+256-row chunks), native full-pipeline A/B/A/B wall means fell from **73.217 s**
+to **68.259 s**: **6.77% less wall time**, with 7.26% more deep rows per second.
+All runs reported full success and produced identical `.npg3` and `.nv3g`
+hashes. Detailed configs/logs and the bottleneck phase map are in
+`training_runs/noema_training_bottlenecks_20261204/README.md`.
+
+A reusable SwiGLU scratch workspace and explicit `@vec_axpy` for short rows
+were both measured and rejected; neither improved an equivalent workload. The
+phase profile points to the top decoder backward and HAIB sequence backward as
+the remaining compute-heavy regions; text/graph/stream ingest and output are
+small on this corpus. The profile numbers are diagnostic, not directly
+comparable to the uninstrumented A/B wall times because timing instrumentation
+changes native code layout.
+
+### Row-parallel softmax probe (2026-12-06)
+
+`softmax_parallel_probe.lir` compares the fused 256-row × 256-vocabulary
+softmax/CE kernel with a two-worker implementation. Each worker owns a disjoint
+row range and writes per-row losses; the caller folds those losses serially in
+the original order, keeping the reduction deterministic. `PARALLEL_SOFTMAX_MISMATCH`
+checks every `dlogits` cell and total loss before timing.
+
+Across two standalone invocations (12 paired rounds total, 20 calls per
+variant), the serial fused kernel averaged 40.519 ms and two OS workers 43.950 ms
+(**8.47% slower**). Paired timings varied; only one of the 12 pairs favored
+parallelism. This host has two cores, and worker startup plus memory traffic
+outweighed row-level parallelism. Per-pair numbers are in
+`training_runs/noema_training_bottlenecks_20261204/parallel_softmax/summary.md`.
+The probe is diagnostic only, with no production changes or full-corpus run.
+
+### Further no-retain candidates (2026-12-06)
+
+Three additional exact-output candidates were checked in matched 8,192-row,
+256-row-chunk native trainer smokes: direct accumulation of SwiGLU parameter
+grads (3.184 s baseline vs 3.276 s candidate, +2.90%), vectorized softmax
+normalization via scaled AXPY (3.107 s vs 3.303 s, +6.30%), and caching each
+HAIB step's already-computed `v_old` for backward (2.957 s vs 3.147 s, +6.44%).
+Finite-difference / HAIB regression tests passed and artifact hashes matched,
+but none improved wall time, so all source edits were reverted. Per-run details
+and logs are in `training_runs/noema_training_bottlenecks_20261204/followup_experiments.md`.
+
+### HAIB forward write-row reuse probe (2026-12-04)
+
+The profiled `nv3_haib_write_raw` computes `gamma * m_in[i,j]` once for the
+`v_old` reduction and again for the output. A candidate stored the scaled value
+in `m_out` during the reduction, then applied the `delta * k` update in a second
+pass. Each value retained the same multiplication/addition order, and
+`haib_parts` reported exact checksums. Ten paired rounds improved the isolated
+`WRITE_RAW` best-of-five median by 8.79% (34.701 → 31.650 ms) and `STEP_FWD` by
+3.68% (47.488 → 45.740 ms).
+
+That did **not** improve the workload that matters: four full-corpus native
+runs per build had median times of 90.459 s baseline vs 92.193 s candidate
+(candidate +1.92%), while all 581,041 rows / 2,270 optimizer updates and
+`.npg3`/`.nv3g` hashes matched. The candidate was reverted; the isolated loop result is not treated as
+an end-to-end training win. Two other local HAIB changes—eliding recurrent
+scratch clearing and fusing the two `k[j]` reductions—were also slower in the
+step microbench. Details and full-run artifacts are in
+`training_runs/noema_training_bottlenecks_20261204/followup_experiments.md`.
+
+### Reuse HAIB forward intermediates during training backward (2026-12-04)
+
+Each training-mode level forward now optionally retains its `k_raw`, normalized
+`k`, `v`, `q`, and quantized recurrent-state history. The descending backward
+reuses these intermediates instead of projecting and replaying the recurrent
+forward a second time. The backward's gradient operations remain unchanged, and
+the produced model/graph artifacts stayed byte-identical. A flattened cache-size
+guard caps all per-level state and projection arrays at 16 MiB; larger shapes
+use the old checkpoint/recompute path, and evaluation allocates no cache.
+
+Six balanced full-corpus native runs per build (581,041 rows, 2,270 updates,
+256-row chunks) measured mean/median wall times of 90.066/89.691 s baseline and
+88.650/87.618 s with reuse: **1.57% faster by mean, 2.31% by median**. The
+candidate set includes a 94.592 s outlier; all runs are included in the
+statistics and completed without untrained rows or deadline stops. All six
+`.npg3` and `.nv3g` artifact hashes matched across builds. `noema_v3_02_seg_ckpt_haib`
+and `noema_v3_04_ek_hnb_causality` passed on native, VM, and C, and the complete
+AI suite passed 234/234. Full logs/configs and run hashes are under
+`training_runs/noema_training_bottlenecks_20261204/forward_state_reuse/`.
+
+### Opt-in native fast-math A/B (full corpus)
+
+Added `--fast-math` for native x86-64 Linux `-O2 --cpu=host`. It preserves the
+model and objective, but permits FMA on the guarded AVX2 AXPY path and a
+reassociated AVX2/FMA dot reduction for loops proven safe by the existing
+vectorizer. AVX-512 AXPY continues to use separate multiply/add. The default
+remains exact-order; portable backends/CPU mode reject the option. Tests check
+FMA instruction selection, runtime feature fallback, and bounded numeric drift.
+
+Five interleaved full runs per mode used 581,041 rows, 2,270 updates, and
+256-row chunks. Exact wall times had a 93.833 s mean / 94.916 s median; fast-math
+had a 91.824 s mean / 90.766 s median. The median adjacent-pair ratio was only
+1.005x (geometric mean 1.022x); one pair was 2.30% slower with fast-math and
+run-to-run times spanned 87.346–100.685 s. This is, at most, a small/noisy
+change, not a robust speedup and nowhere near the ≥11× goal.
+
+Training telemetry changed slightly: `deep_bpb_last` 3.483803 → 3.498940
+(+0.435%), while `deep_bpb_merged` 3.231196 → 3.230035 (-0.036%). The `.npg3`
+hashes differ; `.nv3g` hashes match. These are training metrics, not an
+independent held-out evaluation. Full configurations, logs, timings, hashes,
+and the exact/fast-math limitation notes are in
+`training_runs/noema_precision_11x_20261207/`.
+
+#### Six-pair recheck and AVX-512 follow-up
+
+A six-pair exact-vs-fast-math rerun on the 581,964-byte upload corpus measured
+75.352 s exact and 74.197 s fast-math means (1.53% lower mean wall time;
+paired geometric ratio 1.016x, fast-math faster in 5/6 pairs). This is a small,
+variable gain rather than a robust step-change. It retains the numeric tradeoff:
+`deep_bpb_last` moved 3.483803 → 3.498940, `deep_bpb_merged` moved 3.231196 →
+3.230035, and the `.npg3` hashes differ. Those are in-training proxies, not a
+held-out evaluation. Details are in
+`training_runs/noema_1mbs_20261204/fastmath_recheck_full/summary.md`.
+
+A scratch-only AVX-512F/FMA extension for fast dot and AXPY passed compiler and
+AI tests but lost the six-pair full-corpus comparison: 80.045 s candidate mean
+vs 78.544 s for current AVX2 fast-math, slower in 4/6 pairs, with slightly
+worse reported BPB proxies. It was not ported; see
+`training_runs/noema_1mbs_20261204/avx512_fastmath_full/summary.md`.
+
+A scratch-only exact-order token-contiguous SoA dX kernel was also tested to
+vectorize independent rows while preserving each row's four-accumulator
+reduction order. It passed the AI suite and artifact equality checks, but the
+8,192-row smoke regressed 12.1%; a head-only version still regressed 5.8%. It
+was not ported. Details: `training_runs/noema_1mbs_20261204/soa_dx_smoke/summary.md`.
+
+The f32 smoke path is not a compact-storage candidate: current `*f32` pointer
+indexing still uses 8-byte strides and generic 8-byte dereferences, and the
+pointer-based probe differed between native and VM. No packed-f32 training
+speedup is claimed; that would require a separate correctness/lowering change
+and matched quality/performance evaluation.
+
+### Batched backward accumulation for decoder and HAIB projections (2026-12-04)
+
+The upload trainer now uses `nv3_linear_backward_batch` for independent rows in
+the 256-way byte decoder head and the per-level HAIB k/v/q projection
+backward. Each parameter's gradient still receives row updates in canonical
+sequence order; the row-local dX reductions are unchanged. In the HAIB case,
+three short per-token dX AXPYs become three contiguous sequence-wide AXPYs.
+`noema_v3_18_linear_backward_batch.lir` checks exact equality with the
+row-wise kernel, including the 256-wide path, scalar tails, and repeated
+accumulation.
+
+Three alternating full-corpus A/B runs per build (same native `--cpu=host
+-O2`, 256-row chunks, all 581,041 rows and 2,270 updates) measured mean wall
+time of 86.738 s before vs 73.533 s after, a **15.22% wall reduction** /
+**17.96% throughput increase**. All six runs reported `ok=1`, zero untrained
+rows, no nonfinite-step drops or deadline stop, and identical `.npg3` /
+`.nv3g` hashes; `deep_bpb_merged` remained 3.231196. The updated end-to-end
+rate is 7,914 raw corpus B/s (0.007914 decimal MB/s), still well below the
+1 MB/s target. Detailed metric, runs, hashes, and constraints:
+`training_runs/noema_1mbs_20261204/assessment.md`.
+
+### Additional exact fast-path experiments (latest continuation)
+
+Six more isolated candidates were evaluated: bulk-wide bias copies / zero-bias
+forward / null-bias and AXPY bias-gradient paths; a fused K/V/Q projection
+forward; narrow-only direct dW writes; HAIB backward zero-fill removal;
+four-lane scalar AXPY for short rows; and an explicit noalias AXPY builtin with
+runtime span checks retained. The bundled fast-path candidate passed
+240/240 AI scenarios and matched full-corpus artifacts, but its matched
+three-run full-pipeline mean was **2.99% slower** (72.953 s baseline, 75.134 s
+candidate). The other five candidates lost bounded-smoke comparisons by
+3.54–23.10%. A single-change ablation of the bundled copy/zero-bias/null-bias/
+bias-AXPY edits found no smoke winner (the best was still 0.61% slower, within
+noise). None was promoted; the full details and exact source diffs are in
+`training_runs/noema_1mbs_20261204/additional_fastpaths/summary.md`.
+
+The accepted exact-equivalent result remains 73.533 s / 0.007914 decimal MB/s;
+the 33× and 1 MB/s goals remain unmet. No training work or quality checks were
+removed to obtain a faster headline.
+
+### Trainer-only fast-math enablement (2026-12-04)
+
+After an explicit request to enable any measured speedup, even a small one, a
+fresh three-pair full-corpus recheck on the current checkout measured exact
+mean/median wall time of 74.254/72.494 s and fast-math mean/median of
+72.181/72.046 s. Fast-math was faster in all three pairs, with 2.79% lower mean
+wall time and a 1.0280x paired geometric speed ratio. This is still a modest,
+noisy gain (the first exact run was an outlier), not a guaranteed per-run win.
+
+Fast-math changes arithmetic identity: `.npg3` hashes differ and
+`deep_bpb_last` was 0.435% higher/worse, while `deep_bpb_merged` was 0.036%
+lower/better; `.nv3g` hashes matched. These are in-training proxies, not a
+held-out quality evaluation. The strict bit-equality `noema_v3_17` microtest
+therefore fails in fast-math mode (20 mismatches), while finite-difference,
+HAIB/causality, and batched-backward checks pass. The standard exact-mode AI
+suite passed 237/237 scenarios across native, VM, and C.
+
+In response to the user's enablement criterion, only the NOEMA upload trainer's
+native x86-64 Linux fallback compile and documented prebuilt build command now
+use `-O2 --backend=native --cpu=host --fast-math`. Generic LIR compilation,
+inference binaries, and non-x86/Linux paths keep their ordinary arithmetic.
+Prebuilt trainer binaries are used as-is and need rebuilding to pick up the
+flag. Full commands, per-run timing/config/log/hash artifacts, output hashes,
+and numeric caveats: `training_runs/noema_1mbs_20261204/fastmath_enable_current/summary.md`.

@@ -1299,8 +1299,14 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .store_local => try w.print("    slot_mem[{d}] = v{d};\n", .{ if (inst.slot > 0) inst.slot - 1 else 0, inst.src1 }),
                     .addr_of => try w.print("    v{d} = (uint64_t)(uintptr_t)&slot_mem[{d}];\n", .{ inst.dest, if (inst.slot > 0) inst.slot - 1 else 0 }),
                     .alloca => try w.print("    memset(_alloca_{d}_{d}, 0, sizeof(_alloca_{d}_{d})); v{d} = (uint64_t)(uintptr_t)_alloca_{d}_{d};\n", .{ bi, ii, bi, ii, inst.dest, bi, ii }),
-                    .deref_load, .load_mem => try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.src1, inst.dest, inst.src1 }),
-                    .deref_store, .store_mem => try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src1, inst.src2 }),
+                    .deref_load, .load_mem => {
+                        if (!inst.unchecked_access) try w.print("    lir_chk_ptr_n(v{d}, 8u);\n", .{inst.src1});
+                        try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 });
+                    },
+                    .deref_store, .store_mem => {
+                        if (!inst.unchecked_access) try w.print("    lir_chk_ptr_n(v{d}, 8u);\n", .{inst.src1});
+                        try w.print("    memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src2 });
+                    },
                     .field_access => try w.print("    if (v{d} > UINT64_MAX - {d}ULL) lir_trap(); lir_chk_ptr_n(v{d} + {d}ULL, 8u); memcpy(&v{d}, (const uint8_t *)(uintptr_t)v{d} + {d}, 8);\n", .{ inst.src1, inst.field_offset, inst.src1, inst.field_offset, inst.dest, inst.src1, inst.field_offset }),
                     .field_store => try w.print("    if (v{d} > UINT64_MAX - {d}ULL) lir_trap(); lir_chk_ptr_n(v{d} + {d}ULL, 8u); memcpy((uint8_t *)(uintptr_t)v{d} + {d}, &v{d}, 8);\n", .{ inst.src1, inst.field_offset, inst.src1, inst.field_offset, inst.src1, inst.field_offset, inst.src2 }),
                     .add => try w.print("    v{d} = v{d} + v{d};\n", .{ inst.dest, inst.src1, inst.src2 }),
@@ -1308,7 +1314,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .mul => try w.print("    v{d} = v{d} * v{d};\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .div => try w.print("    v{d} = (uint64_t)lir_div_i64((int64_t)v{d}, (int64_t)v{d});\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .udiv => try w.print("    if (v{d} == 0) lir_trap(); v{d} = v{d} / v{d};\n", .{ inst.src2, inst.dest, inst.src1, inst.src2 }),
-                    .@"mod" => try w.print("    v{d} = (uint64_t)lir_mod_i64((int64_t)v{d}, (int64_t)v{d});\n", .{ inst.dest, inst.src1, inst.src2 }),
+                    .mod => try w.print("    v{d} = (uint64_t)lir_mod_i64((int64_t)v{d}, (int64_t)v{d});\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .umod => try w.print("    if (v{d} == 0) lir_trap(); v{d} = v{d} % v{d};\n", .{ inst.src2, inst.dest, inst.src1, inst.src2 }),
                     .shl => try w.print("    v{d} = lir_shl(v{d}, v{d});\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .shr => try w.print("    v{d} = lir_shr(v{d}, v{d});\n", .{ inst.dest, inst.src1, inst.src2 }),
@@ -1336,6 +1342,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .ucmp_gt => try w.print("    v{d} = (v{d} > v{d}) ? 1ULL : 0ULL;\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .ucmp_ge => try w.print("    v{d} = (v{d} >= v{d}) ? 1ULL : 0ULL;\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .fadd => try w.print("    v{d} = lir_d2u(lir_u2d(v{d}) + lir_u2d(v{d}));\n", .{ inst.dest, inst.src1, inst.src2 }),
+                    .fmadd => try w.print("    v{d} = lir_d2u(fma(lir_u2d(v{d}), lir_u2d(v{d}), lir_u2d(v{d})));\n", .{ inst.dest, inst.src1, inst.src2, inst.imm }),
                     .fsub => try w.print("    v{d} = lir_d2u(lir_u2d(v{d}) - lir_u2d(v{d}));\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .fmul => try w.print("    v{d} = lir_d2u(lir_u2d(v{d}) * lir_u2d(v{d}));\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .fdiv => try w.print("    v{d} = lir_d2u(lir_u2d(v{d}) / lir_u2d(v{d}));\n", .{ inst.dest, inst.src1, inst.src2 }),
@@ -1407,6 +1414,28 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .call_float_to_string => try w.print("    v{d} = lir_float_to_str(v{d});\n", .{ inst.dest, inst.args[0] }),
                     .call_string_to_float => try w.print("    v{d} = lir_str_to_float(v{d});\n", .{ inst.dest, inst.args[0] }),
                     .call_sqrt => try w.print("    v{d} = lir_d2u(sqrt(lir_u2d(v{d})));\n", .{ inst.dest, inst.args[0] }),
+                    .call_fmin => try w.print("    v{d} = lir_d2u(fmin(lir_u2d(v{d}), lir_u2d(v{d})));\n", .{ inst.dest, inst.args[0], inst.args[1] }),
+                    .call_fmax => try w.print("    v{d} = lir_d2u(fmax(lir_u2d(v{d}), lir_u2d(v{d})));\n", .{ inst.dest, inst.args[0], inst.args[1] }),
+                    .call_vec_axpy => {
+                        if (inst.imm == 5) {
+                            try w.print("    {{ double *d_ = (double*)(uintptr_t)v{d}; const double *a_ = (const double*)(uintptr_t)v{d}; const double *b_ = (const double*)(uintptr_t)v{d}; int64_t n_ = (int64_t)v{d}; if (n_ > 0) {{ if ((uint64_t)n_ > SIZE_MAX / 8u) lir_trap(); lir_chk_ptr_n((uint64_t)(uintptr_t)d_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)a_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)b_, (size_t)n_ * 8u); }} for (int64_t i_=0;i_<n_;i_++) d_[i_] = a_[i_] + b_[i_]; v{d} = 0; }}\n", .{ inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.dest });
+                        } else if (inst.imm == 4) {
+                            try w.print("    {{ double *d_ = (double*)(uintptr_t)v{d}; const double *x_ = (const double*)(uintptr_t)v{d}; double a_ = lir_u2d(v{d}); double b_ = lir_u2d(v{d}); int64_t n_ = (int64_t)v{d}; if (n_ > 0) {{ if ((uint64_t)n_ > SIZE_MAX / 8u) lir_trap(); lir_chk_ptr_n((uint64_t)(uintptr_t)d_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)x_, (size_t)n_ * 8u); }} for (int64_t i_=0;i_<n_;i_++) {{ double p_ = a_ * x_[i_]; p_ = p_ * b_; d_[i_] = d_[i_] + p_; }} v{d} = 0; }}\n", .{ inst.args[0], inst.args[2], inst.args[1], inst.args[3], inst.args[4], inst.dest });
+                        } else {
+                            try w.print("    {{ double *d_ = (double*)(uintptr_t)v{d}; const double *x_ = (const double*)(uintptr_t)v{d}; double a_ = lir_u2d(v{d}); int64_t n_ = (int64_t)v{d}; if (n_ > 0) {{ if ((uint64_t)n_ > SIZE_MAX / 8u) lir_trap(); lir_chk_ptr_n((uint64_t)(uintptr_t)d_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)x_, (size_t)n_ * 8u); }} for (int64_t i_=0;i_<n_;i_++) d_[i_] += a_ * x_[i_]; v{d} = 0; }}\n", .{ inst.args[0], inst.args[2], inst.args[1], inst.args[3], inst.dest });
+                        }
+                    },
+                    .call_vec_dot => {
+                        if (inst.imm == 3) {
+                            try w.print("    {{ const double *a_ = (const double*)(uintptr_t)v{d}; const double *b_ = (const double*)(uintptr_t)v{d}; double scale_ = lir_u2d(v{d}); int64_t n_ = (int64_t)v{d}; double s_=0.0; if (n_ > 0) {{ if ((uint64_t)n_ > SIZE_MAX / 8u) lir_trap(); lir_chk_ptr_n((uint64_t)(uintptr_t)a_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)b_, (size_t)n_ * 8u); }} for (int64_t i_=0;i_<n_;i_++) s_ += (scale_ * a_[i_]) * b_[i_]; v{d} = lir_d2u(s_); }}\n", .{ inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.dest });
+                        } else {
+                            try w.print("    {{ const double *a_ = (const double*)(uintptr_t)v{d}; const double *b_ = (const double*)(uintptr_t)v{d}; int64_t n_ = (int64_t)v{d}; double s_=0.0; if (n_ > 0) {{ if ((uint64_t)n_ > SIZE_MAX / 8u) lir_trap(); lir_chk_ptr_n((uint64_t)(uintptr_t)a_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)b_, (size_t)n_ * 8u); }} for (int64_t i_=0;i_<n_;i_++) s_ += a_[i_] * b_[i_]; v{d} = lir_d2u(s_); }}\n", .{ inst.args[0], inst.args[1], inst.args[2], inst.dest });
+                        }
+                    },
+                    .call_vec_exp_sum => {
+                        const exp_fi: u32 = if (inst.callee_fn_idx >= 0) @intCast(inst.callee_fn_idx) else 0;
+                        try w.print("    {{ const double *s_ = (const double*)(uintptr_t)v{d}; double *d_ = (double*)(uintptr_t)v{d}; double shift_ = lir_u2d(v{d}); int64_t n_ = (int64_t)v{d}; double total_ = 0.0; if (n_ > 0) {{ if ((uint64_t)n_ > SIZE_MAX / 8u) lir_trap(); lir_chk_ptr_n((uint64_t)(uintptr_t)s_, (size_t)n_ * 8u); lir_chk_ptr_n((uint64_t)(uintptr_t)d_, (size_t)n_ * 8u); }} for (int64_t i_=0;i_<n_;i_++) {{ double e_ = lir_u2d(lir_fn_{d}(lir_d2u(s_[i_] - shift_))); d_[i_] = e_; total_ += e_; }} v{d} = lir_d2u(total_); }}\n", .{ inst.args[0], inst.args[1], inst.args[2], inst.args[3], exp_fi, inst.dest });
+                    },
                     .call_fabs => try w.print("    v{d} = lir_d2u(fabs(lir_u2d(v{d})));\n", .{ inst.dest, inst.args[0] }),
                     .call_floor => try w.print("    v{d} = lir_d2u(floor(lir_u2d(v{d})));\n", .{ inst.dest, inst.args[0] }),
                     .call_ceil => try w.print("    v{d} = lir_d2u(ceil(lir_u2d(v{d})));\n", .{ inst.dest, inst.args[0] }),
@@ -1681,7 +1710,11 @@ pub fn compileCWithToolchain(
     }
 
     try argv.append(alloc, "-std=c11");
-    try argv.append(alloc, "-O2");
+    try argv.append(alloc, "-O3");
+    try argv.append(alloc, "-fno-math-errno");
+    if (target.isHost() and target.os != .wasi) {
+        try argv.append(alloc, "-march=native");
+    }
     if (target.os != .wasi and target.os != .windows) {
         try argv.append(alloc, "-fstack-protector-strong");
         try argv.append(alloc, "-D_FORTIFY_SOURCE=2");

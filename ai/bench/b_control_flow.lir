@@ -1,0 +1,35 @@
+// Native O2 control-flow microbenchmark: counted while loops, with/without if.
+fn while_plain(n: i64) -> i64 {
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < n {
+        total = total + ((i * 17 + 13) & 255)
+        i = i + 1
+    }
+    return total
+}
+
+fn while_if(n: i64) -> i64 {
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < n {
+        if (i & 3) == 0 { total = total + 7 } else { total = total + 1 }
+        i = i + 1
+    }
+    return total
+}
+
+fn main() -> i64 {
+    let n: i64 = 50000000
+    let t0 = @time_ns()
+    let plain = while_plain(n)
+    let plain_ms = ((@time_ns() - t0) as f64) / 1000000.0
+    let t1 = @time_ns()
+    let branched = while_if(n)
+    let branch_ms = ((@time_ns() - t1) as f64) / 1000000.0
+    if plain != 6374999616 or branched != 125000000 { return 1 }
+    print("WHILE_PLAIN_MS=") printFloat(plain_ms) println("")
+    print("WHILE_IF_MS=") printFloat(branch_ms) println("")
+    print("WHILE_CHECK=") printInt(plain) printInt(branched) println("")
+    return 0
+}

@@ -182,7 +182,7 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
 
     if (level == .O2) {
         var inl_pass: u32 = 0;
-        while (inl_pass < 2) : (inl_pass += 1) {
+        while (inl_pass < 4) : (inl_pass += 1) {
             if (!inlineSmallFunctions(module)) break;
             var fi_cfg: u32 = 0;
             while (fi_cfg < module.fn_count) : (fi_cfg += 1) {
@@ -196,12 +196,24 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
         optimizeFn(module, fi, level);
     }
 
+    // Collapse the canonical, fully-bounded byte-fill loop into the existing
+    // checked bulk primitive. The transform is intentionally limited to a
+    // direct malloc allocation, a zero-based unit stride, a constant upper
+    // bound/value, and a loop with no other observable work.
+    if (level == .O2) {
+        if (std.process.hasEnvVarConstant("LIR_OPTDBG_MEMSET")) {
+            var bs = ByteFillLowerStats{};
+            _ = lowerConstantByteFillLoops(module, &bs);
+            std.debug.print("MEMSETDBG loops_considered={d} loops_lowered={d}\n", .{ bs.loops_considered, bs.loops_lowered });
+        } else _ = lowerConstantByteFillLoops(module, null);
+    }
+
     // Sound access-span hoisting (Issue #2 Option A). It runs last, on the
     // final loop shapes, and rewrites only the loops whose accesses it can
     // bound by one [start, start+len) range that a runtime chunk guard
     // verifies on the loop's entry edge; everything it cannot prove keeps its
     // per-access check. See the BOUNDS-HOIST section below.
-    if (level == .O2) {
+    if (level == .O2 and !std.process.hasEnvVarConstant("LIR_DISABLE_HOIST")) {
         if (std.process.hasEnvVarConstant("LIR_OPTDBG_HOIST")) {
             var hs = BoundsHoistStats{};
             _ = hoistBoundsChecks(module, &hs);
@@ -570,7 +582,7 @@ fn inlineSmallFunctions(module: *IRModule) bool {
         var f = &module.fns[fi];
         var inlined_count: u32 = 0;
         var bi: u16 = 0;
-        while (bi < f.block_count and inlined_count < 8) : (bi += 1) {
+        while (bi < f.block_count and inlined_count < 32) : (bi += 1) {
             var ii: u16 = 0;
             while (ii < f.blocks[bi].inst_count) : (ii += 1) {
                 const inst = f.blocks[bi].insts[ii];
@@ -5866,17 +5878,33 @@ fn unrollCountedLoops(f: *IRFn) bool {
         }
         if (!body_pure or limit_defs != 0 or iv_defs != 1) continue;
 
-        // Verify `iv` is incremented by constant +1 and not read inside body after update
+        // Verify `iv` is incremented by constant +1 and not read inside body after update.
+        // After SSA destruction the loop-carried slot is often updated as
+        // `tmp = iv + 1; iv = copy tmp`, rather than defining `iv` directly.
+        // Recognize that exact single-def copy form too; otherwise ordinary
+        // counted while loops miss unrolling after mem2reg/destructSSA.
         const iv_inst = b.insts[iv_def_idx];
+        var step_inst: ?IRInst = null;
+        if (iv_inst.op == .add) {
+            step_inst = iv_inst;
+        } else if (iv_inst.op == .copy and iv_inst.src1 > 0 and iv_inst.src1 < MAX_TRACKED_VREGS and def_cnt[iv_inst.src1] == 1) {
+            for (0..iv_def_idx) |ii| {
+                const candidate = b.insts[ii];
+                if (candidate.dest == iv_inst.src1 and candidate.op == .add) {
+                    step_inst = candidate;
+                    break;
+                }
+            }
+        }
         var step_ok = false;
         var const_one: u16 = 0;
-        if (iv_inst.op == .add) {
-            if (iv_inst.src1 == iv and iv_inst.src2 < MAX_TRACKED_VREGS and const_known[iv_inst.src2] and const_val[iv_inst.src2] == 1) {
+        if (step_inst) |update| {
+            if (update.src1 == iv and update.src2 < MAX_TRACKED_VREGS and const_known[update.src2] and const_val[update.src2] == 1) {
                 step_ok = true;
-                const_one = iv_inst.src2;
-            } else if (iv_inst.src2 == iv and iv_inst.src1 < MAX_TRACKED_VREGS and const_known[iv_inst.src1] and const_val[iv_inst.src1] == 1) {
+                const_one = update.src2;
+            } else if (update.src2 == iv and update.src1 < MAX_TRACKED_VREGS and const_known[update.src1] and const_val[update.src1] == 1) {
                 step_ok = true;
-                const_one = iv_inst.src1;
+                const_one = update.src1;
             }
         }
         if (!step_ok) continue;
@@ -6297,8 +6325,8 @@ fn unrollCountedLoops(f: *IRFn) bool {
 // address a few instructions earlier and that check still traps: a program that
 // would fault keeps faulting, at the first access instead of the second. The
 // identity is structural, not name-based — two accesses match only when both
-// addresses are `@ptr_add(b, i)` over the same two vregs with neither vreg
-// redefined in between, or when both read the same unredefined vreg directly.
+// addresses are `@ptr_add(b, i)` or `b + i` over the same unredefined vregs, or
+// when both read the same unredefined vreg directly.
 // Anything that can branch, call, allocate or write memory drops every anchor,
 // so the window this pass looks through is a straight-line run of arithmetic.
 // A store clears the anchors even though a verified store cannot reach the
@@ -6306,19 +6334,26 @@ fn unrollCountedLoops(f: *IRFn) bool {
 // op, and it buys nothing on the read-modify-write shape this pass exists for.
 const AccessCheckKind = struct { size: u8, is_store: bool };
 
-/// The heap access ops whose native lowering runs `emitPtrTrapN` on `args[0]`
-/// and whose C backend honours `unchecked_access`. `deref_load`/`field_store`
-/// are deliberately absent: the native backend ignores the flag for them, so
-/// marking them would silently diverge from the C backend.
+/// Heap access ops whose native lowering performs a bounds check and whose C
+/// lowering honours `unchecked_access`. Direct 64-bit dereferences share the
+/// same check semantics as the u64 builtins; field accesses stay out because
+/// their offset is folded into the check at a different point in codegen.
 fn accessCheckKind(op: IROp) ?AccessCheckKind {
     return switch (op) {
         .call_read_byte => .{ .size = 1, .is_store = false },
         .call_write_byte => .{ .size = 1, .is_store = true },
         .call_read_u32 => .{ .size = 4, .is_store = false },
         .call_write_u32 => .{ .size = 4, .is_store = true },
-        .call_read_u64 => .{ .size = 8, .is_store = false },
-        .call_write_u64 => .{ .size = 8, .is_store = true },
+        .call_read_u64, .deref_load => .{ .size = 8, .is_store = false },
+        .call_write_u64, .deref_store => .{ .size = 8, .is_store = true },
         else => null,
+    };
+}
+
+fn accessCheckAddress(inst: *const IRInst) u16 {
+    return switch (inst.op) {
+        .deref_load, .deref_store => inst.src1,
+        else => if (inst.arg_count > 0) inst.args[0] else 0,
     };
 }
 
@@ -6334,9 +6369,8 @@ fn checkSizeImplies(early_size: u8, late_size: u8) bool {
 
 /// Ops that cannot branch, call, allocate, free, touch memory or the chunk
 /// cache, so an anchor established before them is still valid after them.
-/// `@ptr_add` is here too (it lowers to a plain `add`, and `bhLoopOpAllowed`
-/// already treats it as memory-pure) but it is handled separately below because
-/// it also defines an address identity.
+/// `@ptr_add` and ordinary `add` are transparent too; when they form an address
+/// they are handled separately below so the resulting identity can be reused.
 fn isCheckTransparentOp(op: IROp) bool {
     return switch (op) {
         .const_int,
@@ -6377,10 +6411,12 @@ fn isCheckTransparentOp(op: IROp) bool {
         .zext8,
         .zext16,
         .zext32,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
         => true,
-        // Floating point is transparent for the cache too, but `fdiv` can raise
-        // and the flag state matters to nobody here; kept out only to keep the
-        // list to what the benchmarks actually put between two accesses.
         else => false,
     };
 }
@@ -6416,11 +6452,11 @@ fn dedupAccessChecksFn(f: *IRFn) bool {
             const inst = &b.insts[ii];
 
             if (accessCheckKind(inst.op)) |ak| {
-                if (inst.arg_count < 1 or inst.args[0] == 0) {
+                const av = accessCheckAddress(inst);
+                if (av == 0) {
                     an_n = 0;
                     continue;
                 }
-                const av = inst.args[0];
                 // Resolve before the write below: `dest` may alias `av`.
                 var base: u16 = 0;
                 var idx: u16 = 0;
@@ -6484,32 +6520,45 @@ fn dedupAccessChecksFn(f: *IRFn) bool {
                 continue;
             }
 
-            if (inst.op == .call_ptr_add and inst.arg_count >= 2 and inst.dest != 0) {
-                const d = inst.dest;
-                var w: usize = 0;
-                while (w < id_n) {
-                    if (id_addr[w] == d or id_base[w] == d or id_idx[w] == d) {
-                        id_n -= 1;
-                        id_addr[w] = id_addr[id_n];
-                        id_base[w] = id_base[id_n];
-                        id_idx[w] = id_idx[id_n];
-                    } else w += 1;
-                }
-                var u: usize = 0;
-                while (u < an_n) {
-                    if (an_plain[u] == d or an_base[u] == d or an_idx[u] == d) {
-                        an_n -= 1;
-                        an_base[u] = an_base[an_n];
-                        an_idx[u] = an_idx[an_n];
-                        an_plain[u] = an_plain[an_n];
-                        an_size[u] = an_size[an_n];
-                    } else u += 1;
-                }
-                if (inst.args[0] != 0 and id_n < MAX_IDS) {
-                    id_addr[id_n] = d;
-                    id_base[id_n] = inst.args[0];
-                    id_idx[id_n] = inst.args[1];
-                    id_n += 1;
+            const addr_parts: ?struct { base: u16, idx: u16 } = switch (inst.op) {
+                .call_ptr_add => if (inst.arg_count >= 2) .{ .base = inst.args[0], .idx = inst.args[1] } else null,
+                // Pointer indexing lowers to an ordinary `add` after scale
+                // strength-reduction. The exact operand pair still identifies
+                // the same address while neither vreg is redefined.
+                .add => .{ .base = inst.src1, .idx = inst.src2 },
+                else => null,
+            };
+            if (addr_parts) |parts| {
+                if (inst.dest != 0) {
+                    const d = inst.dest;
+                    var w: usize = 0;
+                    while (w < id_n) {
+                        if (id_addr[w] == d or id_base[w] == d or id_idx[w] == d) {
+                            id_n -= 1;
+                            id_addr[w] = id_addr[id_n];
+                            id_base[w] = id_base[id_n];
+                            id_idx[w] = id_idx[id_n];
+                        } else w += 1;
+                    }
+                    var u: usize = 0;
+                    while (u < an_n) {
+                        if (an_plain[u] == d or an_base[u] == d or an_idx[u] == d) {
+                            an_n -= 1;
+                            an_base[u] = an_base[an_n];
+                            an_idx[u] = an_idx[an_n];
+                            an_plain[u] = an_plain[an_n];
+                            an_size[u] = an_size[an_n];
+                        } else u += 1;
+                    }
+                    // An in-place add overwrites one of its inputs, so that
+                    // old operand value no longer has a vreg identity we can
+                    // safely use to recognize a later address expression.
+                    if (parts.base != 0 and parts.base != d and parts.idx != d and id_n < MAX_IDS) {
+                        id_addr[id_n] = d;
+                        id_base[id_n] = parts.base;
+                        id_idx[id_n] = parts.idx;
+                        id_n += 1;
+                    }
                 }
                 continue;
             }
@@ -6618,13 +6667,13 @@ pub fn dedupAccessChecks(module: *IRModule) bool {
 //     `lo <= hi` holds whenever the guard runs; unconditional entry is accepted
 //     only when `lo <= hi` is a constant fact.
 //   * L has exactly one exit and it is the backedge test, and every proven
-//     group has at least one access in the header. Together those mean the
-//     induction variable really does run up to `hi` and the group's widest
-//     offset is genuinely touched on the last iteration, so a trapping guard is
-//     equivalent to the checked program trapping on that same access. With an
-//     early exit — or a group whose accesses all sit in a conditional inner
-//     block — the loop could stop short of the range its bound describes and
-//     the guard would fault a run that never accessed out of bounds. The body
+//     group has an access in the header or in the backedge block before its
+//     exit test. Together those mean the induction variable really does run up
+//     to `hi` and the group's widest offset is genuinely touched on the last
+//     iteration, so a trapping guard is equivalent to the checked program
+//     trapping on that same access. A group whose accesses are confined to a
+//     conditional inner block could stop short of that range, making the
+//     guard fault a run that never accessed out of bounds. The body
 //     allowlist (no IO, no free, no return) means nothing observable happens
 //     before that trap either.
 //   * Hoisting is per access, not per loop: an address that cannot be bounded
@@ -6675,6 +6724,11 @@ pub const BoundsHoistStats = struct {
     loops_considered: u32 = 0,
     loops_hoisted: u32 = 0,
     accesses_rewritten: u32 = 0,
+};
+
+pub const ByteFillLowerStats = struct {
+    loops_considered: u32 = 0,
+    loops_lowered: u32 = 0,
 };
 
 /// One verifier call replaces `trips` inline chunk-cache probes, so hoisting
@@ -6738,16 +6792,16 @@ fn bhAccessWidth(op: IROp) i64 {
     return switch (op) {
         .call_read_byte, .call_write_byte => 1,
         .call_read_u32, .call_write_u32 => 4,
-        .call_read_u64, .call_write_u64 => 8,
+        .call_read_u64, .call_write_u64, .deref_load, .deref_store => 8,
         else => 0,
     };
 }
 
-/// Ops a loop body may contain while its accesses are being proven. Everything
-/// else — calls, allocation, free, bulk memory ops, map/channel/IO, unchecked
-/// stores through `deref_store`/`field_store`, phis, returns — disqualifies the
-/// loop, because it could invalidate the chunk, alias the buffer, or emit output
-/// before a trap that the hoisted guard would raise first.
+/// Ops a loop body may contain while its accesses are being proven. Checked
+/// scalar accesses with a supported width are collected separately by
+/// `bhAccessWidth`; everything else outside this allowlist — calls, allocation,
+/// free, bulk memory ops, map/channel/IO, field accesses, phis and returns —
+/// disqualifies the loop because it could invalidate or expose the span proof.
 fn bhLoopOpAllowed(op: IROp) bool {
     return switch (op) {
         .const_int,
@@ -6870,6 +6924,433 @@ fn bhBuildConsts(f: *const IRFn, cfg: *const CFGInfo, t: *const bhDefs, c: *bhCo
             }
         }
     }
+}
+
+fn bfValueAvailableAt(f: *const IRFn, cfg: *const CFGInfo, defs: *const bhDefs, v: u16, block: u16, before_idx: usize) bool {
+    if (v == 0 or v >= MAX_TRACKED_VREGS or defs.cnt[v] != 1) return false;
+    const db = defs.blk[v];
+    if (db >= f.block_count) return false;
+    if (db == block) return defs.idx[v] < before_idx;
+    return dominates(cfg, db, block);
+}
+
+fn bfCmpForTerm(f: *const IRFn, defs: *const bhDefs, block: u16, term_idx: usize) ?IRInst {
+    if (term_idx >= f.blocks[block].inst_count) return null;
+    const cond_v = f.blocks[block].insts[term_idx].src1;
+    if (cond_v == 0 or cond_v >= MAX_TRACKED_VREGS or defs.cnt[cond_v] != 1) return null;
+    if (defs.blk[cond_v] != block or defs.idx[cond_v] >= term_idx) return null;
+    const cmp = f.blocks[block].insts[defs.idx[cond_v]];
+    if (cmp.op != .cmp_le) return null;
+    return cmp;
+}
+
+fn bfInstReadsBodyDef(inst: IRInst, body_defs: *const [MAX_TRACKED_VREGS]bool) bool {
+    if ((inst.src1 > 0 and inst.src1 < MAX_TRACKED_VREGS and body_defs[inst.src1]) or
+        (inst.src2 > 0 and inst.src2 < MAX_TRACKED_VREGS and body_defs[inst.src2]))
+    {
+        return true;
+    }
+    for (0..@min(inst.arg_count, inst.args.len)) |ai| {
+        const v = inst.args[ai];
+        if (v > 0 and v < MAX_TRACKED_VREGS and body_defs[v]) return true;
+    }
+    return false;
+}
+
+fn bfIsBaseAlias(v: u16, aliases: *const [MAX_TRACKED_VREGS]bool) bool {
+    return v > 0 and v < MAX_TRACKED_VREGS and aliases[v];
+}
+
+fn bfHasInvalidatingCallBefore(f: *const IRFn, cfg: *const CFGInfo, block: u16) bool {
+    var can_reach: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var stack: [MAX_BLOCKS_PER_FN]u16 = undefined;
+    var sp: usize = 0;
+    can_reach[block] = true;
+    stack[sp] = block;
+    sp += 1;
+    while (sp > 0) {
+        sp -= 1;
+        const cur = stack[sp];
+        for (0..cfg.pred_cnt[cur]) |pi| {
+            const pred = cfg.preds[cur][pi];
+            if (pred >= f.block_count or can_reach[pred]) continue;
+            can_reach[pred] = true;
+            stack[sp] = pred;
+            sp += 1;
+        }
+    }
+    for (0..f.block_count) |bi| {
+        if (!can_reach[bi]) continue;
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            switch (b.insts[ii].op) {
+                .call, .call_indirect, .call_free, .call_array_free, .call_map_free, .call_syscall => return true,
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
+fn bfBaseEscapesBeforeLoop(f: *const IRFn, cfg: *const CFGInfo, block: u16, base: u16) bool {
+    if (block >= f.block_count or base == 0 or base >= MAX_TRACKED_VREGS) return true;
+
+    var can_reach: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var stack: [MAX_BLOCKS_PER_FN]u16 = undefined;
+    var sp: usize = 0;
+    can_reach[block] = true;
+    stack[sp] = block;
+    sp += 1;
+    while (sp > 0) {
+        sp -= 1;
+        const cur = stack[sp];
+        for (0..cfg.pred_cnt[cur]) |pi| {
+            const pred = cfg.preds[cur][pi];
+            if (pred >= f.block_count or can_reach[pred]) continue;
+            can_reach[pred] = true;
+            stack[sp] = pred;
+            sp += 1;
+        }
+    }
+
+    // Track pointer values that are only copied or offset before the loop. A
+    // bounded fixpoint fails closed rather than treating an untraced value as
+    // non-aliasing. This catches a base pointer hidden behind a copy/phi before
+    // it is published to a thread, global store, or retaining builtin.
+    var aliases: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    aliases[base] = true;
+    var changed = true;
+    var round: u32 = 0;
+    while (changed and round < 16) : (round += 1) {
+        changed = false;
+        for (0..f.block_count) |bi| {
+            if (!can_reach[bi]) continue;
+            const b = &f.blocks[bi];
+            for (0..b.inst_count) |ii| {
+                const inst = b.insts[ii];
+                if (inst.dest == 0 or inst.dest >= MAX_TRACKED_VREGS or aliases[inst.dest] or
+                    !bfInstReadsBodyDef(inst, &aliases))
+                {
+                    continue;
+                }
+                switch (inst.op) {
+                    .copy, .call_ptr_add, .add, .sub, .phi, .select => {
+                        aliases[inst.dest] = true;
+                        changed = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    if (changed) return true;
+
+    // Before the fill, an escaped alias could be observed concurrently. The
+    // only allowed uses are pure pointer derivations and byte accesses through
+    // the pointer; all other uses are rejected conservatively.
+    for (0..f.block_count) |bi| {
+        if (!can_reach[bi]) continue;
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = b.insts[ii];
+            if (!bfInstReadsBodyDef(inst, &aliases)) continue;
+            switch (inst.op) {
+                .copy, .call_ptr_add, .add, .sub, .phi, .select => {},
+                .call_read_byte => {
+                    if (inst.arg_count < 1 or !bfIsBaseAlias(inst.args[0], &aliases)) return true;
+                    for (1..@min(inst.arg_count, inst.args.len)) |ai| {
+                        if (bfIsBaseAlias(inst.args[ai], &aliases)) return true;
+                    }
+                    if (bfIsBaseAlias(inst.src1, &aliases) or bfIsBaseAlias(inst.src2, &aliases)) return true;
+                },
+                .call_write_byte => {
+                    if (inst.arg_count < 2 or !bfIsBaseAlias(inst.args[0], &aliases)) return true;
+                    if (bfIsBaseAlias(inst.args[1], &aliases) or bfIsBaseAlias(inst.src1, &aliases) or
+                        bfIsBaseAlias(inst.src2, &aliases))
+                    {
+                        return true;
+                    }
+                    for (2..@min(inst.arg_count, inst.args.len)) |ai| {
+                        if (bfIsBaseAlias(inst.args[ai], &aliases)) return true;
+                    }
+                },
+                else => return true,
+            }
+        }
+    }
+    return false;
+}
+
+fn bfMallocConstSize(f: *const IRFn, defs: *const bhDefs, consts: *const bhConsts, base: u16) ?i64 {
+    if (base == 0 or base >= MAX_TRACKED_VREGS or defs.cnt[base] != 1) return null;
+    const db = defs.blk[base];
+    if (db >= f.block_count) return null;
+    const alloc = f.blocks[db].insts[defs.idx[base]];
+    if (alloc.op != .call_malloc or alloc.struct_alloc or alloc.arg_count < 1) return null;
+    const size_v = alloc.args[0];
+    if (size_v == 0 or size_v >= MAX_TRACKED_VREGS or !consts.known[size_v]) return null;
+    return consts.val[size_v];
+}
+
+/// Replace only the narrow rotated form
+///
+///     i = 0; if (i <= hi) { do { base[i] = byte; i = i + 1; } while (i <= hi); }
+///
+/// with one checked `call_memset`. A direct malloc and constant size prove the
+/// entire byte range is a live allocation, while the zero start, unit step and
+/// non-overflowing bound prove the exact sequence of stores. This avoids moving
+/// a trap or side effect across any observable body operation: the loop contains
+/// only this one store and induction-variable arithmetic.
+fn bfTryLowerConstantByteFillLoop(
+    f: *IRFn,
+    cfg: *const CFGInfo,
+    defs: *const bhDefs,
+    consts: *const bhConsts,
+    st: *ByteFillLowerStats,
+    h: u16,
+) bool {
+    if (h >= f.block_count) return false;
+    const body = &f.blocks[h];
+    if (body.inst_count < 5) return false;
+    const body_term_idx: usize = body.inst_count - 1;
+    const body_term = body.insts[body_term_idx];
+    if (body_term.op != .cond_jump or body_term.target_block != h or
+        body_term.alt_block >= f.block_count or body_term.alt_block == h)
+    {
+        return false;
+    }
+    const exit: u16 = body_term.alt_block;
+    const body_cmp = bfCmpForTerm(f, defs, h, body_term_idx) orelse return false;
+
+    // A single outside predecessor is the initial test. Its true edge enters
+    // the loop; the same false edge as the backedge exits it.
+    var pre: ?u16 = null;
+    var outside_preds: u32 = 0;
+    for (0..cfg.pred_cnt[h]) |pi| {
+        const pred = cfg.preds[h][pi];
+        if (pred == h) continue;
+        outside_preds += 1;
+        pre = pred;
+    }
+    if (outside_preds != 1 or pre == null) return false;
+    const pre_b = pre.?;
+    if (pre_b >= f.block_count or pre_b == h or !dominates(cfg, pre_b, h)) return false;
+    const entry = &f.blocks[pre_b];
+    if (entry.inst_count < 2 or @as(u32, entry.inst_count) + 2 > MAX_INSTS_PER_BLOCK) return false;
+    const entry_term_idx: usize = entry.inst_count - 1;
+    const entry_term = entry.insts[entry_term_idx];
+    if (entry_term.op != .cond_jump or entry_term.target_block != h or entry_term.alt_block != exit) return false;
+    const entry_cmp = bfCmpForTerm(f, defs, pre_b, entry_term_idx) orelse return false;
+
+    const iv = entry_cmp.src1;
+    const hi_v = entry_cmp.src2;
+    if (iv == 0 or iv >= MAX_TRACKED_VREGS or body_cmp.src1 != iv or body_cmp.src2 != hi_v) return false;
+    if (hi_v == 0 or hi_v >= MAX_TRACKED_VREGS or !consts.known[hi_v]) return false;
+    const hi = consts.val[hi_v];
+    if (hi < 0 or hi == std.math.maxInt(i64)) return false;
+    const len = hi + 1;
+
+    const entry_cmp_idx: usize = defs.idx[entry_term.src1];
+    if (entry_cmp_idx >= entry_term_idx or !bfValueAvailableAt(f, cfg, defs, hi_v, pre_b, entry_cmp_idx)) return false;
+    if (entry_cmp.src1 != iv or entry_cmp.src2 != hi_v) return false;
+
+    // The induction variable has exactly one zero initializer and one unit
+    // increment. Requiring exactly two definitions rules out hidden updates.
+    if (defs.cnt[iv] != 2) return false;
+    var init_idx: ?usize = null;
+    var update_idx: ?usize = null;
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            if (b.insts[ii].dest != iv) continue;
+            if (bi == pre_b) {
+                if (init_idx != null) return false;
+                init_idx = ii;
+            } else if (bi == h) {
+                if (update_idx != null) return false;
+                update_idx = ii;
+            } else return false;
+        }
+    }
+    if (init_idx == null or update_idx == null or init_idx.? >= entry_cmp_idx) return false;
+    const init = entry.insts[init_idx.?];
+    switch (init.op) {
+        .const_int => if (init.imm != 0) return false,
+        .copy => {
+            const init_src = init.src1;
+            if (init_src == 0 or init_src >= MAX_TRACKED_VREGS or !consts.known[init_src] or
+                consts.val[init_src] != 0 or !bfValueAvailableAt(f, cfg, defs, init_src, pre_b, init_idx.?))
+            {
+                return false;
+            }
+        },
+        else => return false,
+    }
+
+    var ptr_add_idx: ?usize = null;
+    var store_idx: ?usize = null;
+    var add_idx: ?usize = null;
+    var cmp_idx: ?usize = null;
+    var update_copy_idx: ?usize = null;
+    var addr_v: u16 = 0;
+    var base_v: u16 = 0;
+    var value_v: u16 = 0;
+    var next_v: u16 = 0;
+    var step_v: u16 = 0;
+
+    for (0..body_term_idx) |ii| {
+        const inst = body.insts[ii];
+        switch (inst.op) {
+            .call_ptr_add => {
+                if (ptr_add_idx != null or inst.arg_count < 2 or inst.dest == 0) return false;
+                ptr_add_idx = ii;
+                addr_v = inst.dest;
+                base_v = inst.args[0];
+                if (inst.args[1] != iv) return false;
+            },
+            .call_write_byte => {
+                if (store_idx != null or inst.dest != 0 or inst.arg_count < 2) return false;
+                store_idx = ii;
+                if (inst.unchecked_access) return false;
+                if (inst.args[0] == 0) return false;
+                value_v = inst.args[1];
+            },
+            .add => {
+                if (add_idx != null or inst.dest == 0) return false;
+                add_idx = ii;
+                next_v = inst.dest;
+                if (inst.src1 == iv) {
+                    step_v = inst.src2;
+                } else if (inst.src2 == iv) {
+                    step_v = inst.src1;
+                } else return false;
+            },
+            .copy => {
+                if (inst.dest == iv) {
+                    if (update_copy_idx != null) return false;
+                    update_copy_idx = ii;
+                    if (inst.src1 == 0) return false;
+                    if (next_v != 0 and inst.src1 != next_v) return false;
+                    next_v = inst.src1;
+                } else return false;
+            },
+            .cmp_le => {
+                if (cmp_idx != null) return false;
+                cmp_idx = ii;
+            },
+            .const_int => {},
+            else => return false,
+        }
+    }
+    if (ptr_add_idx == null or store_idx == null or add_idx == null or cmp_idx == null or update_copy_idx == null) return false;
+    if (ptr_add_idx.? >= store_idx.? or store_idx.? >= add_idx.? or add_idx.? >= update_copy_idx.? or
+        update_copy_idx.? >= cmp_idx.? or cmp_idx.? >= body_term_idx)
+    {
+        return false;
+    }
+    if (body_cmp.src1 != iv or body_cmp.src2 != hi_v or body.insts[cmp_idx.?].dest != body_term.src1) return false;
+    const ptr_add = body.insts[ptr_add_idx.?];
+    const store = body.insts[store_idx.?];
+    if (ptr_add.dest != store.args[0] or ptr_add.args[0] != base_v or ptr_add.args[1] != iv) return false;
+    if (addr_v == 0 or addr_v >= MAX_TRACKED_VREGS or next_v == 0 or next_v >= MAX_TRACKED_VREGS) return false;
+    if (defs.cnt[addr_v] != 1 or defs.blk[addr_v] != h or @as(usize, defs.idx[addr_v]) != ptr_add_idx.?) return false;
+    if (defs.cnt[next_v] != 1 or defs.blk[next_v] != h or @as(usize, defs.idx[next_v]) != add_idx.?) return false;
+    if (@as(usize, defs.idx[iv]) != update_idx.?) return false;
+    if (step_v == 0 or step_v >= MAX_TRACKED_VREGS or !consts.known[step_v] or consts.val[step_v] != 1) return false;
+    if (value_v == 0 or value_v >= MAX_TRACKED_VREGS or !consts.known[value_v] or
+        !bfValueAvailableAt(f, cfg, defs, value_v, pre_b, entry_term_idx))
+    {
+        return false;
+    }
+    if (base_v == 0 or base_v >= MAX_TRACKED_VREGS or !bfValueAvailableAt(f, cfg, defs, base_v, pre_b, entry_term_idx)) return false;
+
+    // Every value produced only by the loop must be dead after it. The initial
+    // value of `iv` is allowed in the entry block, where it controls the first
+    // condition; it must not escape to a later block.
+    var body_defs: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    for (0..body_term_idx) |ii| {
+        const d = body.insts[ii].dest;
+        if (d == 0) continue;
+        if (d >= MAX_TRACKED_VREGS) return false;
+        body_defs[d] = true;
+    }
+    for (0..f.block_count) |bi| {
+        if (bi == h or bi == pre_b) continue;
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            if (bfInstReadsBodyDef(b.insts[ii], &body_defs)) return false;
+        }
+    }
+    // The byte-fill instruction performs the same chunk-range check for the
+    // full allocation that the per-store loop performs for each address.
+    if (bfHasInvalidatingCallBefore(f, cfg, pre_b) or bfBaseEscapesBeforeLoop(f, cfg, pre_b, base_v)) return false;
+    const alloc_size = bfMallocConstSize(f, defs, consts, base_v) orelse return false;
+    if (alloc_size < len) return false;
+
+    // A phi at the continuation could depend on the loop's final induction
+    // value, which this transform intentionally does not synthesize.
+    for (0..f.blocks[exit].inst_count) |ii| {
+        if (f.blocks[exit].insts[ii].op == .phi) return false;
+    }
+
+    const len_v_u32: u32 = f.vreg_count;
+    if (len_v_u32 == 0 or len_v_u32 >= MAX_TRACKED_VREGS or len_v_u32 >= std.math.maxInt(u16)) return false;
+    const len_v: u16 = @intCast(len_v_u32);
+    const old_pre_count: usize = entry.inst_count;
+
+    entry.insts[old_pre_count - 1] = .{ .op = .const_int, .dest = len_v, .imm = len };
+    entry.insts[old_pre_count] = .{
+        .op = .call_memset,
+        .args = .{ base_v, value_v, len_v, 0, 0, 0, 0, 0 },
+        .arg_count = 3,
+    };
+    entry.insts[old_pre_count + 1] = .{ .op = .jump, .target_block = exit };
+    entry.inst_count += 2;
+    f.vreg_count += 1;
+    body.insts[0] = .{ .op = .jump, .target_block = exit };
+    body.inst_count = 1;
+    st.loops_lowered += 1;
+    return true;
+}
+
+fn lowerConstantByteFillLoopsFn(f: *IRFn, st: *ByteFillLowerStats) bool {
+    if (f.block_count < 3) return false;
+    var changed = false;
+    var round: u32 = 0;
+    while (round < 8) : (round += 1) {
+        var cfg: CFGInfo = .{};
+        buildCFGInfo(f, &cfg);
+        if (cfg.pred_overflow or cfg.rpo_len == 0) break;
+        var defs: bhDefs = .{};
+        var consts: bhConsts = .{};
+        bhBuildDefs(f, &defs);
+        bhBuildConsts(f, &cfg, &defs, &consts);
+        var lowered = false;
+        for (0..f.block_count) |bi| {
+            const block = &f.blocks[bi];
+            if (block.inst_count == 0) continue;
+            const term = block.insts[block.inst_count - 1];
+            if (term.op != .cond_jump or term.target_block != bi) continue;
+            st.loops_considered += 1;
+            if (bfTryLowerConstantByteFillLoop(f, &cfg, &defs, &consts, st, @intCast(bi))) {
+                lowered = true;
+                changed = true;
+                break;
+            }
+        }
+        if (!lowered) break;
+    }
+    return changed;
+}
+
+pub fn lowerConstantByteFillLoops(module: *IRModule, stats: ?*ByteFillLowerStats) bool {
+    var local = ByteFillLowerStats{};
+    var changed = false;
+    for (0..module.fn_count) |fi| {
+        if (lowerConstantByteFillLoopsFn(&module.fns[fi], &local)) changed = true;
+    }
+    if (stats) |s| s.* = local;
+    return changed;
 }
 
 /// One value for the whole loop: every definition lives outside L and at least
@@ -7327,6 +7808,21 @@ fn bhEntryAlwaysTaken(
     };
 }
 
+/// True when block `b` is a pure trap sink: its only instruction is
+/// `unreachable_trap`, and it has no successors. Such a block represents a
+/// fault rather than a control-flow exit, so it does not consume one of a
+/// loop's allowed exits and cannot short-circuit the induction variable's run
+/// to `hi`.
+fn bhIsTrapBlock(f: *const IRFn, b: u16) bool {
+    if (b >= f.block_count) return false;
+    const blk = &f.blocks[b];
+    if (blk.inst_count != 1) return false;
+    if (blk.insts[0].op != .unreachable_trap) return false;
+    // A trap block must not branch anywhere.
+    var succs: [2]u16 = .{ 0, 0 };
+    return getSuccs(blk, &succs) == 0;
+}
+
 /// Prove one loop's accesses and, on success, splice a guard block onto the
 /// preheader edge and mark them `unchecked_access`.
 fn bhTryLoop(
@@ -7339,6 +7835,7 @@ fn bhTryLoop(
     back_src: u16,
 ) bool {
     if (h >= f.block_count or back_src >= f.block_count) return false;
+
 
     // ── 1. the natural loop ───────────────────────────────────────────────
     var in_loop: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
@@ -7380,6 +7877,7 @@ fn bhTryLoop(
         .h = h,
     };
 
+
     // ── 2. body op allowlist, access sites ────────────────────────────────
     const Site = struct { b: u16, i: u16 };
     var sites: [HOIST_MAX_SITES]Site = undefined;
@@ -7404,6 +7902,7 @@ fn bhTryLoop(
     }
     if (site_n == 0) return false;
 
+
     // ── 2b. exactly one way out, and it is the backedge test ──────────────
     // With a single exit the induction variable really does run up to `hi`, so
     // the widest offset of a proven group is genuinely touched on the last
@@ -7412,6 +7911,18 @@ fn bhTryLoop(
     // bound describes, and the guard would fault a run that never accessed out
     // of bounds. The body's op allowlist (no IO, no free, no return) means
     // nothing observable happens before that trap either.
+    //
+    // A successor that is a pure `unreachable_trap` block is not a control-flow
+    // exit: it is a trap, exactly like the guard's own trap. The frontend
+    // emits such a block for the pointer-indexing wraparound guard
+    // (`idx + (1<<59) < (1<<60)`), which traps when the index would overflow
+    // 64 bits. That trap is a subset of the guard's trap conditions: if the
+    // index wraps, the address `base + idx*8` overflows and cannot lie inside
+    // a live chunk, so the guard would fault too. The trap therefore does not
+    // let the loop "stop short" — it either runs to completion or faults, and
+    // the guard faults in every case the trap would. Skipping it when counting
+    // exits lets the ordinary `while`-loop shape (whose header carries that
+    // guard) be hoisted while preserving the single-real-exit invariant.
     {
         var exits: usize = 0;
         for (loop_blocks[0..loop_n]) |bi| {
@@ -7419,12 +7930,14 @@ fn bhTryLoop(
             const ns = getSuccs(&f.blocks[bi], &succs);
             for (succs[0..ns]) |s| {
                 if (s >= f.block_count or in_loop[s]) continue;
+                if (bhIsTrapBlock(f, s)) continue; // a trap, not an exit
                 exits += 1;
                 if (bi != back_src) return false;
             }
         }
         if (exits != 1) return false;
     }
+
 
     // ── 3. the only way in is one preheader that dominates the header ─────
     var pre: i32 = -1;
@@ -7445,6 +7958,7 @@ fn bhTryLoop(
     if (!dominates(cfg, pre_b, h)) return false;
     const pblk = &f.blocks[pre_b];
     if (pblk.inst_count == 0) return false;
+
 
     // ── 4. canonical induction variable, from the backedge test ───────────
     const bb = &f.blocks[back_src];
@@ -7499,6 +8013,7 @@ fn bhTryLoop(
         if (right == iv) return false;
     }
     ctx.iv = iv;
+
 
     // ── 5. exactly two definitions of `iv`: init outside, increment at the
     //       bottom of the backedge block ──────────────────────────────────
@@ -7581,6 +8096,7 @@ fn bhTryLoop(
     // the length as an immediate.
     const lo_val = if (lo_const) |lc| bhSpanValue{ .val = lc } else bhSpanValue{ .v = iv };
 
+
     // ── 6. the entry edge must guarantee lo <= hi ─────────────────────────
     {
         const pterm = pblk.insts[pblk.inst_count - 1];
@@ -7643,13 +8159,37 @@ fn bhTryLoop(
         }
     }
 
+
     // ── 7. offsets: group the accesses by (base, offset expression) ───────
     // An access whose address cannot be bounded is simply left out of every
     // group and keeps its own per-access check; only what is proven gets
-    // hoisted. A group is usable only if one of its accesses sits in the
-    // header, which — with the single exit above — is the access that touches
-    // the group's widest offset on the loop's last iteration.
-    const Group = struct { base: u16, off: bhSpanOffset, width: i64, header: bool };
+    // hoisted. A group is usable only if an access is guaranteed to execute on
+    // the final iteration: either in the header (rotated form) or in the
+    // backedge block before its exit test.
+    //
+    // Safety of `reaches_last` (why "executes on the final iteration" makes the
+    // guard equivalent to the checked program):
+    //   • Step 2b gives the loop exactly one real exit — the backedge test.
+    //     Trap blocks are excluded from the count, so the loop either runs
+    //     every iteration up to the test that finally fails, or it faults; it
+    //     cannot stop short of the range its bound describes.
+    //   • An access in the backedge block is positioned before that exit test,
+    //     so on the final (test-failing) iteration control reaches the access
+    //     before branching out — the widest-offset access really runs.
+    //   • An access in the header runs on every iteration: the header is the
+    //     natural-loop entry, reached from the preheader (first iteration) and
+    //     from the backedge (later ones), and a block's non-terminator
+    //     instructions execute unconditionally when the block is reached. So
+    //     the header access runs on the final iteration too.
+    //   • The guard's span is `[c*lo + k, c*hi + k + width]`, whose endpoints
+    //     are exactly the first (iv = lo) and last (iv = hi) touched offsets.
+    //     Both endpoints are touched (first iteration runs because step 6
+    //     proves lo <= hi; last iteration runs by the two lemmas above). Hence
+    //     if the guard faults, the corresponding endpoint access is out of
+    //     bounds and the checked program would fault on it; if the guard
+    //     passes, every touched address lies inside the validated chunk. The
+    //     hoisted guard is therefore equivalent to the per-access checks.
+    const Group = struct { base: u16, off: bhSpanOffset, width: i64, reaches_last: bool };
     var groups: [HOIST_MAX_GROUPS]Group = undefined;
     var group_n: usize = 0;
     var site_group: [HOIST_MAX_SITES]i32 = .{-1} ** HOIST_MAX_SITES;
@@ -7657,7 +8197,7 @@ fn bhTryLoop(
         ctx.site = s.b;
         const inst = f.blocks[s.b].insts[s.i];
         const width = bhAccessWidth(inst.op);
-        const addr = inst.args[0];
+        const addr = accessCheckAddress(&inst);
         if (addr == 0 or addr >= MAX_TRACKED_VREGS) continue;
         var base: u16 = 0;
         var off: bhSpanOffset = .{};
@@ -7665,9 +8205,18 @@ fn bhTryLoop(
             defs.idx[addr] < s.i)
         {
             const pa = f.blocks[defs.blk[addr]].insts[defs.idx[addr]];
-            if (pa.op != .call_ptr_add or pa.arg_count < 2) continue;
-            base = pa.args[0];
-            if (!bhAnalyzeOffset(&ctx, pa.args[1], 0, &off)) continue;
+            const addr_base: u16 = switch (pa.op) {
+                .call_ptr_add => if (pa.arg_count >= 2) pa.args[0] else continue,
+                .add => pa.src1,
+                else => continue,
+            };
+            const addr_off: u16 = switch (pa.op) {
+                .call_ptr_add => pa.args[1],
+                .add => pa.src2,
+                else => unreachable,
+            };
+            base = addr_base;
+            if (!bhAnalyzeOffset(&ctx, addr_off, 0, &off)) continue;
         } else {
             base = addr; // the access address is the invariant pointer itself
         }
@@ -7689,12 +8238,12 @@ fn bhTryLoop(
         }
         if (!found) {
             if (group_n >= groups.len) continue; // too many families: leave it checked
-            groups[group_n] = .{ .base = base, .off = off, .width = width, .header = s.b == h };
+            groups[group_n] = .{ .base = base, .off = off, .width = width, .reaches_last = s.b == h or s.b == back_src };
             gi = group_n;
             group_n += 1;
         } else {
             if (width > groups[gi].width) groups[gi].width = width;
-            if (s.b == h) groups[gi].header = true;
+            if (s.b == h or s.b == back_src) groups[gi].reaches_last = true;
         }
         site_group[si] = @intCast(gi);
     }
@@ -7703,7 +8252,7 @@ fn bhTryLoop(
         var w: usize = 0;
         var remap: [HOIST_MAX_GROUPS]i32 = .{-1} ** HOIST_MAX_GROUPS;
         for (0..group_n) |g| {
-            if (!groups[g].header) continue;
+            if (!groups[g].reaches_last) continue;
             remap[g] = @intCast(w);
             groups[w] = groups[g];
             w += 1;
@@ -7715,6 +8264,7 @@ fn bhTryLoop(
         }
     }
     if (group_n == 0) return false;
+
 
     // ── 8. what the guard costs has to be earned back ─────────────────────
     // One verifier call replaces `trips` inline chunk-cache probes, so a short
@@ -7736,6 +8286,7 @@ fn bhTryLoop(
         const trips = @divTrunc(span_iv[0], step) + 1;
         trips_ok = trips >= HOIST_MIN_TRIPS;
     }
+
 
     // ── 9. build the guard block ──────────────────────────────────────────
     var nb: [HOIST_MAX_NB_INSTS]IRInst = undefined;
@@ -7801,6 +8352,7 @@ fn bhTryLoop(
             })) return false;
         }
     }
+
     // ── 9b. move the guard outward while the span stays invariant ─────────
     // The guard proves a property of a chunk, and the body allowlist means
     // nothing inside the loop can invalidate one. So when every value the guard
@@ -7838,6 +8390,7 @@ fn bhTryLoop(
     // The guard block is spliced in *at* `ins_h`, so its jump to the block that
     // follows it (ins_h + 1 after the shift) is a forward edge.
     if (!bhNbPush(&nb, &nb_n, .{ .op = .jump, .target_block = ins_h + 1 })) return false;
+
 
     // ── 10. commit: splice the block in, redirect the edge, uncheck the
     //        proven accesses ──────────────────────────────────────────────

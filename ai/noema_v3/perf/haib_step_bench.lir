@@ -1,0 +1,59 @@
+// Temporary microbenchmark for the exact HAIB recurrent backward step.
+import "../../src/noema_v3/noema_v3_seg_ckpt.lir"
+
+fn main() -> i64 {
+    let d: i64 = 12
+    let dk: i64 = 8
+    let mn = d * dk
+    let state = @malloc(mn * 8) as *f64
+    let m_next = @malloc(mn * 8) as *f64
+    let dm_rec = @malloc(mn * 8) as *f64
+    let dm_work = @malloc(mn * 8) as *f64
+    let k = @malloc(dk * 8) as *f64
+    let v = @malloc(d * 8) as *f64
+    let q = @malloc(dk * 8) as *f64
+    let dr = @malloc(d * 8) as *f64
+    let dk_grad = @malloc(dk * 8) as *f64
+    let dv_grad = @malloc(d * 8) as *f64
+    let dq_grad = @malloc(dk * 8) as *f64
+    let dgamma = @malloc(8) as *f64
+    let deta = @malloc(8) as *f64
+    let reset = @malloc(8) as *i64
+    let gamma = @malloc(8) as *f64
+    let eta = @malloc(8) as *f64
+    let r_out = @malloc(d * 8) as *f64
+    var i: i64 = 0
+    while i < mn { state[i] = ((i % 17) as f64) * 0.013 + 0.05 m_next[i] = ((i % 13) as f64) * 0.011 + 0.07 dm_rec[i] = ((i % 11) as f64) * 0.009 dm_work[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < dk { k[i] = ((i % 7) as f64) * 0.017 + 0.03 q[i] = ((i % 5) as f64) * 0.019 + 0.02 dk_grad[i] = 0.0 dq_grad[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < d { v[i] = ((i % 9) as f64) * 0.015 + 0.04 dr[i] = ((i % 6) as f64) * 0.012 + 0.01 dv_grad[i] = 0.0 i = i + 1 }
+    gamma[0] = 0.91
+    eta[0] = 0.17
+    reset[0] = 0
+    dgamma[0] = 0.0
+    deta[0] = 0.0
+    let seq = Nv3HaibSeq { t_len: 1, d_v: d, d_k: dk, m0: state, k_seq: k, v_seq: v, q_seq: q, gamma_seq: gamma, eta_seq: eta, reset_seq: reset, r_out: r_out }
+    let grad = Nv3HaibSeqGrad { dm0: state, dk_seq: dk_grad, dv_seq: dv_grad, dq_seq: dq_grad, dgamma_seq: dgamma, deta_seq: deta }
+    var rep: i64 = 0
+    while rep < 1000 { nv3_haib_seq_step_bwd(seq, dr, grad, 0, state, m_next, dm_rec, dm_work) rep = rep + 1 }
+    let t0 = @time_ns()
+    rep = 0
+    while rep < 100000 { nv3_haib_seq_step_bwd(seq, dr, grad, 0, state, m_next, dm_rec, dm_work) rep = rep + 1 }
+    let ms = ((@time_ns() - t0) as f64) / 1000000.0
+    var check: f64 = 0.0
+    i = 0
+    while i < mn { check = check + dm_rec[i] + dm_work[i] i = i + 1 }
+    i = 0
+    while i < dk { check = check + dk_grad[i] + dq_grad[i] i = i + 1 }
+    i = 0
+    while i < d { check = check + dv_grad[i] i = i + 1 }
+    check = check + dgamma[0] + deta[0]
+    print("HAIB_BWD_MS=") printFloat(ms) println("")
+    print("HAIB_BWD_CHECK=") printFloat(check) println("")
+    @free(state as *u8) @free(m_next as *u8) @free(dm_rec as *u8) @free(dm_work as *u8)
+    @free(k as *u8) @free(v as *u8) @free(q as *u8) @free(dr as *u8)
+    @free(dk_grad as *u8) @free(dv_grad as *u8) @free(dq_grad as *u8)
+    @free(dgamma as *u8) @free(deta as *u8) @free(reset as *u8) @free(gamma as *u8) @free(eta as *u8) @free(r_out as *u8)
+    return 0
+}

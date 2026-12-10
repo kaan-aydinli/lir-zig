@@ -1,0 +1,22 @@
+// Native @vec_axpy microbenchmark: two disjoint f64 buffers, 20,000 passes.
+// Build with --backend=native, run repeatedly, and compare MS medians.
+// RESULT and the exit status check that the work was actually performed.
+fn main() -> i64 {
+    let n: i64 = 4096
+    let a = @malloc(n * 8) as *f64
+    let b = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    while i < n { a[i] = 1.0 b[i] = 2.0 i = i + 1 }
+    let t = @time_ns()
+    var rep: i64 = 0
+    while rep < 20000 {
+        @vec_axpy(a, 0.000001, b, n)
+        rep = rep + 1
+    }
+    let elapsed = @time_ns() - t
+    print("RESULT=") printFloat(a[0]) println("")
+    print("MS=") printFloat((elapsed as f64) / 1000000.0) println("")
+    if a[0] < 1.039999 or a[0] > 1.040001 { return 1 }
+    @free(a as *u8) @free(b as *u8)
+    return 0
+}

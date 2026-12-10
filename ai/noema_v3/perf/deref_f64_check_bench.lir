@@ -1,0 +1,32 @@
+// Floating-point read-modify-write through ordinary pointer indexing.
+// Expected result is finite and in (512, 600). The scalar fmul/fadd between
+// the load and store are transparent to the bounds-check proof.
+fn update(p: *f64, n: i64, reps: i64, scale: f64, bias: f64) -> f64 {
+    var k: i64 = 0
+    while k < reps {
+        var i: i64 = 0
+        while i < n {
+            p[i] = p[i] * scale + bias
+            i += 1
+        }
+        k += 1
+    }
+    return p[n / 2]
+}
+
+fn main() -> i64 {
+    let n: i64 = 1024
+    let reps: i64 = 50000
+    let p = @malloc(n * 8) as *f64
+    if p == 0 as *f64 { return 1 }
+    var i: i64 = 0
+    while i < n {
+        p[i] = i as f64
+        i += 1
+    }
+    let result = update(p, n, reps, 1.00000001, 0.0000001)
+    @free(p as *u8)
+    if result <= 512.0 or result >= 600.0 { return 2 }
+    printFloat(result)
+    return 0
+}

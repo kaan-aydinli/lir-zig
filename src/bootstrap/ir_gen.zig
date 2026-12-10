@@ -3409,6 +3409,14 @@ pub const IRGen = struct {
                 .call_string_to_float
             else if (eql(name, "@sqrt"))
                 .call_sqrt
+            else if (eql(name, "@fmin"))
+                .call_fmin
+            else if (eql(name, "@fmax"))
+                .call_fmax
+            else if (eql(name, "@vec_axpy"))
+                .call_vec_axpy
+            else if (eql(name, "@vec_dot"))
+                .call_vec_dot
             else if (eql(name, "@fabs"))
                 .call_fabs
             else if (eql(name, "@floor"))

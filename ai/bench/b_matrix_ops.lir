@@ -1,0 +1,52 @@
+// Native row-major matrix-add/matrix-multiply benchmark for NOEMA tensors.
+// Build with -O2 --backend=native --cpu=host; run repeatedly and compare medians.
+import "../src/noema_tensor.lir"
+
+fn main() -> i64 {
+    let add_side: i64 = 512
+    let add_cells = add_side * add_side
+    var add_a = noema_tensor_new(add_side, add_side)
+    var add_b = noema_tensor_new(add_side, add_side)
+    var add_dst = noema_tensor_new(add_side, add_side)
+    var i: i64 = 0
+    while i < add_cells {
+        add_a.data[i] = (i % 29) as f64 * 0.125
+        add_b.data[i] = (i % 17) as f64 * 0.25
+        i = i + 1
+    }
+    let add_t0 = @time_ns()
+    var rep: i64 = 0
+    while rep < 100 {
+        if noema_tensor_add(add_dst, add_a, add_b) != 1 { return 1 }
+        rep = rep + 1
+    }
+    let add_ms = ((@time_ns() - add_t0) as f64) / 1000000.0
+    if add_dst.data[0] != 0.0 or add_dst.data[add_cells - 1] != add_a.data[add_cells - 1] + add_b.data[add_cells - 1] { return 2 }
+    print("MATRIX_ADD_MS=") printFloat(add_ms) println("")
+    print("MATRIX_ADD_CHECK=") printFloat(add_dst.data[add_cells - 1]) println("")
+
+    let mul_side: i64 = 96
+    let mul_cells = mul_side * mul_side
+    var mul_a = noema_tensor_new(mul_side, mul_side)
+    var mul_b = noema_tensor_new(mul_side, mul_side)
+    var mul_dst = noema_tensor_new(mul_side, mul_side)
+    i = 0
+    while i < mul_cells {
+        mul_a.data[i] = ((i % 13) as f64 - 6.0) * 0.125
+        mul_b.data[i] = ((i % 11) as f64 - 5.0) * 0.0625
+        i = i + 1
+    }
+    let mul_t0 = @time_ns()
+    rep = 0
+    while rep < 4 {
+        if noema_tensor_matmul(mul_dst, mul_a, mul_b) != 1 { return 3 }
+        rep = rep + 1
+    }
+    let mul_ms = ((@time_ns() - mul_t0) as f64) / 1000000.0
+    print("MATRIX_MUL_MS=") printFloat(mul_ms) println("")
+    print("MATRIX_MUL_CHECK=") printFloat(mul_dst.data[mul_cells - 1]) println("")
+
+    noema_tensor_free(add_a) noema_tensor_free(add_b) noema_tensor_free(add_dst)
+    noema_tensor_free(mul_a) noema_tensor_free(mul_b) noema_tensor_free(mul_dst)
+    return 0
+}

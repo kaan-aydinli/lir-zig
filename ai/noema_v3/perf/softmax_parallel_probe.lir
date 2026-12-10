@@ -1,0 +1,156 @@
+// Probe two-way row parallelism for fused softmax CE without changing its
+// per-row arithmetic or reduction order. The worker rows are disjoint; losses
+// are folded serially by the caller in the original row order.
+import "../../src/noema_v3/noema_v3_kernels.lir"
+
+fn nv3_softmax_parallel_worker(job_raw: *u8) -> i64 {
+    let job = job_raw as *i64
+    let logits = job[0] as *f64
+    let targets = job[1] as *i64
+    let weights = job[2] as *f64
+    let dlogits = job[3] as *f64
+    let row_losses = job[4] as *f64
+    let lo = job[5]
+    let hi = job[6]
+    let vocab = job[7]
+    let dloss_box = job[8] as *f64
+    let dloss = dloss_box[0]
+    var r = lo
+    while r < hi {
+        let base = r * vocab
+        let wt = weights[r]
+        let tgt = targets[r]
+        if wt != 0.0 and tgt >= 0 and tgt < vocab {
+            var maxv = logits[base]
+            var c: i64 = 1
+            while c < vocab {
+                let v = logits[base + c]
+                if v > maxv { maxv = v }
+                c = c + 1
+            }
+            let row_logits = @ptr_add(logits as *u8, base * 8) as *f64
+            let row_dlogits = @ptr_add(dlogits as *u8, base * 8) as *f64
+            let sum_exp = nv3_exp_shift_store_sum(row_logits, row_dlogits, maxv, vocab)
+            let lse = maxv + nv3_log(sum_exp)
+            row_losses[r] = wt * (lse - logits[base + tgt])
+            let inv_sum = 1.0 / sum_exp
+            let scale = dloss * wt
+            c = 0
+            while c < vocab {
+                var grad_c = dlogits[base + c] * inv_sum
+                if c == tgt { grad_c = grad_c - 1.0 }
+                dlogits[base + c] = scale * grad_c
+                c = c + 1
+            }
+        } else {
+            row_losses[r] = 0.0
+        }
+        r = r + 1
+    }
+    return 1
+}
+
+fn nv3_softmax_ce_fwd_bwd_parallel2(dloss: f64, logits: *f64, targets: *i64, weights: *f64,
+                                    dlogits: *f64, rows: i64, vocab: i64) -> f64 {
+    if rows <= 0 or vocab <= 0 { return 0.0 }
+    nv3_zero(dlogits, rows * vocab)
+    let row_losses = @malloc(rows * 8) as *f64
+    let handles = @malloc(2 * 8) as *i64
+    let jobs = @malloc(18 * 8) as *i64
+    let dloss_box = @malloc(8) as *f64
+    dloss_box[0] = dloss
+    var worker: i64 = 0
+    while worker < 2 {
+        let lo = (worker * rows) / 2
+        let hi = ((worker + 1) * rows) / 2
+        let job = @ptr_add(jobs as *u8, worker * 9 * 8) as *i64
+        job[0] = logits as i64
+        job[1] = targets as i64
+        job[2] = weights as i64
+        job[3] = dlogits as i64
+        job[4] = row_losses as i64
+        job[5] = lo
+        job[6] = hi
+        job[7] = vocab
+        job[8] = dloss_box as i64
+        handles[worker] = @thread_create("nv3_softmax_parallel_worker", job as *u8)
+        worker = worker + 1
+    }
+    worker = 0
+    var ok: i64 = 1
+    while worker < 2 {
+        if @thread_join(handles[worker]) != 1 { ok = 0 }
+        worker = worker + 1
+    }
+    if ok == 0 {
+        @free(row_losses as *u8) @free(handles as *u8) @free(jobs as *u8) @free(dloss_box as *u8)
+        return 0.0
+    }
+    var total_loss: f64 = 0.0
+    var r: i64 = 0
+    while r < rows {
+        let tgt = targets[r]
+        if weights[r] != 0.0 and tgt >= 0 and tgt < vocab {
+            total_loss = total_loss + row_losses[r]
+        }
+        r = r + 1
+    }
+    @free(row_losses as *u8) @free(handles as *u8) @free(jobs as *u8) @free(dloss_box as *u8)
+    return total_loss
+}
+
+fn main() -> i64 {
+    let rows: i64 = 256
+    let vocab: i64 = 256
+    let n = rows * vocab
+    let logits = @malloc(n * 8) as *f64
+    let targets = @malloc(rows * 8) as *i64
+    let weights = @malloc(rows * 8) as *f64
+    let db = @malloc(n * 8) as *f64
+    let dc = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    while i < n {
+        logits[i] = (((i * 17 + 23) % 1021) as f64) * 0.003 - 1.3
+        i = i + 1
+    }
+    i = 0
+    while i < rows {
+        targets[i] = (i * 73 + 19) % vocab
+        weights[i] = if (i % 13) == 0 { 0.0 } else { 0.125 + ((i % 7) as f64) * 0.015625 }
+        i = i + 1
+    }
+    let base_loss = nv3_softmax_ce_fwd_bwd(1.0, logits, targets, weights, db, rows, vocab)
+    let cand_loss = nv3_softmax_ce_fwd_bwd_parallel2(1.0, logits, targets, weights, dc, rows, vocab)
+    var mismatch: i64 = 0
+    if base_loss != cand_loss { mismatch = mismatch + 1 }
+    i = 0
+    while i < n { if db[i] != dc[i] { mismatch = mismatch + 1 } i = i + 1 }
+    print("PARALLEL_SOFTMAX_MISMATCH=") printInt(mismatch) println("")
+
+    var round: i64 = 0
+    var base_total: f64 = 0.0
+    var cand_total: f64 = 0.0
+    while round < 6 {
+        var t0 = @time_ns()
+        var rep: i64 = 0
+        while rep < 20 {
+            base_total = base_total + nv3_softmax_ce_fwd_bwd(1.0, logits, targets, weights, db, rows, vocab)
+            rep = rep + 1
+        }
+        let base_ms = ((@time_ns() - t0) as f64) / 1000000.0
+        t0 = @time_ns()
+        rep = 0
+        while rep < 20 {
+            cand_total = cand_total + nv3_softmax_ce_fwd_bwd_parallel2(1.0, logits, targets, weights, dc, rows, vocab)
+            rep = rep + 1
+        }
+        let cand_ms = ((@time_ns() - t0) as f64) / 1000000.0
+        print("PAIR=") printInt(round) print(" BASE_MS=") printFloat(base_ms) print(" PAR_MS=") printFloat(cand_ms) println("")
+        round = round + 1
+    }
+    print("PARALLEL_SOFTMAX_CHECK=") printFloat(base_total + cand_total) println("")
+    @free(logits as *u8) @free(targets as *u8) @free(weights as *u8)
+    @free(db as *u8) @free(dc as *u8)
+    if mismatch != 0 { return 1 }
+    return 0
+}

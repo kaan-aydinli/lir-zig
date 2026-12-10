@@ -72,7 +72,10 @@ pub fn emitBinary(
             const ir_cg = alloc.create(ir_codegen_mod.IRCodegen) catch return error.OutOfMemory;
             defer alloc.destroy(ir_cg);
             ir_cg.init(source, module);
-            if (cpu_mode == .baseline) ir_cg.cpu_popcnt = false;
+            if (cpu_mode == .baseline) {
+                ir_cg.cpu_popcnt = false;
+                ir_cg.cpu_simd_dispatch = false;
+            }
             ir_cg.compile();
             if (ir_cg.invalid_reference) return error.UndefinedFunctionCall;
             if (ir_cg.overflowed) return error.CodeTooLarge;

@@ -3,6 +3,29 @@
 
 import "noema_v3_preopt.lir"
 import "noema_v3_checkpoint.lir"
+// Direct import so nv3_soa_load/nv3_soa_free resolve here without relying on the
+// checkpoint module's transitive import. Note: the Nv3SoaShard type name cannot
+// appear in any function signature (the LIR type annotator only resolves types
+// declared in the current module), so the prepared core receives the loaded shard
+// as an opaque *u8 (the address of the caller's Nv3SoaShard) and reads the fields
+// it needs directly at their fixed byte offsets. Nv3SoaShard is 14 fields of 8
+// bytes each (no padding), so each field sits at a constant offset; see the
+// NV3_SOA_SHARD_OFF_* constants below.
+import "noema_v3_soa.lir"
+
+// Byte offsets of the Nv3SoaShard fields the prepared core reads (each field is
+// 8 bytes: i64 or pointer). Kept here so the layout contract is explicit and a
+// change to noema_v3_soa.lir's struct is caught at this site.
+const NV3_SOA_SHARD_OFF_OK: i64 = 0
+const NV3_SOA_SHARD_OFF_ERR: i64 = 8
+const NV3_SOA_SHARD_OFF_NBYTES: i64 = 16
+const NV3_SOA_SHARD_OFF_RDOCS: i64 = 32
+const NV3_SOA_SHARD_OFF_ADOCS: i64 = 40
+const NV3_SOA_SHARD_OFF_REJDOCS: i64 = 48
+const NV3_SOA_SHARD_OFF_STREAM: i64 = 56
+const NV3_SOA_SHARD_OFF_PROV: i64 = 64
+const NV3_SOA_SHARD_OFF_RESET: i64 = 72
+const NV3_SOA_SHARD_OFF_WEIGHTS: i64 = 80
 
 struct Nv3TrainerCfg {
     d_model: i64
@@ -294,19 +317,56 @@ fn nv3_metrics_fail(err: i64, r_docs: i64, a_docs: i64, rej_docs: i64) -> Nv3Tra
 
 // Run forward (do_train == 0) or forward+backward+PreOpt step (do_train == 1) on a SoA shard directory.
 // Cross-document target transitions (where reset[t+1] != 0) receive exact loss_weight = 0.0.
+//
+// This is the thin loader wrapper: it reads and validates the shard from disk, runs
+// the prepared-shard core, and frees the shard. The core (nv3_trainer_run_soa_prepared)
+// is the hot path a caller that reuses one shard across many steps drives directly,
+// which avoids re-reading the five SoA files, re-validating the per-byte invariants,
+// re-running the FNV-1a document checksums and re-allocating ~10 buffers on every step.
+// The shard is read-only during a run (the model reads stream/prov/reset/weights; only
+// the trainer's params/grads are mutated), so reuse across steps is exact and safe.
 fn nv3_trainer_run_soa(tr: Nv3EkHnbTrainer, shard_dir: string, do_train: i64,
                        lr: f64, max_grad_norm: f64) -> Nv3TrainerMetrics {
-    let shard = nv3_soa_load(shard_dir, 1048576)
-    if shard.ok == 0 {
-        let mfail = nv3_metrics_fail(shard.error_code, shard.read_docs, shard.accepted_docs, shard.rejected_docs)
-        nv3_soa_free(shard)
-        return mfail
+    let shard_ptr = nv3_soa_load_ptr(shard_dir, 1048576)
+    let m = nv3_trainer_run_soa_prepared(tr, shard_ptr, do_train, lr, max_grad_norm)
+    nv3_soa_free_ptr(shard_ptr)
+    return m
+}
+
+// Core run on an already-loaded, already-validated shard. Does NOT own the shard:
+// the caller loaded it (via nv3_soa_load or its own path) and must free it with
+// nv3_soa_free once it is done with every step that shares it. Returns the same
+// metrics as nv3_trainer_run_soa; the only difference is the load/validate/free
+// traffic is paid once per shard instead of once per step.
+//
+// The shard is passed as an opaque *u8 (the address of the caller's loaded
+// Nv3SoaShard) because an imported type name cannot appear in a signature — the
+// LIR type annotator only resolves types declared in the current module. The
+// needed fields are read directly at their fixed byte offsets (see the
+// NV3_SOA_SHARD_OFF_* constants) via @read_u64; pointer fields are reinterpreted
+// with an 'as *T' cast. This reads the same bytes the struct holds, so it is
+// exact. The shard itself is read-only during a run (the model reads
+// stream/prov/reset/weights; only the trainer's params/grads are mutated), so
+// reusing one loaded shard across steps is exact and safe.
+fn nv3_trainer_run_soa_prepared(tr: Nv3EkHnbTrainer, shard_ptr: *u8, do_train: i64,
+                                lr: f64, max_grad_norm: f64) -> Nv3TrainerMetrics {
+    let s_ok = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_OK) as *i64)
+    let s_err = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_ERR) as *i64)
+    let s_nbytes = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_NBYTES) as *i64)
+    let s_rdocs = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_RDOCS) as *i64)
+    let s_adocs = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_ADOCS) as *i64)
+    let s_rejdocs = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_REJDOCS) as *i64)
+    let s_stream = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_STREAM) as *i64) as *u8
+    let s_prov = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_PROV) as *i64) as *i64
+    let s_reset = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_RESET) as *i64) as *i64
+    let s_weights = @read_u64(@ptr_add(shard_ptr, NV3_SOA_SHARD_OFF_WEIGHTS) as *i64) as *f64
+
+    if s_ok == 0 {
+        return nv3_metrics_fail(s_err, s_rdocs, s_adocs, s_rejdocs)
     }
-    let n = shard.num_bytes
+    let n = s_nbytes
     if n < 2 {
-        let mfail2 = nv3_metrics_fail(20, shard.read_docs, shard.accepted_docs, shard.rejected_docs)
-        nv3_soa_free(shard)
-        return mfail2
+        return nv3_metrics_fail(20, s_rdocs, s_adocs, s_rejdocs)
     }
 
     let t_len = n - 1
@@ -317,13 +377,13 @@ fn nv3_trainer_run_soa(tr: Nv3EkHnbTrainer, shard_dir: string, do_train: i64,
 
     var t: i64 = 0
     while t < t_len {
-        in_b[t] = (@read_u8(@ptr_add(shard.stream, t)) as i64) & 255
-        tgt_b[t] = (@read_u8(@ptr_add(shard.stream, t + 1)) as i64) & 255
+        in_b[t] = (@read_u8(@ptr_add(s_stream, t)) as i64) & 255
+        tgt_b[t] = (@read_u8(@ptr_add(s_stream, t + 1)) as i64) & 255
         // Never predict across a document reset boundary
-        if shard.reset[t + 1] != 0 {
+        if s_reset[t + 1] != 0 {
             lw[t] = 0.0
         } else {
-            lw[t] = shard.weights[t + 1]
+            lw[t] = s_weights[t + 1]
         }
         t = t + 1
     }
@@ -339,7 +399,7 @@ fn nv3_trainer_run_soa(tr: Nv3EkHnbTrainer, shard_dir: string, do_train: i64,
     }
     let batch = Nv3EkHnbBatch {
         t_len: t_len, prompt_len: 0,
-        in_bytes: in_b, prov_seq: shard.prov, reset_seq: shard.reset,
+        in_bytes: in_b, prov_seq: s_prov, reset_seq: s_reset,
         tgt_bytes: tgt_b, loss_weights: lw, logits_out: logits
     }
     let st = nv3_ek_hnb_fwd_bwd(m, batch, do_train)
@@ -349,10 +409,12 @@ fn nv3_trainer_run_soa(tr: Nv3EkHnbTrainer, shard_dir: string, do_train: i64,
         step_ok = nv3_trainer_apply_grads(tr, lr, max_grad_norm)
     }
 
-    let r_docs = shard.read_docs
-    let a_docs = shard.accepted_docs
-    let rj_docs = shard.rejected_docs
-    nv3_soa_free(shard)
+    let r_docs = s_rdocs
+    let a_docs = s_adocs
+    let rj_docs = s_rejdocs
+    // The shard belongs to the caller of nv3_trainer_run_soa_prepared; this core
+    // only owns its four per-step scratch buffers. Freeing the shard here would
+    // use it after free on every step of a reuse loop.
     @free(in_b as *u8) @free(tgt_b as *u8) @free(lw as *u8) @free(logits as *u8)
 
     if step_ok == 0 {

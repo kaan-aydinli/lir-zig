@@ -133,6 +133,55 @@ fn nv3_soa_free(shard: Nv3SoaShard) {
     @free(shard.doc_manifest_hashes as *u8)
 }
 
+// Heap-pointer variant of nv3_soa_load for callers that reuse one loaded shard
+// across many steps. The struct is allocated on the heap so its address is
+// stable, and it is returned as an opaque *u8. This matters because taking the
+// address of a local struct value (&x) is not reliable in the native backend,
+// whereas a heap pointer is. The prepared-shard trainer core reads the shard's
+// fields at fixed byte offsets from this pointer. On success the caller owns the
+// struct and its buffers and must free them with nv3_soa_free_ptr; on failure
+// the result is null (0 as *u8).
+fn nv3_soa_load_ptr(dir_path: string, max_bytes: i64) -> *u8 {
+    let s = nv3_soa_load(dir_path, max_bytes)
+    // Always copy into a heap struct, including the failure case: nv3_soa_load
+    // returns a struct with ok=0 and freeable dummy buffers carrying the error
+    // code and doc counts, so the prepared core's s_ok==0 path can report them
+    // exactly as the by-value path would, and nv3_soa_free_ptr can free them.
+    let sp = @malloc(@size_of(Nv3SoaShard)) as *Nv3SoaShard
+    sp.ok = s.ok
+    sp.error_code = s.error_code
+    sp.num_bytes = s.num_bytes
+    sp.num_docs = s.num_docs
+    sp.read_docs = s.read_docs
+    sp.accepted_docs = s.accepted_docs
+    sp.rejected_docs = s.rejected_docs
+    sp.stream = s.stream
+    sp.prov = s.prov
+    sp.reset = s.reset
+    sp.weights = s.weights
+    sp.doc_offsets = s.doc_offsets
+    sp.doc_lengths = s.doc_lengths
+    sp.doc_manifest_hashes = s.doc_manifest_hashes
+    return sp as *u8
+}
+
+// Free a shard loaded by nv3_soa_load_ptr. Frees the field buffers and the
+// struct itself. A null pointer is a no-op.
+fn nv3_soa_free_ptr(ptr: *u8) {
+    if ptr == (0 as *u8) {
+        return
+    }
+    let sp = ptr as *Nv3SoaShard
+    @free(sp.stream)
+    @free(sp.prov as *u8)
+    @free(sp.reset as *u8)
+    @free(sp.weights as *u8)
+    @free(sp.doc_offsets as *u8)
+    @free(sp.doc_lengths as *u8)
+    @free(sp.doc_manifest_hashes as *u8)
+    @free(ptr)
+}
+
 // Load and fail-closed validate a SoA shard directory in pure LIR.
 fn nv3_soa_load(dir_path: string, max_bytes: i64) -> Nv3SoaShard {
     let len_box = @malloc(8) as *i64
