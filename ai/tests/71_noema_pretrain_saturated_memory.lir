@@ -1,0 +1,61 @@
+// max-steps: 6000000000
+// Saturation policy: a full exemplar memory still refuses a document through
+// the strict entry point (no silent eviction), while the explicitly invoked
+// saturating entry point trains the same document -- field update and learned
+// next-byte statistics included -- without inserting an exemplar. This is what
+// lets a run over a corpus far larger than the exemplar budget keep learning
+// from every record instead of stopping at the ceiling.
+import "../src/noema_pretrain.lir"
+fn main() -> i64 {
+    var checks:i64=0
+    var passed:i64=0
+    let st=noema_pretrain_create_with_memory(64,4,8,71,2)
+    let a="The first teaching line fills the small exemplar memory."
+    let b="The second teaching line completes the allocation."
+    let c="A third record arrives when the memory is already full."
+
+    noema_pretrain_document(st,a as *u8,a.len as i64,0,0)
+    noema_pretrain_document(st,b as *u8,b.len as i64,0,0)
+    checks=checks+1
+    if noema_pretrain_memory_count(st)==2 { passed=passed+1 }
+
+    // strict entry point: refused, nothing trained, nothing evicted
+    let before_docs=noema_pretrain_documents(st)
+    let refused=noema_pretrain_document(st,c as *u8,c.len as i64,1,0)
+    checks=checks+1
+    if refused<0.0 and noema_pretrain_documents(st)==before_docs and noema_pretrain_memory_count(st)==2 { passed=passed+1 }
+
+    // saturating entry point: trained, still no eviction
+    let trained=noema_pretrain_document_saturated(st,c as *u8,c.len as i64,1,0)
+    checks=checks+1
+    if trained>=0.0 and noema_pretrain_documents(st)==before_docs+1 and noema_pretrain_memory_count(st)==2 { passed=passed+1 }
+
+    // the learned next-byte statistics did see the saturated record's bytes
+    let ctx="A third record arrives"
+    let last=ctx.len as i64
+    let seen=noema_pretrain_next_byte_counts(st,@ptr_add(ctx as *u8,last-4),4)
+    checks=checks+1
+    if seen>0 { passed=passed+1 }
+
+    // earlier exemplars survive the saturated record
+    let out=@malloc(256) as *u8
+    let n=noema_pretrain_infer(st,a as *u8,a.len as i64,out,256,0)
+    checks=checks+1
+    if n==a.len as i64 and noema_pretrain_last_match(st)>0.99 { passed=passed+1 }
+
+    // and the saturated path survives a checkpoint round trip
+    let path="/tmp/noema_saturation_test.nps"
+    noema_pretrain_save(st,path)
+    let loaded=noema_pretrain_load(path)
+    checks=checks+1
+    if loaded!=0 as *f64 and noema_pretrain_documents(loaded)==noema_pretrain_documents(st) and noema_pretrain_memory_count(loaded)==2 { passed=passed+1 }
+    if loaded!=0 as *f64 { noema_pretrain_destroy(loaded) }
+    @unlink(path)
+    @free(out)
+    noema_pretrain_destroy(st)
+    printInt(passed)
+    print("/")
+    printInt(checks)
+    println("")
+    return if passed==checks { 0 } else { 1 }
+}

@@ -98,3 +98,43 @@ measurement behind the "stays single-threaded" decision.
 
 `pretrain_100mb.lir <corpus> 1048576 1` (merged, 1 MiB records) is the ceiling of
 the record path: see docs/NOEMA-PRETRAINING.md, "Throughput work".
+
+## `pretrain_9gb.lir` — gigabytes of real training, then real inference
+
+```sh
+./zig-out/bin/lir build ai/perf/pretrain_9gb.lir -O2 -o /tmp/p9
+/tmp/p9 <train.tr.txt> <test.tr.txt> [max_topic=9000] [mem_cap_slots=131072]
+```
+
+Streams the corpus, frames it into records and trains each one through the real
+auto-macro trainer (packing and training are fused: two 9 GB copies do not fit on
+this disk), saves `/tmp/pretrain_9gb.nps`, **reloads that file** and runs:
+
+| key | meaning |
+| --- | --- |
+| `P9_TRAIN_BYTES`, `P9_COVERAGE_PERMILLE` | bytes the trainer actually consumed |
+| `P9_TRAIN_MB_PER_MIN`, `P9_HOURS_PER_GB`, `P9_TRAIN_HOURS` | measured throughput |
+| `P9_STATE_BYTES`, `P9_LOAD_SECONDS` | artifact size and reload cost |
+| `P9_SATURATED_RECORDS` | records trained after exemplar memory reached the cap |
+| `P9_PROMPT=`, `P9_GEN=` | held-out prompt and the bytes the reloaded model generated |
+| `P9_TEACH_EXACT_RECALL`, `P9_HELDOUT_ABSTAIN` | recall on stored lines vs abstention |
+| `P9_NEXT_BYTE_BPB`, `P9_NEXT_BYTE_TOP1`, `P9_UNIGRAM_BPB` | held-out next-byte cost |
+| `P9_RESULT` | `OK` / `FAILED`; exit 1 on `FAILED` |
+
+Measured on 8,100,004,097 B of corpus (2 vCPU, 3.9 GB host): 969,744 records,
+8,087,397,425 B trained (99.8 %), **673.1 s = 720.9 MB/min = 12.01 MB/s**, 0.187
+train-hours, 0.0231 h/GB, checkpoint 639,943,664 B, reload 1.79 s, held-out bpb
+**2.797**, top-1 **52.99 %**, 8/8 prompts generated 128 bytes each. Full table and
+caveats: `ai/docs/NOEMA-PRETRAINING.md`.
+
+Two things this harness had to fix rather than work around:
+
+- **Reporting order.** Chaining `print("K=") printInt(v) println("")` under `-O2`
+  emits `K=\n` and then the value. Every line here is therefore built in one
+  buffer and written with a single `@write`; a harness that prints interleaved
+  garbage is a harness whose numbers cannot be trusted.
+- **Exemplar ceiling.** A full exemplar memory still refuses a record
+  (`0-2.0`, no eviction). Past the cap the harness trains through
+  `noema_pretrain_document_saturated`, which keeps the field update and the
+  next-byte statistics and only skips the exemplar insert, and reports how many
+  records were reached that way.

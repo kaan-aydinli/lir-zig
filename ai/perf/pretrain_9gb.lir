@@ -1,0 +1,531 @@
+// Pretrain on a multi-GB corpus with the real trainer, then actually use the
+// trained artifact.
+//
+//   ./zig-out/bin/lir build ai/perf/pretrain_9gb.lir -O2 -o /tmp/p9
+//   /tmp/p9 <train.tr.txt> <test.tr.txt> [max_topic] [mem_cap_slots]
+//
+// Phase 1+2  streams the corpus (no intermediate .nbin: a 9 GB corpus plus a
+//            9 GB copy does not fit beside it), frames it into records and feeds
+//            every record to the real auto-macro trainer, whose next-byte
+//            statistics are updated for every byte of every record.
+// Phase 3    saves the flat .nps state.
+// Phase 4    RELOADS that file (the artifact, not the in-memory copy) and runs
+//            the model:
+//              4a generation  -- 8 held-out prompts, bytes generated one at a
+//                                time from the model's own learned next-byte
+//                                distribution (argmax, autoregressive),
+//              4b recall      -- teaching lines recalled verbatim, held-out
+//                                lines abstained on,
+//              4c scoring     -- next-byte bpb / top-1 on held-out bytes.
+// Every printed number is measured by this run.
+//
+// Exemplar memory vs a 9 GB corpus: one slot holds one teaching LINE (max 256
+// bytes), and a record contributes at most one, so an 8.1 GB pass would need
+// ~900k slots (~3.9 GB of state) to hold them all -- more than this host has.
+// The harness therefore grows to MEM_CAP_SLOTS (default 131072 slots, ~570 MB
+// of state) and then switches to noema_pretrain_document_saturated: the field
+// update and the learned next-byte statistics still see EVERY remaining record;
+// only the exemplar insert is skipped once memory is full. Nothing is silently
+// evicted, and the saturated-record count is printed, so the coverage claim
+// (100 % of records trained, exemplars capped) is exact.
+import "../src/noema_pretrain.lir"
+
+const CHUNK: i64 = 8388608
+const DELIM: i64 = 12
+const SCORE_CAP: i64 = 4194304
+
+
+fn is_delim(buf: *u8, pos: i64) -> i64 {
+    if (@read_u8(@ptr_add(buf,pos)) as i64) != 60 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+1)) as i64) != 118 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+2)) as i64) != 101 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+3)) as i64) != 114 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+4)) as i64) != 105 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+5)) as i64) != 97 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+6)) as i64) != 121 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+7)) as i64) != 114 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+8)) as i64) != 105 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+9)) as i64) != 109 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+10)) as i64) != 105 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+11)) as i64) != 62 { return 0 }
+    return 1
+}
+
+// log2(x) for x>0: [1,2) reduction + atanh series; LIR has no @log and the
+// ~1e-4 probabilities being scored are outside a naive series' useful range.
+fn log2x(x: f64) -> f64 {
+    if x<=0.0 { return 0.0-1000.0 }
+    var m=x
+    var e: i64=0
+    while m>=2.0 { m=m/2.0 e=e+1 }
+    while m<1.0 { m=m*2.0 e=e-1 }
+    let z=(m-1.0)/(m+1.0)
+    let z2=z*z
+    let l=2.0*z*(1.0+z2/3.0+z2*z2/5.0+z2*z2*z2/7.0+z2*z2*z2*z2/9.0+z2*z2*z2*z2*z2/11.0+z2*z2*z2*z2*z2*z2/13.0)
+    return e as f64+l/0.6931471805599453
+}
+
+// ---- one-write reporting ------------------------------------------------
+// Chaining `print(...) printInt(...)` under -O2 emits the pieces in the wrong
+// order (measured: the label came out first, then a newline, then the value),
+// so every reported line is built in memory and emitted with ONE write. Top
+// level declarations must be const in LIR, so the line buffer is allocated per
+// report; the volume is a few hundred lines per run.
+const LB_MAX: i64 = 1024
+
+fn lb_put(buf: *u8,n: *i64,s: *u8,len: i64) {
+    var i: i64=0
+    while i<len and n[0]+i<LB_MAX-2 { @write_u8(@ptr_add(buf,n[0]+i),@read_u8(@ptr_add(s,i))) i=i+1 }
+    n[0]=n[0]+i
+}
+fn lb_str(buf: *u8,n: *i64,s: string) { lb_put(buf,n,s.ptr,s.len) }
+fn lb_int(buf: *u8,n: *i64,v: i64) {
+    let t=@malloc(32) as *u8
+    var x=v
+    var neg: i64=0
+    if x<0 { neg=1 x=0-x }
+    var i: i64=0
+    if x==0 { @write_u8(@ptr_add(t,0),48) i=1 }
+    while x>0 { @write_u8(@ptr_add(t,i),(48+(x%10)) as u8) i=i+1 x=x/10 }
+    if neg==1 { @write_u8(@ptr_add(buf,n[0]),45) n[0]=n[0]+1 }
+    var j: i64=i
+    while j>0 and n[0]<LB_MAX-2 {
+        j=j-1
+        @write_u8(@ptr_add(buf,n[0]),@read_u8(@ptr_add(t,j)))
+        n[0]=n[0]+1
+    }
+    @free(t)
+}
+// 6 decimals are enough for every number this harness reports (MB/min, bpb,
+// seconds); the integer part is taken by truncating cast, and LIR has no
+// float formatting primitive to fall back on.
+fn lb_float(buf: *u8,n: *i64,v: f64) {
+    if v!=v { lb_put_str(buf,n,"nan") return }
+    var x=v
+    var neg: i64=0
+    if x<0.0 { neg=1 x=0.0-x }
+    if x>1.0e17 { lb_put_str(buf,n,"huge") return }
+    let ipi=x as i64
+    if neg==1 and ipi!=0 { @write_u8(@ptr_add(buf,n[0]),45) n[0]=n[0]+1 }
+    if neg==1 and ipi==0 { @write_u8(@ptr_add(buf,n[0]),45) n[0]=n[0]+1 }
+    lb_int(buf,n,ipi)
+    @write_u8(@ptr_add(buf,n[0]),46)
+    n[0]=n[0]+1
+    var frac=x-ipi as f64
+    var d: i64=0
+    while d<6 { frac=frac*10.0 d=d+1 }
+    var fv=(frac+0.5) as i64
+    if fv>999999 { fv=999999 }
+    var scale: i64=100000
+    while scale>0 {
+        @write_u8(@ptr_add(buf,n[0]),(48+(fv/scale)%10) as u8)
+        n[0]=n[0]+1
+        scale=scale/10
+    }
+}
+fn lb_put_str(buf: *u8,n: *i64,s: string) {
+    var i: i64=0
+    while i<s.len and n[0]<LB_MAX-2 { @write_u8(@ptr_add(buf,n[0]),@read_u8(@ptr_add(s.ptr,i))) n[0]=n[0]+1 i=i+1 }
+}
+fn lb_bytes(buf: *u8,n: *i64,b: *u8,len: i64) {
+    var i: i64=0
+    while i<len and n[0]<LB_MAX-2 {
+        let c=@read_u8(@ptr_add(b,i)) as i64
+        if c==10 or c==13 { @write_u8(@ptr_add(buf,n[0]),32) }
+        else if c>=32 { @write_u8(@ptr_add(buf,n[0]),c as u8) }
+        else { @write_u8(@ptr_add(buf,n[0]),46) }
+        n[0]=n[0]+1 i=i+1
+    }
+}
+fn lb_emit(buf: *u8,n: *i64) {
+    @write_u8(@ptr_add(buf,n[0]),10)
+    n[0]=n[0]+1
+    let _w=@write(1,buf,n[0])
+}
+fn report_int(k: string,v: i64) {
+    let buf=@malloc(LB_MAX) as *u8
+    let n=@malloc(8) as *i64
+    n[0]=0 lb_str(buf,n,k) lb_int(buf,n,v) lb_emit(buf,n)
+    @free(n) @free(buf)
+}
+fn report_float(k: string,v: f64) {
+    let buf=@malloc(LB_MAX) as *u8
+    let n=@malloc(8) as *i64
+    n[0]=0 lb_str(buf,n,k) lb_float(buf,n,v) lb_emit(buf,n)
+    @free(n) @free(buf)
+}
+fn report_str(k: string,v: string) {
+    let buf=@malloc(LB_MAX) as *u8
+    let n=@malloc(8) as *i64
+    n[0]=0 lb_str(buf,n,k) lb_str(buf,n,v) lb_emit(buf,n)
+    @free(n) @free(buf)
+}
+fn report_line(k: string,b: *u8,len: i64) {
+    let buf=@malloc(LB_MAX) as *u8
+    let n=@malloc(8) as *i64
+    n[0]=0 lb_str(buf,n,k) lb_bytes(buf,n,b,len) lb_emit(buf,n)
+    @free(n) @free(buf)
+}
+
+// Train one record. res[0]=energy res[1]=saturated(0/1) res[2]=growths
+// res[3]=records trained so far (for logging). On a full exemplar memory the
+// trainer refuses the record (explicit, no eviction); the recovery is to grow
+// and retry, and once the caller's cap is reached the record is trained through
+// the saturating entry point instead.
+fn train_record(st: *f64,bytes: *u8,len: i64,reset_kind: i64,cap: i64,res: *f64) -> *f64 {
+    res[1]=0.0
+    res[2]=0.0
+    let macros=np_auto_macros(st,len,4)
+    var state=st
+    var energy=noema_pretrain_document(state,bytes,len,reset_kind,macros)
+    while energy==0.0-2.0 and np_mem_capacity(state)<cap {
+        var next=np_mem_capacity(state)*2
+        if next>cap { next=cap }
+        let bigger=noema_pretrain_expand_memory(state,next)
+        if bigger==0 as *f64 { res[0]=0.0-3.0 return state }
+        state=bigger
+        energy=noema_pretrain_document(state,bytes,len,1,macros)
+        res[2]=res[2]+1.0
+        report_int("P9_GROW_SLOTS=",np_mem_capacity(state))
+        report_float("P9_GROW_ENERGY=",energy)
+        report_int("P9_GROW_AT_RECORDS=",res[3] as i64)
+    }
+    if energy==0.0-2.0 {
+        energy=noema_pretrain_document_saturated(state,bytes,len,reset_kind,macros)
+        res[1]=1.0
+    }
+    res[0]=energy
+    return state
+}
+
+// Stream the corpus and train every record. Returns the state, or 0 on failure.
+// res[0]=records res[1]=train_ns res[2]=grows res[3]=saturated records
+// The trainer stores the FIRST eligible line (<=256 bytes) of every record as
+// its exemplar. A recall probe must therefore query those exact lines, so the
+// first TEACH_CAP bytes of corpus lines are collected during the run.
+const TEACH_CAP: i64 = 65536
+
+fn run_train(train_path: string,max_topic: i64,mem_cap: i64,res: *f64,teach: *u8) -> *f64 {
+    var st=noema_pretrain_create_with_memory(64,8,128,20261124,16384)
+    let src=@open(train_path,0,0)
+    if src<0 { println("CORPUS_OPEN_FAILED") return 0 as *f64 }
+    let buf=@malloc(CHUNK)
+    let topic=@malloc(max_topic)
+    let info=@malloc(64) as *f64
+    var teach_len: i64=0
+    var topic_len: i64=0
+    var topics: i64=0
+    var carry: i64=0
+    var eof: i64=0
+    var train_ns: i64=0
+    var first: i64=1
+    while eof==0 {
+        let got=@read(src,@ptr_add(buf,carry),CHUNK-carry)
+        if got<=0 { eof=1 }
+        let avail=carry+(if got>0 { got } else { 0 })
+        var pos: i64=0
+        var more: i64=1
+        while more==1 {
+            more=0
+            var eol=pos
+            while eol<avail and (@read_u8(@ptr_add(buf,eol)) as i64)!=10 { eol=eol+1 }
+            if eol>=avail {
+                if eof==1 and pos<avail { eol=avail } else { eol=-1 }
+            }
+            if eol>=0 {
+                let line_len=eol-pos
+                var flush: i64=0
+                if eol<avail and line_len==DELIM and is_delim(buf,pos)==1 { flush=1 }
+                else {
+                    if topic_len>0 and topic_len+line_len+1>max_topic { flush=1 }
+                    else {
+                        var j: i64=0
+                        while j<line_len and topic_len<max_topic {
+                            @write_u8(@ptr_add(topic,topic_len),@read_u8(@ptr_add(buf,pos+j)))
+                            topic_len=topic_len+1 j=j+1
+                        }
+                        if eol<avail and topic_len<max_topic {
+                            @write_u8(@ptr_add(topic,topic_len),10) topic_len=topic_len+1
+                        }
+                    }
+                }
+                if flush==1 and topic_len>0 {
+                    // collect complete source lines for the recall probe
+                    var q: i64=0
+                    var ls: i64=0
+                    var got: i64=0
+                    while q<topic_len and got==0 and teach_len<TEACH_CAP {
+                        if (@read_u8(@ptr_add(topic,q)) as i64)==10 {
+                            // trim like the trainer does, then take the first
+                            // line that qualifies as an exemplar (1..256 bytes)
+                            var a=ls
+                            var b=q
+                            while a<b and ((@read_u8(@ptr_add(topic,a)) as i64)==32 or (@read_u8(@ptr_add(topic,a)) as i64)==9) { a=a+1 }
+                            while b>a and ((@read_u8(@ptr_add(topic,b-1)) as i64)==32 or (@read_u8(@ptr_add(topic,b-1)) as i64)==9) { b=b-1 }
+                            let ln=b-a
+                            if ln>0 and ln<=256 and ln+1<TEACH_CAP-teach_len {
+                                var z: i64=0
+                                while z<ln { @write_u8(@ptr_add(teach,teach_len),@read_u8(@ptr_add(topic,a+z))) teach_len=teach_len+1 z=z+1 }
+                                @write_u8(@ptr_add(teach,teach_len),10) teach_len=teach_len+1
+                                got=1
+                            }
+                            ls=q+1
+                        }
+                        q=q+1
+                    }
+                    info[3]=topics as f64
+                    let ta=@time_ns()
+                    st=train_record(st,topic,topic_len,if first==1 {0} else {1},mem_cap,info)
+                    let tb=@time_ns()
+                    train_ns=train_ns+((tb-ta) as i64)
+                    res[2]=res[2]+info[2]
+                    res[3]=res[3]+info[1]
+                    if info[0]<0.0 {
+                        report_float("TRAIN_FAILED_ENERGY=",info[0])
+                        report_int("TRAIN_FAILED_AT_RECORDS=",topics)
+                        report_int("TRAIN_FAILED_SLOTS=",np_mem_capacity(st))
+                        @free(buf) @free(topic) @free(info) @close(src)
+                        return 0 as *f64
+                    }
+                    first=0
+                    topics=topics+1
+                    topic_len=0
+                }
+                pos=eol+1
+                if pos<=avail { more=1 }
+            }
+        }
+        carry=avail-pos
+        if carry<0 { carry=0 }
+        var k: i64=0
+        while k<carry { @write_u8(@ptr_add(buf,k),@read_u8(@ptr_add(buf,pos+k))) k=k+1 }
+        if eof==1 { carry=0 }
+    }
+    if topic_len>0 {
+        info[3]=topics as f64
+        st=train_record(st,topic,topic_len,if first==1 {0} else {1},mem_cap,info)
+        res[2]=res[2]+info[2]
+        res[3]=res[3]+info[1]
+        if info[0]<0.0 { println("TRAIN_FAILED_TAIL") @free(buf) @free(topic) @free(info) @close(src) return 0 as *f64 }
+        topics=topics+1
+    }
+    @free(buf) @free(topic) @free(info) @close(src)
+    res[0]=topics as f64
+    res[1]=train_ns as f64
+    res[4]=teach_len as f64
+    return st
+}
+
+// Autoregressive generation from a 4-byte seed using the model's own predicted
+// distribution. Stops when the context is unseen.
+fn gen_from(m: *f64,seed: *u8,out: *u8,limit: i64) -> i64 {
+    let win=@malloc(8) as *u8
+    var w: i64=0
+    while w<4 { @write_u8(@ptr_add(win,w),@read_u8(@ptr_add(seed,w))) w=w+1 }
+    var glen: i64=0
+    var stop: i64=0
+    while glen<limit and stop==0 {
+        let nb=noema_pretrain_predict_byte(m,win,4)
+        if nb<0 { stop=1 }
+        else {
+            @write_u8(@ptr_add(out,glen),nb as u8)
+            @write_u8(@ptr_add(win,0),@read_u8(@ptr_add(win,1)))
+            @write_u8(@ptr_add(win,1),@read_u8(@ptr_add(win,2)))
+            @write_u8(@ptr_add(win,2),@read_u8(@ptr_add(win,3)))
+            @write_u8(@ptr_add(win,3),nb as u8)
+            glen=glen+1
+        }
+    }
+    @free(win)
+    return glen
+}
+
+// Recall probe over line starts of `src`. res[0]=tried res[1]=exact(match>=0.999)
+// res[2]=abstained(match<0.22 or nothing returned)
+fn recall_probe(m: *f64,src: *u8,src_len: i64,limit: i64,max_lines: i64,res: *f64) {
+    let out=@malloc(512) as *u8
+    var pos: i64=0
+    while pos+limit<src_len and res[0]<max_lines as f64 {
+        var e=pos
+        while e<src_len and (@read_u8(@ptr_add(src,e)) as i64)!=10 and e-pos<240 { e=e+1 }
+        let len=e-pos
+        if len>=8 {
+            let n=noema_pretrain_infer(m,@ptr_add(src,pos),len,out,256,0)
+            let score=noema_pretrain_last_match(m)
+            if n>0 and score>=0.999 { res[1]=res[1]+1.0 }
+            if n<=0 or score<0.22 { res[2]=res[2]+1.0 }
+            res[3]=res[3]+score
+            res[0]=res[0]+1.0
+        }
+        pos=e+1
+    }
+    @free(out)
+}
+
+// Next-byte cost of the model's own distribution on `data`. res[0]=bits
+// res[1]=argmax hits res[2]=scored (seen context) res[3]=unigram entropy.
+// The context passed is the 4 bytes PRECEDING the target byte; passing the
+// target's own address would score a context that follows the truth.
+fn score_bytes(m: *f64,data: *u8,n: i64,res: *f64) {
+    var bits: f64=0.0
+    var argmax: i64=0
+    var seen: i64=0
+    var i: i64=4
+    while i<n {
+        let ctx=@ptr_add(data,i-4)
+        let truth=@read_u8(@ptr_add(data,i)) as i64
+        if noema_pretrain_next_byte_counts(m,ctx,4)>0 {
+            bits=bits-log2x(noema_pretrain_next_byte_prob(m,ctx,4,truth,0.2))
+            if noema_pretrain_predict_byte(m,ctx,4)==truth { argmax=argmax+1 }
+            seen=seen+1
+        }
+        i=i+1
+    }
+    let freq=@malloc(256*8) as *f64
+    var k: i64=0
+    while k<256 { freq[k]=0.0 k=k+1 }
+    i=0
+    while i<n { freq[@read_u8(@ptr_add(data,i)) as i64]=freq[@read_u8(@ptr_add(data,i)) as i64]+1.0 i=i+1 }
+    var h1: f64=0.0
+    k=0
+    while k<256 {
+        if freq[k]>0.0 { h1=h1-freq[k]/n as f64*log2x(freq[k]/n as f64) }
+        k=k+1
+    }
+    @free(freq)
+    res[0]=bits
+    res[1]=argmax as f64
+    res[2]=seen as f64
+    res[3]=h1
+}
+
+fn main() -> i64 {
+    let argc=@argc()
+    if argc<3 { println("usage: pretrain_9gb <train.tr.txt> <test.tr.txt> [max_topic] [mem_cap_slots]") return 2 }
+    let train_path=@argv(1)
+    let test_path=@argv(2)
+    var max_topic: i64=9000
+    if argc>=4 { max_topic=@string_to_int(@argv(3)) }
+    var mem_cap: i64=131072
+    if argc>=5 { mem_cap=@string_to_int(@argv(4)) }
+    let src_len=@stat(train_path)
+    if src_len<=0 { println("CORPUS_MISSING") return 1 }
+    if @stat(test_path)<=0 { println("TEST_CORPUS_MISSING") return 1 }
+    let state_path="/tmp/pretrain_9gb.nps"
+
+    // ---- phase 1+2: stream and train -------------------------------------
+    let res=@malloc(64) as *f64
+    let teach=@malloc(TEACH_CAP)
+    var st=noema_pretrain_create_with_memory(64,8,128,20261124,16384)
+    let t0=@time_ns()
+    st=run_train(train_path,max_topic,mem_cap,res,teach)
+    if st==0 as *f64 { return 1 }
+    let train_bytes=noema_pretrain_training_bytes(st)
+    // ---- phase 3: save the artifact --------------------------------------
+    let saved=noema_pretrain_save(st,state_path)
+    let t2=@time_ns()
+    noema_pretrain_destroy(st)
+
+    // ---- phase 4: RELOAD and use it --------------------------------------
+    let t3=@time_ns()
+    let m=noema_pretrain_load(state_path)
+    let t4=@time_ns()
+    if m==0 as *f64 { println("STATE_LOAD_FAILED") return 1 }
+
+    let wall_s=(t2-t0) as f64/1000000000.0
+    let train_s=res[1]/1000000000.0
+    report_int("P9_SOURCE_BYTES=",src_len)
+    report_int("P9_MAX_TOPIC=",max_topic)
+    report_int("P9_MEM_CAP_SLOTS=",mem_cap)
+    report_int("P9_RECORDS=",res[0] as i64)
+    report_int("P9_TRAIN_BYTES=",train_bytes)
+    report_int("P9_COVERAGE_PERMILLE=",train_bytes*1000/src_len)
+    report_float("P9_TRAIN_SECONDS=",train_s)
+    report_float("P9_WALL_SECONDS=",wall_s)
+    report_float("P9_TRAIN_MB_PER_MIN=",train_bytes as f64/1000000.0/train_s*60.0)
+    report_float("P9_TRAIN_MBPS=",train_bytes as f64/1000000.0/train_s)
+    report_float("P9_TRAIN_HOURS=",train_s/3600.0)
+    report_float("P9_HOURS_PER_GB=",train_s/3600.0/(train_bytes as f64/1000000000.0))
+    report_int("P9_SAVE_OK=",saved)
+    report_int("P9_STATE_BYTES=",@stat(state_path))
+    report_float("P9_LOAD_SECONDS=",(t4-t3) as f64/1000000000.0)
+    report_int("P9_DOCS=",noema_pretrain_documents(m))
+    report_int("P9_MEMORY_COUNT=",noema_pretrain_memory_count(m))
+    report_int("P9_MEMORY_SLOTS=",noema_pretrain_memory_capacity(m))
+    report_int("P9_MEMORY_GROWTHS=",res[2] as i64)
+    report_int("P9_SATURATED_RECORDS=",res[3] as i64)
+    report_int("P9_SEEN_ROWS=",noema_pretrain_next_byte_seen(m))
+
+    let test=@malloc(SCORE_CAP)
+    let tfd=@open(test_path,0,0)
+    if tfd<0 { println("TEST_OPEN_FAILED") return 1 }
+    var test_len=@read(tfd,test,SCORE_CAP)
+    @close(tfd)
+    if test_len<=0 { println("TEST_READ_FAILED") return 1 }
+
+    // ---- 4a: held-out prompts -> autoregressive generation ---------------
+    let out=@malloc(1024)
+    var prompts: i64=0
+    var long_gens: i64=0
+    var gen_bytes: i64=0
+    var scan: i64=0
+    while scan+600<test_len and prompts<8 {
+        var e=scan
+        while e<test_len and (@read_u8(@ptr_add(test,e)) as i64)!=10 and e-scan<240 { e=e+1 }
+        if e-scan>=120 {
+            report_int("P9_PROMPT_IDX=",prompts)
+            report_line("P9_PROMPT=",@ptr_add(test,scan),64)
+            let glen=gen_from(m,@ptr_add(test,scan+60),out,128)
+            report_line("P9_GEN=",out,glen)
+            report_int("P9_GEN_LEN=",glen)
+            gen_bytes=gen_bytes+glen
+            if glen>=32 { long_gens=long_gens+1 }
+            scan=e+400
+            prompts=prompts+1
+        } else { scan=e+1 }
+    }
+    report_int("P9_GEN_PROMPTS=",prompts)
+    report_int("P9_GEN_PROMPTS_LONG=",long_gens)
+    report_int("P9_GEN_BYTES=",gen_bytes)
+
+    // ---- 4b: recall on teaching lines vs abstention on held-out lines ----
+    // The probe queries lines the trainer actually stored (first eligible line
+    // of a record), not arbitrary corpus lines: a model is not expected to
+    // recall a line it was never given as an exemplar.
+    let tr=teach
+    let tr_len=res[4] as i64
+    let rr=@malloc(64) as *f64
+    recall_probe(m,tr,tr_len,4096,20,rr)
+    report_int("P9_TEACH_LINES_TRIED=",rr[0] as i64)
+    report_int("P9_TEACH_EXACT_RECALL=",rr[1] as i64)
+    report_float("P9_TEACH_MEAN_MATCH=",if rr[0]>0.0 { rr[3]/rr[0] } else { 0.0 })
+    var hp: i64=0
+    while hp<4 { rr[hp]=0.0 hp=hp+1 }
+    recall_probe(m,test,test_len,4096,20,rr)
+    report_int("P9_HELDOUT_LINES_TRIED=",rr[0] as i64)
+    report_int("P9_HELDOUT_ABSTAIN=",rr[2] as i64)
+    report_float("P9_HELDOUT_MEAN_MATCH=",if rr[0]>0.0 { rr[3]/rr[0] } else { 0.0 })
+
+    // ---- 4c: next-byte scoring on held-out bytes -------------------------
+    var sp: i64=0
+    while sp<4 { rr[sp]=0.0 sp=sp+1 }
+    score_bytes(m,test,test_len,rr)
+    let seen=rr[2] as i64
+    let bpb=if seen>0 { rr[0]/seen as f64 } else { 8.0 }
+    report_int("P9_TEST_BYTES_SCORED=",test_len)
+    report_int("P9_NEXT_SEEN_CTX=",seen)
+    report_float("P9_NEXT_CTX_HIT=",seen as f64/test_len as f64)
+    report_float("P9_NEXT_BYTE_BPB=",bpb)
+    report_float("P9_NEXT_BYTE_TOP1=",if seen>0 { rr[1]/seen as f64 } else { 0.0 })
+    report_float("P9_UNIGRAM_BPB=",rr[3])
+    report_str("P9_UNIFORM_BPB=","8.0")
+
+    var ok=1
+    if bpb>=8.0 or seen<1000 { ok=0 }
+    if gen_bytes<=0 or rr[1]<0.0 { ok=0 }
+    report_str("P9_RESULT=",if ok==1 { "OK" } else { "FAILED" })
+    noema_pretrain_destroy(m)
+    @free(test) @free(teach) @free(out) @free(rr) @free(res)
+    if ok==1 { return 0 }
+    return 1
+}

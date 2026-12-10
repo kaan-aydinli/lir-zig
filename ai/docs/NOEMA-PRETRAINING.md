@@ -374,3 +374,58 @@ takes a pointer to the start of the 4-byte context, and scoring the context that
 *follows* the truth measures nothing. This is the same class of mistake as a
 timing loop whose result is not consumed: it looked like a result. The fixed
 harness reports 2.62 bpb and the same table served both readings.
+
+## 8 GB pretraining run + real inference from the reloaded checkpoint (2026-12-10)
+
+Third scale step, and the first one that trains over gigabytes and then *uses*
+the artifact: `ai/perf/pretrain_9gb.lir` streams the corpus (framing and training
+are fused because a 9 GB corpus plus a 9 GB `.nbin` does not fit on this disk),
+trains every record through the real `np_auto_macros` + `noema_pretrain_document`
+path, saves the flat `.nps`, **reloads that file**, and then measures generation,
+recall and next-byte cost from the reloaded state -- not from the in-memory copy.
+
+Corpus: `ai/corpus_gen/build_9gb_corpus.py` builds it from this repo's own text
+(7,058 unique prose/code blocks, ~3.9 MB) by deterministic lexical rotation plus
+generated sentences from a 4,000-word pool: **9,000,014,029 B**, split
+8,100,004,097 train / 450,003,488 dev / 450,006,444 test at block level.
+`ai/corpus_gen/verify_split.py` checks the manifest (0 blocks in more than one
+split) and compares dev/test 40-byte windows against a **train-internal**
+baseline: dev 13.57 %, test 10.85 % vs baseline 54.82 % -> `SPLIT_CLEAN=1`. The
+first version split by output position, put rotated copies of the same block in
+different splits, and measured 47.9 / 49.1 % -- rejected.
+
+| measured | value |
+|---|---:|
+| source bytes / trained bytes | 8,100,004,097 / 8,087,397,425 (99.8 %) |
+| records trained | 969,744 |
+| train time (document calls only) | 673.1 s = 0.187 h |
+| throughput | **12.01 MB/s = 720.9 MB/min** |
+| wall (incl. stream, save, reload, inference) | 779.3 s |
+| hours per GB trained | 0.0231 |
+| checkpoint | 639,943,664 B, reload 1.79 s |
+| exemplar memory | 131,072 slots full; 3 growths; 818,864 records trained after it filled |
+| held-out next-byte bpb | **2.797** (uniform 8.00, char unigram 5.381) |
+| held-out next-byte top-1 | **52.99 %** |
+| generation, 8 held-out prompts | 8/8 produced 128 bytes (1024 B total) |
+| teaching-line recall | 3/20 exact, mean match 0.745 |
+| held-out lines | 1/20 abstained, mean match 0.465 |
+
+Exemplar memory vs corpus size is the real ceiling here: one slot holds one
+teaching LINE (<=256 B) and a record contributes at most one, so all 969,744
+records would need ~970k slots (~3.9 GB of state) against 3.9 GB of host RAM. The
+harness grows to a documented cap (131,072 slots, ~570 MB of state) and then calls
+`noema_pretrain_document_saturated`, which trains the record -- field update and
+learned next-byte statistics included -- while skipping the exemplar insert. The
+strict entry point still refuses such a record with `0-2.0` and evicts nothing;
+saturation is a per-call decision by the caller, never implicit. Test 71 covers
+both behaviours and the checkpoint round trip.
+
+Honest reading of the numbers: held-out bpb at 8.09 GB (2.797) is *not* better
+than at 100 MB (2.620) or 200 MB (2.655), and it should not be -- the corpus is a
+rotation expansion of the same ~4 MB of source text, so bytes 4-8 billion add no
+new information, only repetition. What the 8 GB run establishes is the mechanical
+result the question asked for: the real trainer runs for 8.09 GB at 721 MB/min,
+leaves a 640 MB artifact, and that artifact generates and scores when reloaded.
+"More corpus" is not the lever for quality here; a corpus with new content, and a
+larger next-byte table (the 2^18 row measurement: 2.25 bpb at 200 MB, 8 % better
+but 4x the memory and above the VM's 256 MiB allocation limit), are.

@@ -1195,12 +1195,29 @@ fn np_consolidate(st: *f64,ids: *f64,sig: *f64,gate: f64) {
     st[NP_LEARN_COUNT]=st[NP_LEARN_COUNT]+1.0
 }
 
+// Document entry point. Strict contract: a record whose eligible line arrives
+// when exemplar memory is full is refused with 0-2.0 and nothing is evicted.
 fn noema_pretrain_document(st: *f64,bytes: *u8,length: i64,reset: i64,macros: i64) -> f64 {
     if length<=0 { return 0.0 }
+    return noema_pretrain_document_impl(st,bytes,length,reset,macros,0)
+}
+
+// Same training, but an exemplar insertion that no longer fits is skipped
+// instead of refusing the record. The field update and the learned next-byte
+// statistics still see the record, so a run can keep learning over the whole
+// corpus after the exemplar allocation has been fixed. This is explicit in the
+// call -- never an implicit eviction -- so the caller stays responsible for
+// reporting how many records were trained after the exemplar memory filled.
+fn noema_pretrain_document_saturated(st: *f64,bytes: *u8,length: i64,reset: i64,macros: i64) -> f64 {
+    if length<=0 { return 0.0 }
+    return noema_pretrain_document_impl(st,bytes,length,reset,macros,1)
+}
+
+fn noema_pretrain_document_impl(st: *f64,bytes: *u8,length: i64,reset: i64,macros: i64,full_memory_ok: i64) -> f64 {
     // Never silently evict a learned exemplar when the current allocation is
     // full. The caller can grow the state with noema_pretrain_expand_memory
     // and retry this document; physical allocation is the only upper bound.
-    if st[NP_MEM_COUNT]>=np_mem_capacity(st) as f64 and np_memory_has_eligible_line(bytes,length)==1 { return 0.0-2.0 }
+    if full_memory_ok==0 and st[NP_MEM_COUNT]>=np_mem_capacity(st) as f64 and np_memory_has_eligible_line(bytes,length)==1 { return 0.0-2.0 }
     noema_pretrain_reset(st,reset)
     let scratch=@ptr_add(st as *u8,np_scratch_off(st)*8) as *f64
     let sig=scratch
