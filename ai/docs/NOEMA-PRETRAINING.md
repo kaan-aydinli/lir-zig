@@ -238,17 +238,57 @@ above the measurement, and exits 1 if a shape regresses past it. The gate is on
 microseconds per record, not MB/s, because MB/s follows record size while the
 kernel's per-byte cost does not. `ai/perf/README.md` documents every key.
 
+### 100 MB of real corpus, end to end (2026-12-10)
+
+`ai/perf/pretrain_100mb.lir` reads a plain-text corpus of any size, packs it
+into `.nbin` records on disk and trains every record through the real
+auto-macro trainer. Corpus for this run: 100,008,402 bytes of real prose and
+source assembled from this repository's own documentation, source and docs
+(7,378 distinct paragraphs, repeated to reach the size — a throughput
+measurement, not a quality one), framed into 10,835 `<veriayrimi>`-delimited
+records of ~9.2 kB. Three runs, 2-core sandbox, native backend:
+
+| | seconds | MB/s | MB/minute |
+|---|---:|---:|---:|
+| pack (read + frame 100 MB) | 0.45-0.60 | 167-222 | 10,000-13,200 |
+| train (10,835 records, macro mean 2.0) | 6.28-6.66 | **15.3** | **920** (median 924) |
+| end to end | 6.9-7.2 | 14.1 | 826-868 |
+
+Peak RSS **46 MB**, independent of corpus size (the corpus streams; only the
+current record and the model state are resident). The 100 MB corpus therefore
+trains in ~6.5 s per pass, i.e. **~924 MB per minute** of real training data.
+
+The same bytes at other framings, through the same kernels:
+
+| framing | records | MB/s | MB/minute |
+|---|---:|---:|---:|
+| `<veriayrimi>` topics, ~9.2 kB (default) | 10,835 | 15.3 | 920 |
+| merged, 64 KiB records | 1,529 | 89.5 | 5,400 |
+| merged, 1 MiB records | 96 | 971 | 55,000 |
+
+This is the mechanism behind the number: `noema_pretrain_document` runs the
+field update over the model's N cells once per record, so a record costs
+~600 us *regardless of how many bytes it carries*. At 9.2 kB per record that is
+15 MB/s; the same 600 us amortized over 1 MiB is ~1 GB/s. Record framing, not
+the kernels, sets small-record throughput — which is why the trainer's own
+framing (delimiter-delimited topics) is the honest default and why merging is
+offered as an explicit, documented knob rather than a silent change to what a
+record means.
+
 ### What 1 MB/s needs
 
 1 MB/s = 1 MB of trained corpus bytes per wall second. That is met with 9-1600x
 headroom depending on record granularity, so the remaining constraint is record
 size and model width, not the field update:
 
-- **Record size is the lever.** Same model, same work per byte: 8 KiB records
-  reach ~14 MB/s because per-record work (arena reset, selector, ETD table)
-  still dominates; 1 MiB records reach 1.6 GB/s. Packing a corpus into few
-  large records — what `noema_pretrain_pack_topics` and the `.nbin` trainer
-  already do — is the cheapest speedup and needs no code change.
+- **Record size is the lever.** Same model, same work per byte: ~9 kB records
+  reach 15 MB/s because per-record work (arena reset, selector, ETD table)
+  still dominates; merged 1 MiB records reach 971 MB/s. Note that the trainer's
+  default framing does *not* merge: `noema_pretrain_pack_topics` splits on
+  `<veriayrimi>` and one delimiter topic is one record, deliberately, because a
+  record is the unit of the reset and of the steering signal. Merging is a
+  documented knob (`pretrain_100mb.lir ... 1048576 1`), not a speedup the trainer
+  silently applies, and it changes what a record means.
 - **Model width costs per byte.** `n=512` is 3.4x slower per byte than `n=128`
   and `n=2048` another 3.4x, because the field update is `O(N)` per record.
   Above `n=512` the honest fix is fewer macro steps per record
