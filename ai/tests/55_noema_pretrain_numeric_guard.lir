@@ -1,3 +1,4 @@
+// max-steps: 6000000000
 // Numerical guard rejects non-finite trajectories and refuses to replace a
 // valid checkpoint with non-finite state.
 import "../src/noema_pretrain.lir"

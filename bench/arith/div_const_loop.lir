@@ -1,0 +1,48 @@
+// Division by a constant inside a hot loop, in a function that owns a stack
+// frame and has many live values.
+//
+// `x / 7` has no machine instruction: the backend turns it into a multiply by a
+// magic constant plus a shift. The multiplier is loop-invariant, so the right
+// place for it is the prologue, held in a callee-saved register, rather than a
+// `movabs` reloaded on every iteration.
+//
+// Parking is only affordable while the function's peak live-vreg count stays
+// under the register pool (10). This workload deliberately sits right at that
+// limit, so the multiplier is not parked and the loop does contain a `movabs`;
+// that is the intended, measured trade-off and not a bug. The regression this
+// guards against is the opposite one: a function that owns a frame must not
+// lose parking that it can afford, which is what the shrink-wrap/parking
+// interaction in ir_codegen used to do.
+//
+// Run with `bench/arith/compare.py`, which times it and prints ns per iteration.
+fn work(n: i64, seed: i64) -> i64 {
+    var a: i64 = seed
+    var b: i64 = 1
+    var c: i64 = 2
+    var d: i64 = 3
+    while a < n {
+        b = b + (a * 2654435761) / 7
+        c = c ^ (b + 1)
+        d = d + b
+        a = a + 1
+    }
+    printInt(d)
+    return b + c + d
+}
+
+fn main() -> i64 {
+    let n: i64 = 30000000
+    var t: i64 = 0
+    var k: i64 = 0
+    var r: i64 = 0
+    while k < 3 {
+        let t0 = @time_ns()
+        r = work(n, 5)
+        let t1 = @time_ns()
+        t = t + (t1 as i64 - t0 as i64)
+        k = k + 1
+    }
+    print("NS_PER_ITER=") printFloat(t as f64 / (3 * n) as f64) println("")
+    print("R=") printInt(r) println("")
+    return 0
+}

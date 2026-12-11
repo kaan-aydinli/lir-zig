@@ -763,6 +763,14 @@ fn cmdAst(args: []const []const u8) void {
     defer alloc.destroy(lexer);
     lexer.* = lex.Lexer.init(source_buf);
     lexer.tokenize();
+    if (lexer.overflowed) {
+        printErr("Error: token capacity exceeded (maximum ");
+        printErr(std.fmt.comptimePrint("{d}", .{lex.MAX_TOKENS}));
+        printErr(" tokens) in '");
+        printErr(file);
+        printErr("'\n");
+        sysExit(1);
+    }
 
     const ast = alloc.create(parser_mod.AST) catch {
         printErr("Error: out of memory\n");

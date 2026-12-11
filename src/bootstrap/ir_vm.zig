@@ -1382,7 +1382,11 @@ pub const VMState = struct {
                 var row: u16 = 24;
                 var col: u16 = 80;
                 if (comptime builtin.os.tag == .linux) {
-                    var w: std.os.linux.winsize = .{ .ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0 };
+                    // `winsize` stopped being pub in the 0.14 development line,
+                    // so the struct is declared locally: same four u16 fields in
+                    // the layout the TIOCGWINSZ ioctl writes.
+                    const Winsize = extern struct { ws_row: u16, ws_col: u16, ws_xpixel: u16, ws_ypixel: u16 };
+                    var w: Winsize = .{ .ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0 };
                     _ = std.os.linux.ioctl(0, 0x5413, @intFromPtr(&w));
                     row = w.ws_row;
                     col = w.ws_col;
