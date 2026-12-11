@@ -4847,22 +4847,21 @@ pub const IRCodegen = struct {
         }
         self.cur_canary_active = self.cur_frame_active and has_stack_addr_taken;
 
-        // Magic multipliers parked in callee-saved registers are materialised at
-        // the top of the function body, after the frame is set up. A shrink-
-        // wrapped entry jumps straight past the prologue on some paths, so the
-        // materialisation would be skipped: leave them unparked there and load
-        // each multiplier inline as usual.
-        if ((self.cur_frame_active or !has_calls) and self.cur_magic_count > 0) {
-            self.cur_magic_count = 0;
-            self.cur_extra_callee_count = 0;
-        }
-
         // Check whether function qualifies for shrink-wrapping:
         // B0 only inspects register-only params/constants, compares, and branches to an immediate-return leaf block.
         var shrink_ret_bi: u16 = 0xFFFF;
         var shrink_cont_bi: u16 = 0xFFFF;
         var can_shrink = !self.cur_frame_active and self.cur_callee_count > 0 and
             ir_fn.param_count > 0 and ir_fn.param_count <= 6 and ir_fn.block_count >= 3;
+        // A parked multiplier is materialised at the top of the function body,
+        // after the prologue has loaded it and (for a callee-saved register)
+        // after the prologue has saved that register. Shrink-wrapping exists to
+        // skip the prologue on the paths that return immediately, so the two
+        // cannot coexist: rather than give up the hoisted multiplier - which is
+        // what a framed or calling function with a constant division in a loop
+        // actually wants - give up the shrink wrap. The prologue it would have
+        // skipped is two moves and, at worst, one push.
+        if (self.cur_magic_count > 0) can_shrink = false;
 
         // The shrink state is strictly per function and MUST be cleared here,
         // unconditionally. The three emitters that act on it (emitFusedBranchTail,
