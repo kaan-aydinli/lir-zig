@@ -50,3 +50,49 @@ this stack.
   closes it; a stream may end with an open tail, which never enters `z`.
 - The horizon is a group of 16 windows, not a prefix of the whole stream, so a
   run allocates the same window state regardless of stream length.
+
+## Test map
+
+Every check below runs on all three backends (`native`, `vm`, `c`) and compares
+byte-identical stdout, so a kernel that drifts between backends fails on its
+first run:
+
+| test | what it pins down |
+|---|---|
+| `metron_v4_01` | L0 priors learn: `bpb 5.1160` vs a cold `5.2734` start |
+| `metron_v4_03` | the horizon scan, window carry and streaming split: all mismatch counters `0` |
+| `metron_v4_04` | patch/macro/deep segmentation on a real corpus (`patches=1037`) |
+| `metron_v4_05` | train/infer separation: every prior delta `0.000000000000` |
+| `metron_v4_06` | canonical reduction over the strip permutation (`reduce_channel3`) |
+| `metron_v4_07` | `E4M3` round-trip error bounds |
+| `metron_v4_08` | decoder parameter count and the Medusa low-rank branch |
+| `metron_v4_09` | `alpha_GN` scaling: the MJEPA gradient stays at `0.150` of the CE one |
+| `metron_v4_10` | the absolute MoD threshold and the `W_kv_bridge` gradient vs a redot and a central difference |
+| `metron_v4_11` | one end-to-end training step through all of L0–L5 (`bpb 134.34 -> 126.15`) |
+| `metron_v4_12` | hybrid FP8 gradient stability at `lr 1e-4`: cos-sim `0.9989` vs FP32 |
+| `metron_v4_13` | Turkish UTF-8 + source code + a raw binary block in one stream: no split sequence, no unbounded value, no leak |
+| `metron_v4_14` | throughput and peak memory of the front |
+| `66_pow2_chain_fold` | not the model: the `(x * 2^k) * 2^j` constant-fold regression |
+
+## Measured profile
+
+The numbers below are from `metron_v4_14` on the development host (2 cores,
+no GPU, `-O2`, native backend). They are reported by the test but filtered out
+of its `.expected` file, because machine speed is not an invariant.
+
+| metric | value |
+|---|---|
+| layer 0 (prior lookup + segmentation) | ~110 ms for 64 KiB → ~0.6 MB/s |
+| L1/L2 (embed + patch vectors) | ~0.56 s for 64 KiB → ~0.12 MB/s |
+| front total | ~0.67 s for 64 KiB → ~0.1 MB/s |
+| patches / second | ~25 000 |
+| static priors (L0 + L1/L2 tables) | 286 720 B |
+| stream buffers (one 64 KiB stream) | 35 311 616 B |
+| peak tracked | 186 966 744 B |
+| tracked bytes per input byte | 2 852.9 |
+| live after free | 0 |
+
+That is a **front-end** profile: the tensors are the full L1/L2 patch-vector
+matrices for every patch in the stream, which is why the tracked footprint is
+~2 850× the input at this size. It is not yet a pretraining throughput number
+for the whole stack — see the note in the session summary.

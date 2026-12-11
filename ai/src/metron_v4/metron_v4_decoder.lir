@@ -102,6 +102,62 @@ fn mt4_sl(p: Mt4Params, base: *f64, si: i64) -> *f64 {
 fn mt4_w(p: Mt4Params, si: i64) -> *f64 { return mt4_sl(p, p.w, si) }
 fn mt4_g(p: Mt4Params, si: i64) -> *f64 { return mt4_sl(p, p.g, si) }
 
+// ── The stack link ────────────────────────────────────────────────────────
+// Every module in this stack owns its parameters and its gradients privately,
+// because LIR does not let a struct type cross an import boundary. That is a
+// good default - it keeps the layers decoupled - but it leaves one question
+// open: who applies the update? The answer is a small C-ABI-shaped interface:
+// the owner hands the caller *views* of its buffers, and the caller applies one
+// update rule to every view.
+//
+//   view = { w: *f64, g: *f64, n: i64 }    one module's flat parameter buffer
+//
+// so a training step is "accumulate into each module's g, then apply every view
+// once", with no copying and no shared struct.
+struct MtParamView {
+    w: *f64
+    g: *f64
+    n: i64
+}
+
+fn mt4_view_params(p: Mt4Params) -> MtParamView {
+    return MtParamView { w: p.w, g: p.g, n: p.n_total }
+}
+
+/// Adam-style update applied in place to one view. `m` and `v` are the caller's
+/// moments, already sized to `view.n`; they are supplied rather than allocated
+/// so a hot loop never touches the heap. No global-norm clip here: the clip is
+/// the caller's, applied once across all views so the step is a property of the
+/// whole stack rather than of one layer.
+fn mt4_adam_apply(mut p: Mt4Params, m: *f64, v: *f64, lr: f64, b1: f64, b2: f64, step: i64) {
+    let n = p.n_total
+    let one_minus_b1 = 1.0 - b1
+    let one_minus_b2 = 1.0 - b2
+    // bias correction, computed once per call instead of per element
+    var bc1: f64 = 1.0
+    var bc2: f64 = 1.0
+    var kk = step
+    while kk > 0 {
+        bc1 = bc1 * b1
+        bc2 = bc2 * b2
+        kk = kk - 1
+    }
+    let corr1 = 1.0 / (1.0 - bc1)
+    let corr2 = 1.0 / (1.0 - bc2)
+    var i: i64 = 0
+    while i < n {
+        let g = p.g[i]
+        let mi = b1 * m[i] + one_minus_b1 * g
+        let vi = b2 * v[i] + one_minus_b2 * g * g
+        m[i] = mi
+        v[i] = vi
+        let mh = mi * corr1
+        let vh = vi * corr2
+        p.w[i] = p.w[i] - lr * mh / (@sqrt(vh) + 0.00000001)
+        i = i + 1
+    }
+}
+
 fn mt4_init(mut p: Mt4Params, seed: i64) {
     let sz = mt4_sizes()
     var s = seed
@@ -456,6 +512,11 @@ struct Mt4Grad {
     datt: *f64 // T * D
     dh2: *f64 // T * D
     dcat: *f64 // DIN
+    // Gradient w.r.t. the decoder's input, i.e. w.r.t. the previous patch
+    // vector. Without this the decoder is a terminal: it computes dcat and
+    // drops it, and no gradient ever reaches Layer 1/2 or the backbone. This is
+    // the link that makes the stack end-to-end trainable.
+    dhprev: *f64 // T * D
 }
 
 fn mt4_grad_new(t: i64, dff: i64) -> Mt4Grad {
@@ -472,6 +533,7 @@ fn mt4_grad_new(t: i64, dff: i64) -> Mt4Grad {
         datt: @malloc(t * MT4_D * 8) as *f64,
         dh2: @malloc(t * MT4_D * 8) as *f64,
         dcat: @malloc(MT4_DIN * 8) as *f64,
+        dhprev: @malloc(t * MT4_D * 8) as *f64,
     }
 }
 
@@ -488,11 +550,12 @@ fn mt4_grad_free(g: Mt4Grad) {
     @free(g.datt as *u8)
     @free(g.dh2 as *u8)
     @free(g.dcat as *u8)
+    @free(g.dhprev as *u8)
 }
 
 fn mt4_grad_zero(mut g: Mt4Grad, t: i64, dff: i64) {
     var i: i64 = 0
-    while i < t * MT4_D { g.dh2[i] = 0.0 g.dein[i] = 0.0 g.dconv[i] = 0.0 g.dh1[i] = 0.0 g.dv[i] = 0.0 g.datt[i] = 0.0 i = i + 1 }
+    while i < t * MT4_D { g.dh2[i] = 0.0 g.dein[i] = 0.0 g.dconv[i] = 0.0 g.dh1[i] = 0.0 g.dv[i] = 0.0 g.datt[i] = 0.0 g.dhprev[i] = 0.0 i = i + 1 }
     i = 0
     while i < t * dff { g.dg1[i] = 0.0 g.du1[i] = 0.0 g.da1[i] = 0.0 i = i + 1 }
     i = 0
@@ -750,7 +813,11 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
             w.cat[MT4_D + c2] = (s as f64) / 272.0
             c2 = c2 + 1
         }
+        // dcat is per position here, not a sum over the batch: the decoder's
+        // input is `hprev[t]`, so its gradient has to come back per position.
         var i7: i64 = 0
+        while i7 < MT4_DIN { g.dcat[i7] = 0.0 i7 = i7 + 1 }
+        i7 = 0
         while i7 < MT4_DIN {
             let cv = w.cat[i7]
             var d13: i64 = 0
@@ -759,6 +826,13 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
                 g.dcat[i7] = g.dcat[i7] + win[i7 * MT4_D + d13] * g.dein[t * MT4_D + d13]
                 d13 = d13 + 1
             }
+            i7 = i7 + 1
+        }
+        // The first D entries of `cat` are the previous patch vector, so they are
+        // the gradient the decoder sends back up the stack.
+        i7 = 0
+        while i7 < MT4_D {
+            g.dhprev[t * MT4_D + i7] = g.dhprev[t * MT4_D + i7] + g.dcat[i7]
             i7 = i7 + 1
         }
         t = t + 1

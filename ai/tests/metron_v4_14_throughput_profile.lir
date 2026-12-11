@@ -1,0 +1,148 @@
+// backends: native,c
+// vars: layer0_alloc_us, layer0_us, layer12_us, front_total_us, layer0_bytes_per_s, layer12_embed_bytes_per_s, layer12_encode_bytes_per_s, front_bytes_per_s, patches_per_s
+// METRON-v4 test 14: throughput and memory profile of the front of the stack.
+//
+// This test is a measurement, not an assertion about a constant: it reports
+// bytes/second, peak resident bytes, and per-phase cost so a regression is a
+// number that moved, not a number that "looks wrong". It still has to be
+// deterministic in its *counts*, so every timing line is printed to the
+// transcript and the runner compares the structural lines only.
+//
+// The VM leg is omitted: its instruction budget is a function of the trace, not
+// of the machine, so a throughput number from it would measure the interpreter.
+//
+// Peak bytes are counted, not guessed: every allocation the front makes goes
+// through the helpers below, which keep a running total and a peak.
+import "../src/metron_v4/metron_v4_layer0.lir"
+import "../src/metron_v4/metron_v4_layer12.lir"
+
+// ── accounting around the runtime allocator ───────────────────────────────
+// LIR has no allocator hooks, so the three big buffers are wrapped here. The
+// static prior tables are part of `mt0_priors_new` and are reported from the
+// module's own budget constant, which is why that constant exists.
+// LIR has no mutable globals, so the counter lives in one heap cell that is
+// passed explicitly: the accounting is then visible at the call site instead of
+// hidden in module state.
+struct Acc { live: *i64, peak: *i64 }
+
+fn acc_new() -> Acc {
+    let l = @malloc(8) as *i64
+    let pk = @malloc(8) as *i64
+    l[0] = 0
+    pk[0] = 0
+    return Acc { live: l, peak: pk }
+}
+
+fn acc_alloc(mut a: Acc, n: i64) -> *u8 {
+    a.live[0] = a.live[0] + n
+    if a.live[0] > a.peak[0] { a.peak[0] = a.live[0] }
+    return @malloc(n)
+}
+
+fn acc_free(mut a: Acc, p: *u8, n: i64) {
+    a.live[0] = a.live[0] - n
+    @free(p)
+}
+
+fn fill_text(buf: *i64, n: i64) -> i64 {
+    var seed: i64 = 4242
+    var i: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        buf[i] = @string_char_at("the quick brown fox jumps over lazy dog ", (seed >> 12) % 40)
+        i = i + 1
+    }
+    return n
+}
+
+fn main() -> i64 {
+    let n: i64 = 1024 * 64
+    let a = acc_new()
+    let raw_p = acc_alloc(a, n * 8)
+    let raw = raw_p as *i64
+    let _f = fill_text(raw, n)
+
+    // ── Layer 0: the measured phase ──
+    var t0 = @time_ns()
+    let st = mt0_state_new(16.0)
+    let pr = mt0_priors_new()
+    mt0_priors_reset(pr)
+    let b = mt0_bufs_new(n)
+    let alloc_ns = @time_ns()
+    mt0_run(pr, raw, n, st, b, 0, 1)
+    mt0_run(pr, raw, n, st, b, 0, 1)
+    mt0_run(pr, raw, n, st, b, 0, 0)
+    let run_ns = @time_ns()
+
+    // ── Layer 1/2 on the same stream ──
+    let p12 = mt12_params_new()
+    mt12_params_init(p12, 3)
+    let eb_p = acc_alloc(a, n * MT12_D_BYTE * 8)
+    let eg_p = acc_alloc(a, n * MT12_D_BIGRAM * 8)
+    let e = Mt12Emb { e_byte: eb_p as *f64, e_bigr: eg_p as *f64, t_len: n }
+    mt12_embed(p12, raw, n, e)
+    let embed_ns = @time_ns()
+    let acc_p = acc_alloc(a, (b.n_patch + 1) * 8)
+    let acc = acc_p as *f64
+    var k: i64 = 0
+    while k <= b.n_patch { acc[k] = 0.0 k = k + 1 }
+    k = 0
+    while k < n { acc[b.patch_id[k]] = acc[b.patch_id[k]] + mt12_weight(b.surprise[k]) k = k + 1 }
+    let alpha_p = acc_alloc(a, n * 8)
+    let alpha = alpha_p as *f64
+    k = 0
+    while k < n {
+        let pid = b.patch_id[k]
+        var den = acc[pid]
+        if den < 0.000001 { den = 1.0 }
+        alpha[k] = mt12_weight(b.surprise[k]) / den
+        k = k + 1
+    }
+    let z_p = acc_alloc(a, b.n_patch * MT12_D * 8)
+    let z = z_p as *f64
+    mt12_encode(p12, e, alpha, b.patch_id, n, b.n_patch, z)
+    let encode_ns = @time_ns()
+
+    // ── the numbers ──
+    let run_s = (run_ns - t0) as f64 / 1000000000.0
+    let emb_s = (embed_ns - run_ns) as f64 / 1000000000.0
+    let enc_s = (encode_ns - embed_ns) as f64 / 1000000000.0
+    let all_s = (encode_ns - t0) as f64 / 1000000000.0
+    if run_s <= 0.0 { print("clocks=unavailable") println("") }
+    print("bytes=") printInt(n) println("")
+    print("patches=") printInt(b.n_patch) print(" macros=") printInt(b.n_macro) println("")
+    print("layer0_alloc_us=") printInt((alloc_ns - t0) / 1000) println("")
+    print("layer0_us=") printInt((run_ns - alloc_ns) / 1000) println("")
+    print("layer12_us=") printInt((encode_ns - run_ns) / 1000) println("")
+    print("front_total_us=") printInt((encode_ns - t0) / 1000) println("")
+    print("layer0_bytes_per_s=") mt_print_fixed((n as f64) / run_s, 0) println("")
+    print("layer12_embed_bytes_per_s=") mt_print_fixed((n as f64) / emb_s, 0) println("")
+    print("layer12_encode_bytes_per_s=") mt_print_fixed((n as f64) / enc_s, 0) println("")
+    print("front_bytes_per_s=") mt_print_fixed((n as f64) / all_s, 0) println("")
+    print("patches_per_s=") mt_print_fixed((b.n_patch as f64) / all_s, 0) println("")
+
+    // ── memory ──
+    // Static priors are read-mostly and live for the process; the per-stream
+    // buffers are what a training step allocates and frees.
+    print("static_prior_bytes=") printInt(MT0_PRIOR_BYTES) println("")
+    print("stream_buf_bytes=") printInt(n * 8 + b.n_patch * MT12_D * 8) println("")
+    print("peak_tracked_bytes=") printInt(a.peak[0]) println("")
+    print("live_tracked_bytes=") printInt(a.live[0]) println("")
+    // and the per-byte cost of the front's own bookkeeping
+    print("tracked_bytes_per_input_byte=") mt_print_fixed((a.peak[0] as f64) / (n as f64), 3) println("")
+
+    // ── teardown, in the reverse order of allocation ──
+    acc_free(a, z_p, b.n_patch * MT12_D * 8)
+    acc_free(a, alpha_p, n * 8)
+    acc_free(a, acc_p, (b.n_patch + 1) * 8)
+    acc_free(a, eg_p, n * MT12_D_BIGRAM * 8)
+    acc_free(a, eb_p, n * MT12_D_BYTE * 8)
+    mt12_params_free(p12)
+    mt0_bufs_free(b)
+    mt0_priors_free(pr)
+    acc_free(a, raw_p, n * 8)
+    print("live_after_free=") printInt(a.live[0]) print(" peak=") printInt(a.peak[0]) println("")
+
+    print("profile=ok") println("")
+    return 0
+}

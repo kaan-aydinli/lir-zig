@@ -109,6 +109,17 @@ def collect_jobs(tests):
         if head[0].startswith("// backends:"):
             backends = [x.strip() for x in head[0].split(":", 1)[1].split(",")]
 
+        # `// vars: key` — bu testin transkripti makineye bağlı değerler taşır
+        # (süre, hız, bayt/saniye). O satırlar `ANAHTAR=` biçiminde olduğu için
+        # `// vars:` listesindeki anahtarlarla eşleşen satırlar karşılaştırmadan
+        # önce atılır; test yine de çalışır ve kalan satırların birebir aynı
+        # olması gerekir. Ölçüm testleri böylece deterministik kalır: yapısal
+        # satırlar sabit, ölçüm satırları raporlanır ama pinlenmez.
+        vars_prefixes = []
+        for line in head:
+            if line.startswith("// vars:"):
+                vars_prefixes = [x.strip() for x in line.split(":", 1)[1].split(",")]
+
         # `// opt: -O1` — varsayılan optimizasyon seviyesini değiştirir.
         # `12_learn_batch` bunu kullanıyor: aynı kaynak `-O2`'de segfault
         # veriyor (bkz. ai/tests/O2_SEGFAULT.md), `-O0/-O1/-O3` doğru.
@@ -131,7 +142,7 @@ def collect_jobs(tests):
                 max_steps = line.split(":", 1)[1].strip()
 
         for b in backends:
-            jobs.append((name, t, expected, b, opt, max_steps))
+            jobs.append((name, t, expected, b, opt, max_steps, vars_prefixes))
     return jobs, skips
 
 
@@ -142,7 +153,7 @@ def run_job(job):
     hazır satırlar (ok/FAIL + FAIL detayları). Yan durum yok: exe adı
     (name, backend) çiftine göre benzersiz, işçiler çakışmaz.
     """
-    name, t, expected, b, opt, max_steps = job
+    name, t, expected, b, opt, max_steps, vars_prefixes = job
     run_args = [LIR, "run", t, "--backend=" + b]
     if max_steps is not None and b == "vm":
         run_args += ["--max-steps=" + max_steps]
@@ -161,6 +172,9 @@ def run_job(job):
                            f"       {bc.stderr[:300]}"]
         r = subprocess.run([exe], capture_output=True, text=True)
     got = [l for l in r.stdout.splitlines() if l.strip()]
+    if vars_prefixes:
+        got = [l for l in got
+               if not any(l.startswith(pfx) for pfx in vars_prefixes)]
     if got == expected:
         return True, [f"  ok   {name:<16} {b}"]
     lines = [f"  FAIL {name:<16} {b}",
@@ -190,7 +204,8 @@ def main():
     passed = failed = 0
     for name in skips:
         print(f"  ATLA {name} (beklenen dosya yok)")
-    for (_, _, _, b, _, _), (ok, lines) in zip(jobs, results):
+    for job, (ok, lines) in zip(jobs, results):
+        b = job[3]
         if ok:
             passed += 1
         else:

@@ -63,6 +63,7 @@ struct Mt3Params {
     w: *f64
     g: *f64
     off: *i64
+    n_total: i64
 }
 
 fn mt3_slice_sizes() -> *i64 {
@@ -85,7 +86,7 @@ fn mt3_params_new() -> Mt3Params {
     var i: i64 = 0
     while i < MT3_NSL { off[i] = total total = total + sz[i] i = i + 1 }
     @free(sz as *u8)
-    return Mt3Params { w: @malloc(total * 8) as *f64, g: @malloc(total * 8) as *f64, off: off }
+    return Mt3Params { w: @malloc(total * 8) as *f64, g: @malloc(total * 8) as *f64, off: off, n_total: total }
 }
 
 fn mt3_params_free(p: Mt3Params) {
@@ -138,6 +139,22 @@ fn mt3_zero_grad(mut p: Mt3Params) {
         i = i + 1
     }
     @free(sz as *u8)
+}
+
+// ── The stack link ────────────────────────────────────────────────────────
+// The backbone owns its parameters privately (a struct type cannot cross an
+// import boundary), so a training step needs a way to hand the caller its
+// buffers without a copy. A view is exactly that: the two pointers and the
+// length, which is enough for the caller to apply one update rule to every
+// module in the stack.
+struct Mt3ParamView {
+    w: *f64
+    g: *f64
+    n: i64
+}
+
+fn mt3_view_params(p: Mt3Params) -> Mt3ParamView {
+    return Mt3ParamView { w: p.w, g: p.g, n: p.n_total }
 }
 
 // ── FP8 boundary ──────────────────────────────────────────────────────────
@@ -718,7 +735,6 @@ fn mt3_delta_backward(x: *f64, st_hist: *f64, dout: *f64, dx: *f64, cfg: Mt3Delt
         if r > 0 {
             let sc = mt3_delta_scales(@ptr_add(x as *u8, r * d * 8) as *f64, d)
             let dec = sc[0]
-            let bet = sc[1]
             @free(sc as *u8)
             i = 0
             while i < d {
@@ -1061,6 +1077,37 @@ fn mt3_kv_bridge(x: *f64, wkv: *f64, kv_out: *f64) {
         kv_out[i] = kv_out[i] + acc
         i = i + 1
     }
+}
+
+/// Backward of the bridge: y = x W, W is (D x 2D), so
+///   dw[j, i] += x[j] * dy[i]      dx[j] += sum_i W[j, i] dy[i]
+/// The bridge is one of the two places MoD touches the graph (the other is the
+/// skipped middle layers), so its gradient is what makes "skip the block but
+/// keep the KV" a trainable decision rather than a hard route.
+fn mt3_kv_bridge_backward(x: *f64, dy: *f64, wkv: *f64, dx: *f64, dwkv: *f64) {
+    var i: i64 = 0
+    while i < 2 * MT3_DMODEL {
+        var d: f64 = dy[i]
+        var j: i64 = 0
+        while j < MT3_DMODEL {
+            dwkv[j * 2 * MT3_DMODEL + i] = dwkv[j * 2 * MT3_DMODEL + i] + x[j] * d
+            dx[j] = dx[j] + wkv[j * 2 * MT3_DMODEL + i] * d
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+/// MoD as the spec defines it: an *absolute* threshold on the macro's
+/// information density, not a router with its own parameters. `theta_abs` is in
+/// bits per byte, the same unit as the surprise plane, so the decision is
+/// comparable across corpora and no learned gate can drift.
+/// Returns 1 when the macro block should run through the middle layers.
+fn mt3_mod_abs_should_run(total_sur_q16: i64, n_bytes: i64, theta_abs: f64) -> i64 {
+    if n_bytes <= 0 { return 1 }
+    let density = (total_sur_q16 as f64) / 65536.0 / (n_bytes as f64)
+    if density >= theta_abs { return 1 }
+    return 0
 }
 
 // ══════════════════════════════════════════════════════════════════════════

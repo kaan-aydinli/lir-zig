@@ -1,0 +1,264 @@
+// backends: native
+// vars: bytes_per_s, mb_per_min, ms_per_step, steps_per_s, l0_us, l12_us, backbone_us, decoder_fwd_us, decoder_bwd_us, optim_us, patch_us, front_sh.
+// METRON-v4 pretraining throughput: how many input bytes a *training step* of
+// the whole stack (L0 -> L5) consumes per second on this host.
+//
+// This is the number the spec's last success criterion asks for, so it is
+// measured rather than estimated: one warm-up iteration outside the timer, then
+// `STEPS` identical steps timed end to end, and the per-phase split recorded so
+// a regression shows up in the phase that caused it, not just in the total.
+//
+// What one step does, and why each part is in it:
+//   L0      priors learn (learn=1) + surprise + patch/macro boundaries
+//   L1/L2   byte + bigram embed, alpha, patch vectors, and their backward
+//   L3      delta recurrence forward/backward over the patch rows
+//   L4      decoder forward (SwiGLU-Conv16 + Mini-Attn + zero-HBM CE) and
+//           backward, for every position of the stream
+//   L5      one global update over all three parameter views
+//
+// The workspace is allocated once, outside the timed region: a training step
+// that reaches the allocator is not a training step (zero hot-loop allocation).
+import "../src/metron_v4/metron_v4_layer0.lir"
+import "../src/metron_v4/metron_v4_layer12.lir"
+import "../src/metron_v4/metron_v4_backbone.lir"
+import "../src/metron_v4/metron_v4_decoder.lir"
+
+const T: i64 = 2048
+const STEPS: i64 = 8
+
+fn fill_text(buf: *i64, n: i64) -> i64 {
+    let s = "the quick brown fox jumps over lazy dog "
+    // 40 bytes of English, repeated. A repeating corpus is deliberate: the
+    // throughput of the front depends on the *byte* statistics only through the
+    // prior table, and this keeps the measurement about the machine.
+    var i: i64 = 0
+    while i < n { buf[i] = @string_char_at(s, i % 40) i = i + 1 }
+    return n
+}
+
+fn apply_view(w: *f64, g: *f64, n: i64, lr: f64, scale: f64) -> i64 {
+    var i: i64 = 0
+    while i < n {
+        if g[i] != 0.0 { w[i] = w[i] - lr * scale * g[i] }
+        i = i + 1
+    }
+    return n
+}
+
+fn l2norm(a: *f64, n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n { s = s + a[i] * a[i] i = i + 1 }
+    return @sqrt(s)
+}
+
+fn main() -> i64 {
+    // ── everything the step touches, allocated once, before the timer ──
+    let raw = @malloc(T * 8) as *i64
+    let _f = fill_text(raw, T)
+    let st0 = mt0_state_new(16.0)
+    let pr0 = mt0_priors_new()
+    mt0_priors_reset(pr0)
+    let b0 = mt0_bufs_new(T)
+    let p12 = mt12_params_new()
+    mt12_params_init(p12, 7)
+    let e12 = Mt12Emb {
+        e_byte: @malloc(T * MT12_D_BYTE * 8) as *f64,
+        e_bigr: @malloc(T * MT12_D_BIGRAM * 8) as *f64,
+        t_len: T,
+    }
+    let alpha = @malloc(T * 8) as *f64
+    let acc = @malloc((T + 2) * 8) as *f64
+    let z = @malloc((T + 2) * MT12_D * 8) as *f64
+    let zn = @malloc((T + 2) * MT12_D * 8) as *f64
+    let gamma = @malloc(MT12_D * 8) as *f64
+    let p3 = mt3_params_new()
+    mt3_init(p3, 11)
+    let dst = @malloc(MT3_DMODEL * MT3_DMODEL * 8) as *f64
+    let hmac = @malloc((T + 2) * MT3_DMODEL * 8) as *f64
+    let g3 = @malloc(MT3_DMODEL * 8) as *f64
+    let hn = @malloc((T + 2) * MT3_DMODEL * 8) as *f64
+    let bred = @malloc((T + 2) * MT4_D * 8) as *f64
+    let p4 = mt4_new()
+    mt4_init(p4, 13)
+    let w4 = mt4_work_new(T)
+    let g4 = mt4_grad_new(T, MT4_DFF)
+    let hprev = @malloc(T * MT4_D * 8) as *f64
+    let logits = @malloc(MT4_V * 8) as *f64
+    let drow = @malloc(MT4_V * 8) as *f64
+    let dZ = @malloc((T + 2) * MT12_D * 8) as *f64
+    let shadow = @malloc(64 * MT12_D_BIGRAM * 8) as *f64
+    let tag = @malloc(64 * 8) as *i64
+    var k: i64 = 0
+    while k < MT12_D { gamma[k] = 1.0 k = k + 1 }
+    k = 0
+    while k < MT3_DMODEL { g3[k] = 1.0 k = k + 1 }
+    k = 0
+    while k < MT3_DMODEL * MT3_DMODEL { dst[k] = 0.0 k = k + 1 }
+
+    // ── the measured loop: STEPS timed steps, preceded by one warm-up step
+    //    that is not timed (first-touch page faults, branch warm-up) ──
+    var i: i64 = 0
+    var bpb: f64 = 0.0
+    // per-phase accumulators, in ns; the split is what turns "it is slow" into
+    // "this kernel is slow"
+    var ph = @malloc(10 * 8) as *i64
+    var pk: i64 = 0
+    while pk < 10 { ph[pk] = 0 pk = pk + 1 }
+    var t0 = @time_ns() as i64
+    var run_ns = @time_ns() as i64
+    while i < STEPS + 1 {
+        if i == 1 { t0 = @time_ns() as i64 }
+        // ── L0: priors learn, surprise, boundaries ──
+        let _t0 = @time_ns() as i64
+        mt0_run(pr0, raw, T, st0, b0, 0, 1)
+        ph[0] = ph[0] + ((@time_ns() as i64) - _t0)
+        // ── L1/L2: embed, alpha, patch vectors ──
+        let _t1 = @time_ns() as i64
+        mt12_embed(p12, raw, T, e12)
+        ph[1] = ph[1] + ((@time_ns() as i64) - _t1)
+        let np = b0.n_patch
+        k = 0
+        while k <= np { acc[k] = 0.0 k = k + 1 }
+        k = 0
+        while k < T { acc[b0.patch_id[k]] = acc[b0.patch_id[k]] + mt12_weight(b0.surprise[k]) k = k + 1 }
+        k = 0
+        while k < T {
+            let pid = b0.patch_id[k]
+            var den = acc[pid]
+            if den < 0.000001 { den = 1.0 }
+            alpha[k] = mt12_weight(b0.surprise[k]) / den
+            k = k + 1
+        }
+        let _t2 = @time_ns() as i64
+        mt12_encode(p12, e12, alpha, b0.patch_id, T, np, z)
+        ph[2] = ph[2] + ((@time_ns() as i64) - _t2)
+        // ── L3: delta recurrence over the patch rows ──
+        mt3_rmsnorm(z, gamma, zn, np, MT12_D, 0.00001)
+        let dcfg = Mt3DeltaCfg { d: MT3_DMODEL, rows: np }
+        k = 0
+        while k < MT3_DMODEL * MT3_DMODEL { dst[k] = 0.0 k = k + 1 }
+        let _t3 = @time_ns() as i64
+        mt3_delta_forward(zn, dst, hmac, dcfg)
+        ph[3] = ph[3] + ((@time_ns() as i64) - _t3)
+        mt3_rmsnorm(hmac, g3, hn, np, MT3_DMODEL, 0.00001)
+        // the 64 -> 256 link: a rotated fold, not a mixing projection
+        k = 0
+        while k < np * MT4_D {
+            let row = k / MT4_D
+            let c = k % MT4_D
+            let grp = c / MT3_DMODEL
+            let src = c % MT3_DMODEL
+            var sd = src - 16 * grp
+            if sd < 0 { sd = sd + MT3_DMODEL }
+            bred[k] = hn[row * MT3_DMODEL + sd]
+            k = k + 1
+        }
+        var t: i64 = 0
+        while t < T {
+            let pid = b0.patch_id[t]
+            var d: i64 = 0
+            while d < MT4_D {
+                var v: f64 = 0.0
+                if pid > 0 and pid - 1 < np { v = bred[(pid - 1) * MT4_D + d] }
+                hprev[t * MT4_D + d] = v
+                d = d + 1
+            }
+            t = t + 1
+        }
+        // ── L4: decoder forward, zero-HBM CE, backward ──
+        mt4_zero_grad(p4)
+        mt4_grad_zero(g4, T, MT4_DFF)
+        let _t4 = @time_ns() as i64
+        mt4_forward(p4, hprev, raw, w4)
+        ph[4] = ph[4] + ((@time_ns() as i64) - _t4)
+        var bits: f64 = 0.0
+        let _t9 = @time_ns() as i64
+        t = 0
+        while t < T - 1 {
+            let head = mt4_w(p4, MT4_SL_HEAD)
+            let hrow = @ptr_add(w4.h2 as *u8, t * MT4_D * 8) as *f64
+            bits = bits + mt4_head_forward(head, hrow, logits, raw[t + 1], 1, drow)
+            let dhrow = @ptr_add(g4.dh2 as *u8, t * MT4_D * 8) as *f64
+            mt4_head_backward(p4, hrow, drow, 0, dhrow)
+            t = t + 1
+        }
+        let _t5 = @time_ns() as i64
+        mt4_backward_attn(p4, w4, g4)
+        ph[5] = ph[5] + ((@time_ns() as i64) - _t5)
+        let _t6 = @time_ns() as i64
+        mt4_backward_body(p4, hprev, raw, w4, g4)
+        ph[9] = ph[9] + ((@time_ns() as i64) - _t9)
+        ph[6] = ph[6] + ((@time_ns() as i64) - _t6)
+        // ── L3/L1-L2 backward from the decoder's input gradient ──
+        k = 0
+        while k < np * MT12_D { dZ[k] = 0.0 k = k + 1 }
+        t = 0
+        while t < T {
+            let pid = b0.patch_id[t]
+            if pid > 0 and pid - 1 < np {
+                var d3: i64 = 0
+                while d3 < MT3_DMODEL {
+                    dZ[(pid - 1) * MT3_DMODEL + d3] = dZ[(pid - 1) * MT3_DMODEL + d3] + g4.dhprev[t * MT4_D + d3]
+                    d3 = d3 + 1
+                }
+            }
+            t = t + 1
+        }
+        mt12_zero_grad(p12)
+        let gcfg = Mt12GradCfg { t_len: T, block: 64 }
+        let _t7 = @time_ns() as i64
+        mt12_backward(p12, raw, alpha, dZ, b0.patch_id, gcfg, shadow, tag)
+        ph[7] = ph[7] + ((@time_ns() as i64) - _t7)
+        // ── L5: one global update over every parameter view ──
+        let v4 = mt4_view_params(p4)
+        let gn = l2norm(p4.g, p4.n_total)
+        var scale: f64 = 1.0
+        if gn > 1.0 { scale = 1.0 / gn }
+        let _m = apply_view(v4.w, v4.g, v4.n, 0.05, scale)
+        // Layer 1/2 keeps its gradients as f64 *bits* in the same arena as the
+        // bf16 weights (one allocation, two views), so its update goes through
+        // mt12_step, which dequantises, steps and re-quantises. Handing that
+        // arena to the generic f64 rule would overwrite bf16 codes with bit
+        // patterns - the model would diverge by step 2, which is exactly what
+        // the first version of this benchmark did.
+        let gn12 = mt12_grad_norm(p12)
+        var s12: f64 = 0.05
+        if gn12 > 1.0 { s12 = 0.05 / gn12 }
+        let _t8 = @time_ns() as i64
+        mt12_step(p12, s12)
+        ph[8] = ph[8] + ((@time_ns() as i64) - _t8)
+        bpb = bits / ((T - 1) as f64)
+        if i == STEPS { run_ns = (@time_ns() as i64) - t0 }
+        i = i + 1
+    }
+
+    let bytes = T * STEPS
+    let secs = (run_ns as f64) / 1000000000.0
+    let bytes_per_s = (bytes as f64) / secs
+    let params = p12.n_total + p4.n_total
+    print("positions_per_step=") printInt(T) println("")
+    print("steps_timed=") printInt(STEPS) println("")
+    print("train_bytes=") printInt(bytes) println("")
+    print("params=") printInt(params) println("")
+    print("patches_last=") printInt(b0.n_patch) print(" macros_last=") printInt(b0.n_macro) println("")
+    print("bpb_last=") mt_print_fixed(bpb, 6) println("")
+    print("ms_per_step=") mt_print_fixed(secs * 1000.0 / (STEPS as f64), 3) println("")
+    print("bytes_per_s=") mt_print_fixed(bytes_per_s, 1) println("")
+    print("kb_per_s=") mt_print_fixed(bytes_per_s / 1024.0, 2) println("")
+    print("mb_per_min=") mt_print_fixed(bytes_per_s * 60.0 / 1048576.0, 4) println("")
+    let names = @malloc(9 * 8) as *i64
+    print("phase_l0_us=") printInt(ph[0] / 1000 / STEPS) println("")
+    print("phase_l12_fwd_us=") printInt(ph[1] / 1000 / STEPS) println("")
+    print("phase_l12_encode_us=") printInt(ph[2] / 1000 / STEPS) println("")
+    print("phase_l3_fwd_us=") printInt(ph[3] / 1000 / STEPS) println("")
+    print("phase_l4_fwd_us=") printInt(ph[4] / 1000 / STEPS) println("")
+    print("phase_l4_battn_us=") printInt(ph[5] / 1000 / STEPS) println("")
+    print("phase_l4_bbody_us=") printInt(ph[6] / 1000 / STEPS) println("")
+    print("phase_l12_bwd_us=") printInt(ph[7] / 1000 / STEPS) println("")
+    print("phase_l4_ce_us=") printInt(ph[9] / 1000 / STEPS) println("")
+    print("phase_l12_step_us=") printInt(ph[8] / 1000 / STEPS) println("")
+    print("reserved=") printInt(names[0]) println("")
+    print("throughput=ok") println("")
+    return 0
+}

@@ -1,0 +1,11 @@
+bytes=65536
+patches=16986
+ macros=3788
+static_prior_bytes=286720
+stream_buf_bytes=35311616
+peak_tracked_bytes=186966744
+live_tracked_bytes=186966744
+tracked_bytes_per_input_byte=2852.886
+live_after_free=0
+ peak=186966744
+profile=ok

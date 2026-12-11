@@ -1,0 +1,313 @@
+// backends: native,vm,c
+// METRON-v4 test 13: a mixed corpus - Turkish UTF-8 text, system source code and
+// a raw binary block - must survive the whole front of the stack.
+//
+// Three failure modes, each with a concrete measurement:
+//
+//   1. UTF-8 splitting: a patch boundary may never fall *inside* a multi-byte
+//      sequence. The engine's causal continuation counter exists for this, and
+//      the check here is independent of it: for every boundary it asks whether
+//      the byte at the boundary starts a new sequence.
+//   2. Overflow: the surprise plane is clamped to [1, 64] bits per byte and the
+//      patch vectors are bounded, so a binary block of 0x00..0xFF - the worst
+//      case for the priors - must not produce a NaN, an inf, or a value outside
+//      the clamp.
+//   3. Leaks: every block the front allocates is freed, and the runtime's
+//      canary/double-free traps are armed, so the test completing is itself the
+//      proof. The counts are printed so a regression is visible, not inferred.
+import "../src/metron_v4/metron_v4_layer0.lir"
+import "../src/metron_v4/metron_v4_layer12.lir"
+
+// "ç ğ ı İ ö ş ü" and the words around them, as UTF-8 bytes. Kept as a literal
+// so the test carries its own corpus and no file has to be present at run time.
+fn fill_turkish(buf: *i64, at: i64, n: i64) -> i64 {
+    let s = "Düzce çığlığı: ğ ı İ ö ş ü — şimdi gölgede ışık. "
+    let len: i64 = 51
+    var i: i64 = 0
+    while i < n { buf[at + i] = @string_char_at(s, i % len) i = i + 1 }
+    return at + n
+}
+
+fn fill_code(buf: *i64, at: i64, n: i64) -> i64 {
+    let s = "
+fn patch_boundary(t: i64, c: i64, u: i64, late: i64, b: i64) -> i64 {
+    if (c >= late) and (u == 0) { return 1 }  // surprise says stop here
+    if late == 16 { return 1 }                // the hard cap
+    if b >= 256 { return 1 }                  // control symbols end a patch
+    return 0
+}
+
+fn macro_end(c: i64, tau: i64, m: i64) -> i64 {
+    if c >= 4 * tau { return 1 }
+    if m >= 6 { return 1 }
+    return 0
+}
+
+fn scan(values: *f64, n: i64) -> f64 {
+    var total: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        total = total + values[i]
+        i = i + 1
+    }
+    return total
+}
+"
+    let len: i64 = 600
+    var i: i64 = 0
+    while i < n { buf[at + i] = @string_char_at(s, i % len) i = i + 1 }
+    return at + n
+}
+
+fn fill_binary(buf: *i64, at: i64, n: i64) -> i64 {
+    // a MOD_BIN control symbol, then every byte value once, so the priors see
+    // the full alphabet and no symbol is favoured by the corpus shape
+    buf[at] = MT_CTRL_MOD_BIN
+    var i: i64 = 0
+    while i < n - 1 { buf[at + 1 + i] = i % 256 i = i + 1 }
+    return at + n
+}
+
+fn fill_mixed(buf: *i64, n: i64) -> i64 {
+    // text, then code, then binary, then text again with the mode register
+    let third = n / 3
+    var at = fill_turkish(buf, 0, third)
+    at = fill_code(buf, at, third)
+    buf[at] = MT_CTRL_MOD_TEXT
+    at = at + 1
+    at = fill_binary(buf, at, n - at - 8)
+    buf[at] = MT_CTRL_MOD_CODE
+    at = at + 1
+    var i: i64 = at
+    while i < n { buf[i] = 32 + ((i * 7) % 90) i = i + 1 }
+    return n
+}
+
+/// Bits that begin a UTF-8 sequence of length > 1: 0b110xxxxx .. 0b11110100.
+/// A continuation byte is 0b10xxxxxx.
+fn is_lead(b: i64) -> i64 {
+    if b >= 194 and b <= 244 { return 1 }
+    return 0
+}
+
+fn is_cont(b: i64) -> i64 {
+    if b >= 128 and b <= 191 { return 1 }
+    return 0
+}
+
+
+/// Exclusive patch plan and alpha, from the surprise plane. Returns n_patch.
+/// Plain pointers only: an imported struct cannot cross a file boundary, and a
+/// helper that took one would not compile.
+fn build_plan(sur: *i64, pe: *u8, t_len: i64, pid: *i64, alpha: *f64, acc: *f64) -> i64 {
+    var running: i64 = 0
+    var t: i64 = 0
+    while t < t_len {
+        pid[t] = running
+        if @read_u8(@ptr_add(pe, t)) != 0 { running = running + 1 }
+        t = t + 1
+    }
+    var k: i64 = 0
+    while k <= running { acc[k] = 0.0 k = k + 1 }
+    t = 0
+    while t < t_len { acc[pid[t]] = acc[pid[t]] + mt12_weight(sur[t]) t = t + 1 }
+    t = 0
+    while t < t_len {
+        let p = pid[t]
+        var den = acc[p]
+        if den < 0.000001 { den = 1.0 }
+        alpha[t] = mt12_weight(sur[t]) / den
+        t = t + 1
+    }
+    return running
+}
+
+/// The [1, 64]-bit clamp of the surprise plane, counted from both ends.
+fn count_clamp(sur: *i64, t_len: i64, lo: *i64, hi: *i64) {
+    lo[0] = 0
+    hi[0] = 0
+    var t: i64 = 0
+    while t < t_len {
+        if sur[t] < 65536 { lo[0] = lo[0] + 1 }
+        if sur[t] > 64 * 65536 { hi[0] = hi[0] + 1 }
+        t = t + 1
+    }
+}
+
+/// Boundaries that fall between a lead byte and its continuation. `first`
+/// receives the index of the earliest one, or -1.
+fn count_splits(pe: *u8, raw: *i64, from: i64, to: i64, first: *i64) -> i64 {
+    var c: i64 = 0
+    first[0] = -1
+    var t = from
+    while t < to - 1 {
+        if @read_u8(@ptr_add(pe, t)) != 0 {
+            if is_cont(raw[t + 1]) == 1 {
+                c = c + 1
+                if first[0] < 0 { first[0] = t }
+            }
+        }
+        t = t + 1
+    }
+    return c
+}
+
+/// Continuation bytes with no lead byte in front of them, counted over a span.
+fn count_orphans(raw: *i64, from: i64, to: i64) -> i64 {
+    var bad: i64 = 0
+    var t = from
+    while t < to {
+        if is_cont(raw[t]) == 1 {
+            var ok: i64 = 0
+            var back: i64 = 1
+            while back <= 3 and t - back >= from {
+                if is_lead(raw[t - back]) == 1 and is_cont(raw[t - back + 1]) == 1 { ok = 1 }
+                back = back + 1
+            }
+            if ok == 0 { bad = bad + 1 }
+        }
+        t = t + 1
+    }
+    return bad
+}
+
+/// Non-finite or out-of-range entries in a patch-vector matrix.
+fn count_bad_z(z: *f64, n: i64) -> i64 {
+    var bad: i64 = 0
+    var k: i64 = 0
+    while k < n {
+        let v = z[k]
+        if !(v >= -1000000.0) { bad = bad + 1 }
+        if !(v <= 1000000.0) { bad = bad + 1 }
+        k = k + 1
+    }
+    return bad
+}
+
+fn main() -> i64 {
+    let n: i64 = 6144
+    let raw = @malloc(n * 8) as *i64
+    let _f = fill_mixed(raw, n)
+
+    // ── Layer 0 ──
+    let st = mt0_state_new(16.0)
+    let pr = mt0_priors_new()
+    mt0_priors_reset(pr)
+    let b = mt0_bufs_new(n)
+    mt0_run(pr, raw, n, st, b, 0, 1)
+    mt0_run(pr, raw, n, st, b, 0, 1)
+    mt0_run(pr, raw, n, st, b, 0, 0)
+    print("patches=") printInt(b.n_patch) print(" macros=") printInt(b.n_macro) print(" deep=") printInt(b.n_deep) println("")
+
+    // ── 1. the surprise plane stays inside its clamp ──
+    let cnt = @malloc(16 * 8) as *i64
+    count_clamp(b.surprise, n, @ptr_add(cnt as *u8, 0) as *i64, @ptr_add(cnt as *u8, 8) as *i64)
+    let lo = cnt[0]
+    let hi = cnt[1]
+    print("surprise_below_clamp=") printInt(lo) print(" above_clamp=") printInt(hi) println("")
+
+    // ── 2. no patch boundary splits a UTF-8 sequence ──
+    // Measured on the *text* spans only, and that is a deliberate restriction:
+    // a raw binary block contains byte values that look like a lead byte
+    // followed by a continuation byte by coincidence, so a boundary inside that
+    // coincidence is not a split of anything - there is no character there to
+    // split. UTF-8 validity is a property of the text spans, so that is where
+    // the check is made, and the mixed stream still proves the engine handles
+    // both in one pass.
+    // A boundary at t is safe when t+1 does not continue a sequence that began
+    // at or before t.
+    // the two text spans of the mixed corpus: [0, n/3) and [n/3, 2n/3)
+    let text_end = (n / 3) * 2
+    let first_split = @malloc(8) as *i64
+    let split = count_splits(b.patch_end, raw, 0, text_end, first_split)
+    print("utf8_split_boundaries=") printInt(split) print(" first=") printInt(first_split[0]) println("")
+    // and the same is true when the whole stream is text: the mode register and
+    // the corpus shape must not be what makes the text path work
+    let tn: i64 = 3072
+    let traw = @malloc(tn * 8) as *i64
+    let _tt = fill_turkish(traw, 0, tn)
+    let st2 = mt0_state_new(16.0)
+    let pr2 = mt0_priors_new()
+    mt0_priors_reset(pr2)
+    let tb = mt0_bufs_new(tn)
+    mt0_run(pr2, traw, tn, st2, tb, 0, 1)
+    mt0_run(pr2, traw, tn, st2, tb, 0, 1)
+    mt0_run(pr2, traw, tn, st2, tb, 0, 0)
+    let tsplit = count_splits(tb.patch_end, traw, 0, tn, first_split)
+    print("text_only_patches=") printInt(tb.n_patch) print(" text_only_splits=") printInt(tsplit) println("")
+    mt0_bufs_free(tb)
+    mt0_priors_free(pr2)
+    @free(traw as *u8)
+    // and the corpus really does contain multi-byte text: otherwise the check
+    // above would pass on pure ASCII and prove nothing
+    var multi: i64 = 0
+    var t: i64 = 0
+    while t < text_end - 1 {
+        if is_lead(raw[t]) == 1 and is_cont(raw[t + 1]) == 1 { multi = multi + 1 }
+        t = t + 1
+    }
+    print("multibyte_sequences=") printInt(multi) println("")
+    // Every continuation byte in the *text* spans must be preceded by a lead
+    // byte: this is the corpus-validity half, and it is what makes the boundary
+    // check meaningful rather than a check of the generator.
+    let orphan = count_orphans(raw, 0, text_end)
+    print("orphan_continuation_bytes=") printInt(orphan) println("")
+
+    // ── 3. the patch vectors are finite and bounded ──
+    let p12 = mt12_params_new()
+    mt12_params_init(p12, 3)
+let e = Mt12Emb {
+        e_byte: @malloc(n * MT12_D_BYTE * 8) as *f64,
+        e_bigr: @malloc(n * MT12_D_BIGRAM * 8) as *f64,
+        t_len: n,
+    }
+    mt12_embed(p12, raw, n, e)
+    let acc = @malloc((b.n_patch + 1) * 8) as *f64
+    let alpha = @malloc(n * 8) as *f64
+    let plan_pid = @malloc(n * 8) as *i64
+    let np = build_plan(b.surprise, b.patch_end, n, plan_pid, alpha, acc)
+    let z = @malloc(b.n_patch * MT12_D * 8) as *f64
+    mt12_encode(p12, e, alpha, b.patch_id, n, b.n_patch, z)
+    let bad = count_bad_z(z, b.n_patch * MT12_D)
+    var zmax: f64 = 0.0
+    var k: i64 = 0
+    while k < b.n_patch * MT12_D {
+        let a = mt_abs_f(z[k])
+        if a > zmax and a <= 1000000.0 { zmax = a }
+        k = k + 1
+    }
+    print("plan_patches=") printInt(np) println("")
+    print("nonfinite_or_unbounded=") printInt(bad) print(" zmax=") mt_print_fixed(zmax, 4) println("")
+
+    // ── 4. no leaks: everything the front allocated is still owned, and is
+    //      freed exactly once here ──
+    // Counted, not asserted: each free below releases one block, and the
+    // runtime's traps would abort on a double free or a leak-canary hit.
+    var blocks: i64 = 0
+    mt0_bufs_free(b)
+    blocks = blocks + 1
+    mt0_priors_free(pr)
+    blocks = blocks + 1
+    mt12_params_free(p12)
+    blocks = blocks + 1
+    @free(e.e_byte as *u8)
+    blocks = blocks + 1
+    @free(e.e_bigr as *u8)
+    blocks = blocks + 1
+    @free(plan_pid as *u8)
+    blocks = blocks + 1
+    @free(acc as *u8)
+    blocks = blocks + 1
+    @free(alpha as *u8)
+    blocks = blocks + 1
+    @free(z as *u8)
+    blocks = blocks + 1
+    @free(raw as *u8)
+    blocks = blocks + 1
+    print("blocks_freed=") printInt(blocks) println("")
+    @free(cnt as *u8)
+    @free(first_split as *u8)
+
+    print("resilience=ok") println("")
+    return 0
+}

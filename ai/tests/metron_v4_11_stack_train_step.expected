@@ -1,0 +1,29 @@
+patches=24
+ macros=6
+
+bpb_step0=134.339689
+decoder_dhprev_nonzero=24320
+/24576
+
+decoder_dhprev_empty_rows=1
+
+backbone_dZ_nonzero=1472
+
+backbone_params=61504
+ grad_before=0
+
+l12_grad_nonzero=5696
+/2232576
+
+views=3
+ sizes=2232576
+,61504
+,632064
+
+decoder_moved=388864
+/632064
+
+bpb_first=134.339689 bpb_after=126.151667
+loss_fell=1
+
+train_step=ok

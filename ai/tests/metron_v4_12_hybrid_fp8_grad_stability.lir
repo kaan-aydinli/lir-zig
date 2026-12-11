@@ -1,0 +1,178 @@
+// backends: native,vm,c
+// max-steps: 40000000000
+// METRON-v4 test 11: hybrid FP8 (E4M3 forward / E5M2 backward) gradient
+// stability, and the whole stack training at a small learning rate.
+//
+// The FP8 path is only worth having if it does not lose the gradient. Two
+// measurements, both of them comparisons rather than assertions about a constant:
+//
+//   1. precision: E4M3 for the forward operands and E5M2 for the backward
+//      gradient reproduce the f64 reference direction with a cosine similarity
+//      well above 0.995;
+//   2. trainability: three real decoder steps at lr in [1e-5, 1e-4] move the
+//      parameters and lower the loss. A quantiser that flushed small gradients
+//      to zero would show up as a step that changes nothing.
+import "../src/metron_v4/metron_v4_math.lir"
+import "../src/metron_v4/metron_v4_backbone.lir"
+import "../src/metron_v4/metron_v4_decoder.lir"
+
+fn cos_sim(a: *f64, b: *f64, n: i64) -> f64 {
+    var ab: f64 = 0.0
+    var aa: f64 = 0.0
+    var bb: f64 = 0.0
+    var i: i64 = 0
+    while i < n { ab = ab + a[i] * b[i] aa = aa + a[i] * a[i] bb = bb + b[i] * b[i] i = i + 1 }
+    let d = @sqrt(aa) * @sqrt(bb)
+    if d < 0.000000000001 { return 0.0 }
+    return ab / d
+}
+
+fn fill(x: *f64, n: i64, seed0: i64) -> i64 {
+    var seed = seed0
+    var i: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        x[i] = ((seed >> 12) % 2001) as f64 * 0.0005 - 0.5
+        i = i + 1
+    }
+    return n
+}
+
+fn fill_text(buf: *i64, n: i64) -> i64 {
+    // `(seed >> 12) % 41` can be 41..? no: the string is 41 characters, so the
+    // index has to stay in [0, 40]. % 40 keeps it a valid byte and never reads
+    // past the literal - a mistake here is a one-byte overread, not a warning.
+    var seed: i64 = 999
+    var i: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        buf[i] = @string_char_at("the quick brown fox jumps over lazy dog ", (seed >> 12) % 40)
+        i = i + 1
+    }
+    return n
+}
+
+fn main() -> i64 {
+    // ── 1. the quantised direction against the f64 one ──
+    let k: i64 = 64
+    let n: i64 = 64
+    let m: i64 = 4
+    let x = @malloc(m * k * 8) as *f64
+    let w = @malloc(k * n * 8) as *f64
+    let _f = fill(x, m * k, 5)
+    let _g = fill(w, k * n, 6)
+    let cfg = Mt3LinCfg { m: m, k: k, n: n, fwht: 0, fp8: 0 }
+    let wq = mt3_fp8_work_new(m * k, n)
+    let yref = @malloc(m * n * 8) as *f64
+    let yq = @malloc(m * n * 8) as *f64
+    mt3_linear(x, w, yref, cfg)
+    let cfgq = Mt3LinCfg { m: m, k: k, n: n, fwht: 1, fp8: 1 }
+    mt3_linear_fp8(x, w, yq, cfgq, wq)
+    print("e4m3_forward_cos=") mt_print_fixed(cos_sim(yref, yq, m * n), 6) println("")
+    var num: f64 = 0.0
+    var den: f64 = 0.0
+    var i: i64 = 0
+    while i < m * n {
+        let d = yref[i] - yq[i]
+        num = num + d * d
+        den = den + yref[i] * yref[i]
+        i = i + 1
+    }
+    print("e4m3_forward_rel_err=") mt_print_fixed(@sqrt(num) / @sqrt(den), 6) println("")
+
+    // E5M2 backward: the gradient of the same matmul, quantised to 2 mantissa
+    // bits, must still point the same way as the exact one.
+    let dy = @malloc(m * n * 8) as *f64
+    let _h = fill(dy, m * n, 7)
+    let dxref = @malloc(m * k * 8) as *f64
+    let dxref0 = @malloc(k * n * 8) as *f64
+    i = 0
+    while i < m * k { dxref[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < k * n { dxref0[i] = 0.0 i = i + 1 }
+    mt3_linear_backward(dy, x, w, dxref, dxref0, cfg)
+    // the quantiser used for the backward is the same block-scaled one, in E5M2
+    let q = mt3_quant_new(m * n, k * n)
+    let sc = @malloc(16) as *u8
+    let dyq = @malloc(m * n * 8) as *f64
+    mt3_backward_fp8(dy, m * n, q, dyq, sc)
+    print("e5m2_backward_cos=") mt_print_fixed(cos_sim(dy, dyq, m * n), 6) println("")
+    let dxq = @malloc(m * k * 8) as *f64
+    i = 0
+    while i < m * k { dxq[i] = 0.0 i = i + 1 }
+    mt3_linear_backward(dyq, x, w, dxq, dxref0, cfg)
+    print("e5m2_dx_cos=") mt_print_fixed(cos_sim(dxref, dxq, m * k), 6) println("")
+    mt3_quant_free(q)
+    mt3_fp8_work_free(wq)
+
+    // ── 2. the full stack trains at 1e-4 without collapsing ──
+    let T: i64 = 64
+    let raw = @malloc(T * 8) as *i64
+    let _ft = fill_text(raw, T)
+    let p = mt4_new()
+    mt4_init(p, 17)
+    let w4 = mt4_work_new(T)
+    let g4 = mt4_grad_new(T, MT4_DFF)
+    let hprev = @malloc(T * MT4_D * 8) as *f64
+    i = 0
+    while i < T * MT4_D { hprev[i] = ((i % 11) as f64) * 0.01 i = i + 1 }
+    let logits = @malloc(MT4_V * 8) as *f64
+    let drow = @malloc(MT4_V * 8) as *f64
+    var bpb0: f64 = 0.0
+    var bpb_last: f64 = 0.0
+    var step: i64 = 0
+    var moved: i64 = 0
+    let w0 = @malloc(p.n_total * 8) as *f64
+    while step < 3 {
+        mt4_zero_grad(p)
+        mt4_grad_zero(g4, T, MT4_DFF)
+        mt4_forward(p, hprev, raw, w4)
+        var bits: f64 = 0.0
+        var t: i64 = 0
+        while t < T - 1 {
+            let head = mt4_w(p, MT4_SL_HEAD)
+            let hrow = @ptr_add(w4.h2 as *u8, t * MT4_D * 8) as *f64
+            bits = bits + mt4_head_forward(head, hrow, logits, raw[t + 1], 1, drow)
+            let dhrow = @ptr_add(g4.dh2 as *u8, t * MT4_D * 8) as *f64
+            mt4_head_backward(p, hrow, drow, 0, dhrow)
+            t = t + 1
+        }
+        mt4_backward_attn(p, w4, g4)
+        mt4_backward_body(p, hprev, raw, w4, g4)
+        let bpb = bits / ((T - 1) as f64)
+        if step == 0 {
+            bpb0 = bpb
+            i = 0
+            while i < p.n_total { w0[i] = p.w[i] i = i + 1 }
+        }
+        bpb_last = bpb
+        // small learning rate, applied directly: this is the regime where a
+        // lossy quantiser would stall
+        // The parameter buffers are the model; mutating them through their own
+        // views is the same update the integration test applies, and it keeps
+        // the decoder's private struct out of this file.
+        let mut v = mt4_view_params(p)
+        i = 0
+        while i < v.n {
+            let gv = v.g[i]
+            if gv != 0.0 { v.w[i] = v.w[i] - 0.0001 * gv }
+            i = i + 1
+        }
+        step = step + 1
+    }
+    i = 0
+    while i < p.n_total { if w0[i] != p.w[i] { moved = moved + 1 } i = i + 1 }
+    print("lr1e-4_moved=") printInt(moved) print("/") printInt(p.n_total) println("")
+    print("bpb_lr1e-4_first=") mt_print_fixed(bpb0, 6) print(" last=") mt_print_fixed(bpb_last, 6) println("")
+    print("lr1e-4_fell=") printInt(if bpb_last < bpb0 { 1 } else { 0 }) println("")
+
+    // the gradient must not have collapsed to zero: a non-zero norm after the
+    // last step is what "no collapse" means in numbers
+    var ss: f64 = 0.0
+    i = 0
+    while i < p.n_total { ss = ss + p.g[i] * p.g[i] i = i + 1 }
+    print("grad_norm_after=") mt_print_fixed(@sqrt(ss), 6) println("")
+
+    print("fp8_stability=ok") println("")
+    return 0
+}

@@ -3799,7 +3799,14 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                     }
 
                     if (s2_k) {
-                        const bv = const_val[inst.src2];
+                        // Read through a mutable binding: the strength-reduction
+                        // rewrites below replace inst.src2 with a *shift amount*
+                        // (mul by 2^k -> shl k, umod 2^k-1 -> bit_and), and the
+                        // reassociation further down re-reads the constant. A
+                        // stale `bv` made `(n*256)*8` fold to `n << 8` instead of
+                        // `n << 11`, i.e. a silent wrong answer for any product
+                        // whose last factor is a power of two.
+                        var bv = const_val[inst.src2];
                         // Boolean round-trip elimination. IRGen materialises a
                         // short-circuited `and`/`or` operand as a 0/1 value and then
                         // re-tests it: `v = cmp_* a, b; w = cmp_ne v, 0`. A compare
@@ -3875,6 +3882,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                                     inst = &b.insts[ii];
                                     inst.op = .shl;
                                     inst.src2 = sv;
+                                    bv = shift_amt;
                                     changed = true;
                                 }
                             }
@@ -3886,6 +3894,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                                 inst = &b.insts[ii];
                                 inst.op = .bit_and;
                                 inst.src2 = mv;
+                                bv = mask;
                                 changed = true;
                             }
                         }
@@ -3896,6 +3905,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                                     inst = &b.insts[ii];
                                     inst.op = .ushr;
                                     inst.src2 = sv;
+                                    bv = shift_amt;
                                     changed = true;
                                 }
                             }

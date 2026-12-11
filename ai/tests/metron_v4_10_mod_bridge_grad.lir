@@ -1,0 +1,126 @@
+// backends: native,vm,c
+// METRON-v4 test 10: the MoD decision is absolute, and the KV bridge that keeps a
+// skipped macro block visible to the next one is differentiable.
+//
+// Two claims, both checked against an independent computation:
+//   1. the density threshold is a pure function of (surprise, length) and its
+//      boundary is exactly `theta_abs`, with no learned parameter anywhere;
+//   2. d/dW and d/dx of the bridge agree with a central-difference check.
+import "../src/metron_v4/metron_v4_backbone.lir"
+
+fn fill(x: *f64, n: i64, seed0: i64) -> i64 {
+    var seed = seed0
+    var i: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        x[i] = ((seed >> 12) % 2001) as f64 * 0.0005 - 0.5
+        i = i + 1
+    }
+    return n
+}
+
+fn main() -> i64 {
+    let d: i64 = MT3_DMODEL
+    let wkv = @malloc(d * 2 * d * 8) as *f64
+    let _f = fill(wkv, d * 2 * d, 2027)
+    let x = @malloc(d * 8) as *f64
+    let _g = fill(x, d, 99)
+
+    // ── 1. absolute threshold ──
+    // 16 bytes at 5 bits/byte is 80 bits; theta = 4.0 bits/byte means "run".
+    let five_bits: i64 = 5 * 65536
+    let run_hi = mt3_mod_abs_should_run(five_bits * 16, 16, 4.0)
+    let run_lo = mt3_mod_abs_should_run(five_bits * 16, 16, 6.0)
+    print("mod_run_at_4=") printInt(run_hi) print(" at_6=") printInt(run_lo) println("")
+    // exactly on the threshold counts as "run": the comparison is >=, so an
+    // empty or pathological macro cannot silently fall out of the stack
+    let on = mt3_mod_abs_should_run(4 * 65536 * 32, 32, 4.0)
+    print("mod_on_threshold=") printInt(on) println("")
+    // zero length cannot divide by zero
+    print("mod_empty=") printInt(mt3_mod_abs_should_run(0, 0, 0.55)) println("")
+
+    // ── 2. bridge gradient ──
+    let y = @malloc(2 * d * 8) as *f64
+    let dy = @malloc(2 * d * 8) as *f64
+    var i: i64 = 0
+    while i < 2 * d { y[i] = 0.0 dy[i] = ((i % 7) as f64) * 0.21 - 0.6 i = i + 1 }
+    mt3_kv_bridge(x, wkv, y)
+    let dx = @malloc(d * 8) as *f64
+    let dw = @malloc(d * 2 * d * 8) as *f64
+    i = 0
+    while i < d { dx[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < d * 2 * d { dw[i] = 0.0 i = i + 1 }
+    mt3_kv_bridge_backward(x, dy, wkv, dx, dw)
+
+    // d/dW: a sum-of-outputs loss has dy = 1, so dw[j,i] must be x[j]
+    let dwk = @malloc(d * 2 * d * 8) as *f64
+    let dxk = @malloc(d * 8) as *f64
+    let ones = @malloc(2 * d * 8) as *f64
+    i = 0
+    while i < 2 * d { ones[i] = 1.0 i = i + 1 }
+    i = 0
+    while i < d { dxk[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < d * 2 * d { dwk[i] = 0.0 i = i + 1 }
+    mt3_kv_bridge_backward(x, ones, wkv, dxk, dwk)
+    var worst: f64 = 0.0
+    i = 0
+    while i < d * 2 * d {
+        let want = x[i / (2 * d)]
+        let got = dwk[i]
+        let dd = got - want
+        let ad = if dd < 0.0 { 0.0 - dd } else { dd }
+        if ad > worst { worst = ad }
+        i = i + 1
+    }
+    print("bridge_dw_vs_x=") mt_print_fixed(worst, 12) println("")
+
+    // dx with a random dy, against a direct re-sum of W dy
+    worst = 0.0
+    i = 0
+    while i < d {
+        var acc: f64 = 0.0
+        var k: i64 = 0
+        while k < 2 * d { acc = acc + wkv[i * 2 * d + k] * dy[k] k = k + 1 }
+        let dd = acc - dx[i]
+        let ad = if dd < 0.0 { 0.0 - dd } else { dd }
+        if ad > worst { worst = ad }
+        i = i + 1
+    }
+    print("bridge_dx_vs_redot=") mt_print_fixed(worst, 12) println("")
+
+    // central difference on three sampled weights
+    let eps: f64 = 0.0000001
+    var cd: f64 = 0.0
+    let yp = @malloc(2 * d * 8) as *f64
+    var s: i64 = 0
+    while s < 3 {
+        let idx = s * 97 + 5
+        let keep = wkv[idx]
+        wkv[idx] = keep + eps
+        i = 0
+        while i < 2 * d { yp[i] = 0.0 i = i + 1 }
+        mt3_kv_bridge(x, wkv, yp)
+        var lp: f64 = 0.0
+        i = 0
+        while i < 2 * d { lp = lp + yp[i] * dy[i] i = i + 1 }
+        wkv[idx] = keep - eps
+        i = 0
+        while i < 2 * d { yp[i] = 0.0 i = i + 1 }
+        mt3_kv_bridge(x, wkv, yp)
+        var lm: f64 = 0.0
+        i = 0
+        while i < 2 * d { lm = lm + yp[i] * dy[i] i = i + 1 }
+        wkv[idx] = keep
+        let num = (lp - lm) / (2.0 * eps)
+        let err = num - dw[idx]
+        let ae = if err < 0.0 { 0.0 - err } else { err }
+        if ae > cd { cd = ae }
+        s = s + 1
+    }
+    print("bridge_dw_central_diff=") mt_print_fixed(cd, 9) println("")
+
+    print("mod_bridge=ok") println("")
+    return 0
+}

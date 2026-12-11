@@ -274,13 +274,30 @@ fn mt12_encode(_p: Mt12Params, e: Mt12Emb, alpha: *f64, patch_id: *i64, t_len: i
             dst[d] = dst[d] * 0.75 + a * 0.25
             d = d + 1
         }
-        // striped permutation across neighbouring patches: delta 1..4
+        // Striped permutation over the *bytes of this patch*: for each delta,
+        // the embeddings of the bytes `delta` positions back inside the same
+        // patch are rotated by 16*delta channels and folded in, weighted by
+        // alpha. The source rows are the byte embeddings, never the finished
+        // patch vectors: feeding z[q-delta] back into z[q] is a linear
+        // recurrence with no decay, so it compounds and every downstream value
+        // overflows after a few patches. An intra-patch shift is bounded by
+        // construction (a convex combination of at most 16 rows).
+        let wstrip = 0.25 / (MT12_DELTAS as f64)
         var delta: i64 = 1
         while delta <= MT12_DELTAS {
-            let prev = q - delta
-            if prev >= 0 {
-                let src = @ptr_add(z as *u8, prev * MT12_D * 8) as *f64
-                mt12_strip_add(dst, src, delta, MT12_D)
+            let rot = (16 * delta) % MT12_D_BYTE
+            var u = t0 + delta
+            while u < t1 {
+                let a = alpha[u] * wstrip
+                let sbase = u * MT12_D_BYTE
+                var d2: i64 = 0
+                while d2 < MT12_D_BYTE {
+                    var sd = d2 - rot
+                    if sd < 0 { sd = sd + MT12_D_BYTE }
+                    dst[d2] = dst[d2] + a * e.e_byte[sbase + sd]
+                    d2 = d2 + 1
+                }
+                u = u + 1
             }
             delta = delta + 1
         }
@@ -383,6 +400,21 @@ fn mt12_backward(mut p: Mt12Params, sym: *i64, alpha: *f64, dZ: *f64, patch_id: 
         }
         t0 = t1
     }
+}
+
+// ── The stack link ────────────────────────────────────────────────────────
+// Same interface as the other modules: a view of this module's buffers, which
+// the caller applies its update rule to. Layer 1/2 keeps its parameters in bf16
+// under an f64 shadow, so a view here is the f64 shadow, not the stored form -
+// the update lands in full precision and the next forward re-quantises.
+struct Mt12ParamView {
+    w: *f64
+    g: *f64
+    n: i64
+}
+
+fn mt12_view_params(p: Mt12Params) -> Mt12ParamView {
+    return Mt12ParamView { w: p.w, g: p.g, n: p.n_total }
 }
 
 fn mt12_zero_grad(mut p: Mt12Params) {

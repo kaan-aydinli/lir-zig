@@ -1,0 +1,70 @@
+// backends: native,vm,c
+// A power-of-two factor at the END of a product chain, folded through the
+// strength-reduction rewrite (`mul x, 8` -> `shl x, 3`).
+//
+// The reassociation pass in ir_opt reads the constant operand of the current
+// instruction *after* the strength-reduction rewrites may have replaced it with
+// a shift amount / mask. It used to keep the pre-rewrite value, so
+//     (n * 256) * 8
+// became `n << 8` instead of `n << 11` - the mul was turned into a shift by 3
+// and then re-composed as a shift by 8. The bug only shows up when the product
+// stays symbolic (a variable factor first), which is exactly the shape an
+// allocation size takes, so the symptom was a buffer 32x too large (or small).
+//
+// Every shape below is checked against the value the arithmetic must produce,
+// at an optimised build, so a constant-folding regression fails loudly here
+// instead of silently over- or under-allocating somewhere in the stack.
+fn product(a: i64, b: i64, c: i64) -> i64 {
+    return (a * b) * c
+}
+
+fn main() -> i64 {
+    let n: i64 = 6144
+    // the exact shape that was wrong
+    let s1 = (n * 256) * 8
+    let s2 = n * 256 * 8
+    let s3 = (n * 2048)
+    let s4 = (n * 7) * 8
+    let s5 = (n * 3) * 8
+    let s6 = product(n, 256, 8)
+    // a power-of-two factor first must be unaffected
+    let s7 = (n * 8) * 256
+    print("mul_chain_256_8=") printInt(s1) println("")
+    print("mul_flat_256_8=") printInt(s2) println("")
+    print("mul_chain_2048=") printInt(s3) println("")
+    print("mul_chain_7_8=") printInt(s4) println("")
+    print("mul_chain_3_8=") printInt(s5) println("")
+    print("mul_call_256_8=") printInt(s6) println("")
+    print("mul_chain_8_256=") printInt(s7) println("")
+    let want1 = 12582912
+    let want4 = 344064
+    var wrong: i64 = 0
+    if s1 != want1 { wrong = wrong + 1 }
+    if s2 != want1 { wrong = wrong + 1 }
+    if s3 != want1 { wrong = wrong + 1 }
+    if s4 != want4 { wrong = wrong + 1 }
+    if s5 != 147456 { wrong = wrong + 1 }
+    if s6 != want1 { wrong = wrong + 1 }
+    if s7 != want1 { wrong = wrong + 1 }
+    print("mismatches=") printInt(wrong) println("")
+    // the same chain through a division and a modulus: ushr/bit_and rewrites
+    // must not resurrect the pre-rewrite constant either
+    let d1 = (n * 1024) / 512
+    let m1 = (n * 1024) % 512
+    print("div_chain=") printInt(d1) println("")
+    print("mod_chain=") printInt(m1) println("")
+    if d1 != n * 2 { wrong = wrong + 1 }
+    if m1 != 0 { wrong = wrong + 1 }
+    print("mismatches_after_div=") printInt(wrong) println("")
+    // and a variable factor, so nothing can be folded at compile time
+    var acc: i64 = 0
+    var k: i64 = 1
+    while k <= 8 {
+        let v = (k * 256) * 8
+        if v != k * 2048 { acc = acc + 1 }
+        k = k + 1
+    }
+    print("runtime_mismatches=") printInt(acc) println("")
+    if wrong == 0 and acc == 0 { print("pow2_chain=ok") println("") }
+    return 0
+}
