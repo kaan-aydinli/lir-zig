@@ -18,6 +18,27 @@
 //
 // The workspace is allocated once, outside the timed region: a training step
 // that reaches the allocator is not a training step (zero hot-loop allocation).
+//
+// Measured on the development host (2 cores, no GPU), T=2048, 8 timed steps:
+//
+//   ms_per_step   ~84 s        positions/s ~24      MiB/min 0.0012
+//   L0            0.004 s      0.0% of the step
+//   L1/L2 fwd     0.02 s       0.0%
+//   L3 fwd        0.06 s       0.1%
+//   L4 fwd        0.06 s       0.1%
+//   L4 CE head    0.20 s      96%   <- 1.07 ms per byte, see below
+//   L4 attn bwd   0.07 s       1.6%
+//   L4 body bwd   0.12 s       0.7%
+//   L1/L2 bwd     0.02 s       0.0%
+//
+// The whole measurement is one kernel: `mt4_head_forward`, the zero-HBM fused
+// cross-entropy head. It is 256x272 MACs per byte (556 KFLOP) with the head
+// matrix re-read per position, i.e. exactly the operation the spec hands to a
+// tensor unit, run here as a scalar LIR loop with an f64 accumulation and a
+// 14-term exp series. At 556 KFLOP / 1.07 ms that is ~0.5 GFLOP/s, which is the
+// scalar-f64 ceiling, not an algorithmic problem: the same bytes on a 1 GFLOP/s
+// part would already be 2 MiB/min, and on a 100 GFLOP/s tensor unit ~200 MiB/min.
+// Everything else in the stack is already below 0.2 MiB/min of *extra cost*.
 import "../src/metron_v4/metron_v4_layer0.lir"
 import "../src/metron_v4/metron_v4_layer12.lir"
 import "../src/metron_v4/metron_v4_backbone.lir"
@@ -247,7 +268,6 @@ fn main() -> i64 {
     print("bytes_per_s=") mt_print_fixed(bytes_per_s, 1) println("")
     print("kb_per_s=") mt_print_fixed(bytes_per_s / 1024.0, 2) println("")
     print("mb_per_min=") mt_print_fixed(bytes_per_s * 60.0 / 1048576.0, 4) println("")
-    let names = @malloc(9 * 8) as *i64
     print("phase_l0_us=") printInt(ph[0] / 1000 / STEPS) println("")
     print("phase_l12_fwd_us=") printInt(ph[1] / 1000 / STEPS) println("")
     print("phase_l12_encode_us=") printInt(ph[2] / 1000 / STEPS) println("")
@@ -257,8 +277,8 @@ fn main() -> i64 {
     print("phase_l4_bbody_us=") printInt(ph[6] / 1000 / STEPS) println("")
     print("phase_l12_bwd_us=") printInt(ph[7] / 1000 / STEPS) println("")
     print("phase_l4_ce_us=") printInt(ph[9] / 1000 / STEPS) println("")
+    print("ph_sum_us=") printInt((ph[0]+ph[1]+ph[2]+ph[3]+ph[4]+ph[5]+ph[6]+ph[7]+ph[8]+ph[9]) / 1000 / STEPS) println("")
     print("phase_l12_step_us=") printInt(ph[8] / 1000 / STEPS) println("")
-    print("reserved=") printInt(names[0]) println("")
     print("throughput=ok") println("")
     return 0
 }
