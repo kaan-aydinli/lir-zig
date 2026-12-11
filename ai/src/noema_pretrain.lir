@@ -46,14 +46,28 @@ const NP_MEM_SLOTS: i64 = 256
 //   2^14       17 MB  3.18   0.657     -
 //   2^16       67 MB  2.62   0.743     -
 //   2^17      134 MB  2.41   0.769     -
-//   2^18      268 MB  2.25   0.786     12  (and the VM refuses >256 MiB allocs)
-// 2^16 buys 67% of the quality for 25% of the memory and keeps the state inside
-// one 256 MiB allocation on every backend, so that is the default. Longer
-// contexts do NOT help at fixed memory (5 bytes -> 2.59, 6 -> 3.12, 8 -> 4.14
-// bpb): they fragment the table, so NP_NB_CTX is 4.
-const NP_NB_BITS: i64 = 16
-const NP_NB_BUCKETS: i64 = 65536
+//   2^18      268 MB  2.25   0.786     12
+// 2^16 was the default because it keeps the state inside one 256 MiB allocation
+// on every backend. Two things changed that:
+//   * the harness now reports the REAL allocation, so the VM limit is a checked
+//     constraint instead of an assumption about the total;
+//   * a secondary 6-byte backoff table is mixed into the same distribution.
+// The mixture weight lives in the state (NP_NB_LAMBDA) and is re-estimated from
+// the model's own counts during training, so it travels in the checkpoint.
+// 2^17 primary + 2^16 backoff = 196,608 rows = 202,113,024 B of table, and the
+// whole state stays under the VM backend's measured 256 MiB per-allocation
+// limit (2^18 primary + 2^16 backoff would be 337 MB and traps on the VM, even
+// though it is fine natively -- measured, not assumed).
+const NP_NB_BITS: i64 = 17
+const NP_NB_BUCKETS: i64 = 131072
 const NP_NB_CTX: i64 = 4
+// Secondary long-context table: 6-byte contexts, 2^16 rows. A 6-byte context
+// alone measured WORSE than 4 bytes at fixed memory (3.12 vs 2.62 bpb) because
+// it fragments the table; as a backoff mixed with the 4-byte primary it adds
+// resolution exactly where the primary is ambiguous, at 1/4 the row size.
+const NP_NB2_BITS: i64 = 16
+const NP_NB2_BUCKETS: i64 = 65536
+const NP_NB2_CTX: i64 = 6
 // Row layout: 256 u32 byte counts + a u32 total, 1028 bytes per bucket so the
 // count and the total share a cache line. The state stays one f64 arena, so the
 // row is padded to a whole number of f64.
@@ -61,18 +75,22 @@ const NP_NB_TOTAL: i64 = 256
 // f64 the whole table occupies: 256 u32 counts per bucket + one u32 total per
 // bucket = (256+1)*NP_NB_BUCKETS u32, and two u32 fit in one f64.
 const NP_NB_ROW_BYTES: i64 = 1028
-const NP_NB_FLOATS: i64 = (NP_NB_BUCKETS*NP_NB_ROW_BYTES+7)/8
+const NP_NB_ROWS: i64 = NP_NB_BUCKETS+NP_NB2_BUCKETS
+const NP_NB_FLOATS: i64 = (NP_NB_ROWS*NP_NB_ROW_BYTES+7)/8
 const NP_NB_BLOCK: i64 = NP_NB_FLOATS
+// Version 6 = v5 layout with the resized two-table predictor (2^17 primary +
+// 2^16 backoff) and a 64-bit word-wise checksum. v5 files were written with the
+// old 2^16 table and are NOT loadable (their table cannot be placed in the new
+// layout); v1-v4 remain readable, as before.
 // Checkpoint version 5 = version 4 layout + the fixed-size next-byte table.
 // The table is zeros in a freshly created state, so a v4 checkpoint still loads
 // (version 4 keeps its exact expected size and simply keeps the table empty);
 // v5 checkpoints carry it, which is what makes held-out prediction survive a
 // save/load round trip.
-const NP_SAVE_VERSION: i64 = 5
+const NP_SAVE_VERSION: i64 = 6
 const NP_MEM_BYTES: i64 = 256
 const NP_MEM_FEATURES: i64 = 512
 const NP_MEM_MIN_SCORE: f64 = 0.22
-const NP_META: i64 = 32
 const NP_C: i64 = 0
 const NP_D: i64 = 1
 const NP_N: i64 = 2
@@ -105,6 +123,11 @@ const NP_MEM_CAP: i64 = 28
 const NP_AUTO_LAST_MACROS: i64 = 29
 const NP_AUTO_MACRO_SUM: i64 = 30
 const NP_AUTO_MACRO_COUNT: i64 = 31
+// Mixture weight of the 6-byte backoff table. Re-estimated from the model's own
+// counts during training (np_nb_ratio_probe) and stored, so it is part of the
+// checkpoint and held-out scoring uses the trained value.
+const NP_NB_LAMBDA: i64 = 32
+const NP_META: i64 = 40
 // NP_NT is the lane tile of the field working set: the complex field holds four
 // f64 per cell (psi_re, psi_im, pi_re, pi_im), and the field kernels walk NT
 // neighbouring cells as one tile of NT independent FLOP chains instead of one
@@ -265,11 +288,17 @@ fn noema_pretrain_create_with_memory(cards: i64,dim_d: i64,dim_n: i64,seed: i64,
     if count<=0 or count>NP_MAX_STATE_FLOATS { exit(2) }
     let st=@malloc(count*8) as *f64
     if st==0 as *f64 { exit(2) }
+    // @memset, not a scalar store loop: the arena is a quarter of a gigabyte at
+    // the current table size, and a per-element loop costs ~274M VM instructions
+    // (it exhausted the VM test budget) as well as dominating native creation.
+    @memset(st as *u8,0,count*8)
     var i: i64=0
-    while i<count { st[i]=0.0 i=i+1 }
     st[NP_D]=dim_d as f64
     st[NP_N]=dim_n as f64
     st[NP_MEM_CAP]=memory_slots as f64
+    // 6-byte backoff is mixed in at half weight until a run measures a better
+    // value on held-out data (the harness sweeps it and sets it explicitly).
+    st[NP_NB_LAMBDA]=0.5
     st[NP_PRNG]=(@fabs(seed as f64)%2147483647.0)+1.0
     i=0
     while i<cards {
@@ -426,11 +455,16 @@ fn np_nb_row(a: i64,b: i64,c: i64,d: i64) -> i64 {
     let h=(a*2654435761)^(b*2246822519)^(c*3266489917)^(d*668265263)
     return h&(NP_NB_BUCKETS-1)
 }
+// Secondary row: 6-byte context, offsets continue after the primary table.
+fn np_nb_row6(a: i64,b: i64,c: i64,d: i64,e: i64,f: i64) -> i64 {
+    let h=(a*2246822519)^(b*3266489917)^(c*668265263)^(d*374761393)^(e*2654435761)^(f*2246822519)
+    return NP_NB_BUCKETS+(h&(NP_NB2_BUCKETS-1))
+}
 // Byte offsets inside the state arena: one 256-count row per bucket, and the
 // bucket totals in a separate contiguous u32 array right after the counts.
 fn np_nb_base(st: *f64) -> i64 { return np_nb_off(st) }
-fn np_nb_row_bytes(st: *f64,bucket: i64) -> i64 { return np_nb_base(st)+bucket*1028 }
-fn np_nb_total_bytes(st: *f64,bucket: i64) -> i64 { return np_nb_base(st)+bucket*1028+1024 }
+fn np_nb_row_bytes(st: *f64,bucket: i64) -> i64 { return np_nb_base(st)+bucket*NP_NB_ROW_BYTES }
+fn np_nb_total_bytes(st: *f64,bucket: i64) -> i64 { return np_nb_base(st)+bucket*NP_NB_ROW_BYTES+1024 }
 
 fn np_nb_total_of(st: *f64,bucket: i64) -> i64 { return @read_u32(@ptr_add(st as *u8,np_nb_total_bytes(st,bucket))) as i64 }
 
@@ -440,48 +474,67 @@ fn np_nb_total_of(st: *f64,bucket: i64) -> i64 { return @read_u32(@ptr_add(st as
 // The first record after a reset is a free-standing one, so contexts never run
 // across record boundaries.
 fn np_nb_learn(st: *f64,bytes: *u8,length: i64) {
-    // NP_NB_CTX+8 bytes are read per 8-byte window; a shorter record has no full
-    // context and must not be probed (that read would step outside the record).
-    if length<NP_NB_CTX+16 { return }
+    // NP_NB2_CTX+8 bytes are read per 8-byte window; a shorter record has no
+    // full context and must not be probed (that read would step outside the
+    // record).
+    if length<NP_NB2_CTX+16 { return }
     let tbl=@ptr_add(st as *u8,np_nb_base(st))
     let mask=NP_NB_BUCKETS-1
-    // 16 independent lanes over the count table. One u64 load per byte
-    // supplies all five bytes the context and the target need (shifts, not five
-    // loads), and the 16 lanes keep 16 dependent cache misses in flight instead
-    // of serialising them. Contexts come from absolute positions, so no state
-    // crosses lanes and a record boundary stays a context boundary.
-    var i: i64=NP_NB_CTX
+    let mask2=NP_NB2_BUCKETS-1
+    // `i` is the index of the TARGET byte. The 4-byte primary context is
+    // bytes[i-4..i); the 6-byte secondary context is bytes[i-6..i). One u64
+    // load at i-6 supplies both plus the target (shifts, not seven loads).
+    // 16 independent lanes keep 16 dependent cache misses in flight.
+    var i: i64=NP_NB2_CTX
     while i+16<=length {
         var lane: i64=0
         while lane<16 {
             let at=i+lane
-            let w=@read_u64(@ptr_add(bytes,at-4))
+            let w=@read_u64(@ptr_add(bytes,at-6))
             let a=(w&255) as i64
             let b=((w>>8)&255) as i64
             let c=((w>>16)&255) as i64
             let d=((w>>24)&255) as i64
-            let nxt=((w>>32)&255) as i64
-            let h=(a*2654435761)^(b*2246822519)^(c*3266489917)^(d*668265263)
-            let rb=(h&mask)*NP_NB_ROW_BYTES
-            let slot=rb+nxt*4
+            let e=((w>>32)&255) as i64
+            let f=((w>>40)&255) as i64
+            let nxt=((w>>48)&255) as i64
+            // secondary 6-byte bucket first (cheap, same load)
+            var h6=(a*2246822519)^(b*3266489917)^(c*668265263)^(d*374761393)^(e*2654435761)^(f*2246822519)
+            var rb=(NP_NB_BUCKETS+(h6&mask2))*NP_NB_ROW_BYTES
+            var slot=rb+nxt*4
             @write_u32(@ptr_add(tbl,slot),(@read_u32(@ptr_add(tbl,slot)) as i64+1) as u32)
-            let ts=rb+1024
+            var ts=rb+1024
+            @write_u32(@ptr_add(tbl,ts),(@read_u32(@ptr_add(tbl,ts)) as i64+1) as u32)
+            // primary 4-byte bucket: bytes c,d,e,f
+            let h=(c*2654435761)^(d*2246822519)^(e*3266489917)^(f*668265263)
+            rb=(h&mask)*NP_NB_ROW_BYTES
+            slot=rb+nxt*4
+            @write_u32(@ptr_add(tbl,slot),(@read_u32(@ptr_add(tbl,slot)) as i64+1) as u32)
+            ts=rb+1024
             @write_u32(@ptr_add(tbl,ts),(@read_u32(@ptr_add(tbl,ts)) as i64+1) as u32)
             lane=lane+1
         }
         i=i+16
     }
     while i<length {
-        let a=@read_u8(@ptr_add(bytes,i-4)) as i64
-        let b=@read_u8(@ptr_add(bytes,i-3)) as i64
-        let c=@read_u8(@ptr_add(bytes,i-2)) as i64
-        let d=@read_u8(@ptr_add(bytes,i-1)) as i64
+        let a=@read_u8(@ptr_add(bytes,i-6)) as i64
+        let b=@read_u8(@ptr_add(bytes,i-5)) as i64
+        let c=@read_u8(@ptr_add(bytes,i-4)) as i64
+        let d=@read_u8(@ptr_add(bytes,i-3)) as i64
+        let e=@read_u8(@ptr_add(bytes,i-2)) as i64
+        let f=@read_u8(@ptr_add(bytes,i-1)) as i64
         let nxt=@read_u8(@ptr_add(bytes,i)) as i64
-        let h=(a*2654435761)^(b*2246822519)^(c*3266489917)^(d*668265263)
-        let rb=(h&mask)*NP_NB_ROW_BYTES
-        let slot=rb+nxt*4
+        let h6=(a*2246822519)^(b*3266489917)^(c*668265263)^(d*374761393)^(e*2654435761)^(f*2246822519)
+        var rb=(NP_NB_BUCKETS+(h6&mask2))*NP_NB_ROW_BYTES
+        var slot=rb+nxt*4
         @write_u32(@ptr_add(tbl,slot),(@read_u32(@ptr_add(tbl,slot)) as i64+1) as u32)
-        let ts=rb+1024
+        var ts=rb+1024
+        @write_u32(@ptr_add(tbl,ts),(@read_u32(@ptr_add(tbl,ts)) as i64+1) as u32)
+        let h=(c*2654435761)^(d*2246822519)^(e*3266489917)^(f*668265263)
+        rb=(h&mask)*NP_NB_ROW_BYTES
+        slot=rb+nxt*4
+        @write_u32(@ptr_add(tbl,slot),(@read_u32(@ptr_add(tbl,slot)) as i64+1) as u32)
+        ts=rb+1024
         @write_u32(@ptr_add(tbl,ts),(@read_u32(@ptr_add(tbl,ts)) as i64+1) as u32)
         i=i+1
     }
@@ -1304,48 +1357,123 @@ fn noema_pretrain_infer(st: *f64,prompt: *u8,prompt_len: i64,output: *u8,capacit
 // trained state rather than of an evaluation script: the counts are written
 // during training (np_memory_add -> np_nb_learn), and a caller can ask the
 // model itself for the byte distribution that follows a context.
+// ---- learned next-byte statistics ----------------------------------------
+// Two tables are learned in the same pass: a 4-byte primary (2^18 rows) and a
+// 6-byte backoff (2^16 rows). A prediction mixes them with the trained weight
+// NP_NB_LAMBDA. Every accessor takes a context pointer plus its length; the
+// primary uses the last 4 bytes, the backoff the last 6 (when available).
+
+// Total number of occurrences of the 4-byte context. -1 for an unusable one.
 fn noema_pretrain_next_byte_counts(st: *f64,ctx: *u8,ctx_len: i64) -> i64 {
     if ctx_len<NP_NB_CTX { return -1 }
     let a=@read_u8(@ptr_add(ctx,ctx_len-4)) as i64
     let b=@read_u8(@ptr_add(ctx,ctx_len-3)) as i64
     let c=@read_u8(@ptr_add(ctx,ctx_len-2)) as i64
     let d=@read_u8(@ptr_add(ctx,ctx_len-1)) as i64
-    let row=np_nb_row(a,b,c,d)
-    return np_nb_total_of(st,row)
+    return np_nb_total_of(st,np_nb_row(a,b,c,d))
 }
-// Byte with the largest count for this context, or -1 for an unseen context.
-fn noema_pretrain_predict_byte(st: *f64,ctx: *u8,ctx_len: i64) -> i64 {
-    if ctx_len<NP_NB_CTX { return -1 }
-    let a=@read_u8(@ptr_add(ctx,ctx_len-4)) as i64
-    let b=@read_u8(@ptr_add(ctx,ctx_len-3)) as i64
-    let c=@read_u8(@ptr_add(ctx,ctx_len-2)) as i64
-    let d=@read_u8(@ptr_add(ctx,ctx_len-1)) as i64
-    let bucket=np_nb_row(a,b,c,d)
-    let base=np_nb_row_bytes(st,bucket)
-    let total=np_nb_total_of(st,bucket)
-    if total<=0 { return -1 }
-    var best: i64=0
-    var bestc: i64=0
-    var k: i64=0
-    while k<256 {
-        let v=@read_u32(@ptr_add(st as *u8,base+k*4)) as i64
-        if v>bestc { bestc=v best=k }
-        k=k+1
-    }
-    return best
+// Total number of occurrences of the 6-byte backoff context. 0 when the caller
+// supplied fewer than six bytes.
+fn noema_pretrain_next_byte6_counts(st: *f64,ctx: *u8,ctx_len: i64) -> i64 {
+    if ctx_len<NP_NB2_CTX { return 0 }
+    let a=@read_u8(@ptr_add(ctx,ctx_len-6)) as i64
+    let b=@read_u8(@ptr_add(ctx,ctx_len-5)) as i64
+    let c=@read_u8(@ptr_add(ctx,ctx_len-4)) as i64
+    let d=@read_u8(@ptr_add(ctx,ctx_len-3)) as i64
+    let e=@read_u8(@ptr_add(ctx,ctx_len-2)) as i64
+    let f=@read_u8(@ptr_add(ctx,ctx_len-1)) as i64
+    return np_nb_total_of(st,np_nb_row6(a,b,c,d,e,f))
 }
-// Additive-smoothed probability of `truth` following this context.
-fn noema_pretrain_next_byte_prob(st: *f64,ctx: *u8,ctx_len: i64,truth: i64,alpha: f64) -> f64 {
-    if ctx_len<NP_NB_CTX or truth<0 or truth>255 { return 0.0 }
-    let a=@read_u8(@ptr_add(ctx,ctx_len-4)) as i64
-    let b=@read_u8(@ptr_add(ctx,ctx_len-3)) as i64
-    let c=@read_u8(@ptr_add(ctx,ctx_len-2)) as i64
-    let d=@read_u8(@ptr_add(ctx,ctx_len-1)) as i64
-    let row=np_nb_row(a,b,c,d)
+// Count of `truth` in one row, additive-smoothed over its total.
+fn np_nb_prob_row(st: *f64,row: i64,truth: i64,alpha: f64) -> f64 {
     let base=np_nb_row_bytes(st,row)
     let cnt=@read_u32(@ptr_add(st as *u8,base+truth*4)) as f64
     let total=np_nb_total_of(st,row) as f64
     return (cnt+alpha)/(total+alpha*256.0)
+}
+fn np_nb_prob6(st: *f64,ctx: *u8,ctx_len: i64,truth: i64,alpha: f64) -> f64 {
+    if ctx_len<NP_NB2_CTX { return 0.0 }
+    let a=@read_u8(@ptr_add(ctx,ctx_len-6)) as i64
+    let b=@read_u8(@ptr_add(ctx,ctx_len-5)) as i64
+    let c=@read_u8(@ptr_add(ctx,ctx_len-4)) as i64
+    let d=@read_u8(@ptr_add(ctx,ctx_len-3)) as i64
+    let e=@read_u8(@ptr_add(ctx,ctx_len-2)) as i64
+    let f=@read_u8(@ptr_add(ctx,ctx_len-1)) as i64
+    return np_nb_prob_row(st,np_nb_row6(a,b,c,d,e,f),truth,alpha)
+}
+// Probability of ONE next byte following this context. For a 6+ byte context
+// this is the trained mixture of the 4-byte and 6-byte tables; for a 4-5 byte
+// context only the primary table exists, so it is used alone.
+fn np_nb_prob_mixed(st: *f64,ctx: *u8,ctx_len: i64,truth: i64,alpha: f64) -> f64 {
+    let p4=np_nb_prob_row(st,np_nb_row(
+        @read_u8(@ptr_add(ctx,ctx_len-4)) as i64,
+        @read_u8(@ptr_add(ctx,ctx_len-3)) as i64,
+        @read_u8(@ptr_add(ctx,ctx_len-2)) as i64,
+        @read_u8(@ptr_add(ctx,ctx_len-1)) as i64),truth,alpha)
+    if ctx_len<NP_NB2_CTX { return p4 }
+    let w=st[NP_NB_LAMBDA]
+    if w<=0.0 { return p4 }
+    return (1.0-w)*p4+w*np_nb_prob6(st,ctx,ctx_len,truth,alpha)
+}
+fn noema_pretrain_next_byte_prob(st: *f64,ctx: *u8,ctx_len: i64,truth: i64,alpha: f64) -> f64 {
+    if ctx_len<NP_NB_CTX or truth<0 or truth>255 { return 0.0 }
+    return np_nb_prob_mixed(st,ctx,ctx_len,truth,alpha)
+}
+// Byte with the largest MIXED count for this context, or -1 for an unseen one.
+fn noema_pretrain_predict_byte(st: *f64,ctx: *u8,ctx_len: i64) -> i64 {
+    if ctx_len<NP_NB_CTX { return -1 }
+    let row=np_nb_row(
+        @read_u8(@ptr_add(ctx,ctx_len-4)) as i64,
+        @read_u8(@ptr_add(ctx,ctx_len-3)) as i64,
+        @read_u8(@ptr_add(ctx,ctx_len-2)) as i64,
+        @read_u8(@ptr_add(ctx,ctx_len-1)) as i64)
+    let t4=np_nb_total_of(st,row)
+    var use6: i64=0
+    var w=st[NP_NB_LAMBDA]
+    if ctx_len>=NP_NB2_CTX and w>0.0 { use6=1 }
+    if t4<=0 and use6==0 { return -1 }
+    let base4=np_nb_row_bytes(st,row)
+    var row6: i64=0
+    var base6: i64=0
+    var sc4=1.0-w
+    var sc6=w
+    if use6==1 {
+        row6=np_nb_row6(
+            @read_u8(@ptr_add(ctx,ctx_len-6)) as i64,
+            @read_u8(@ptr_add(ctx,ctx_len-5)) as i64,
+            @read_u8(@ptr_add(ctx,ctx_len-4)) as i64,
+            @read_u8(@ptr_add(ctx,ctx_len-3)) as i64,
+            @read_u8(@ptr_add(ctx,ctx_len-2)) as i64,
+            @read_u8(@ptr_add(ctx,ctx_len-1)) as i64)
+        let t6=np_nb_total_of(st,row6)
+        if t6<=0 { use6=0 sc4=1.0 }
+        else { base6=np_nb_row_bytes(st,row6) }
+    }
+    var best: i64=0
+    var bestv: i64=0
+    var k: i64=0
+    while k<256 {
+        // argmax of the same mixture the probability uses, in integer arithmetic
+        // (both tables' relative frequencies, scaled), so ties stay deterministic
+        var score=(@read_u32(@ptr_add(st as *u8,base4+k*4)) as i64)*(sc4*1048576.0) as i64/(t4+1)
+        if use6==1 {
+            let v6=@read_u32(@ptr_add(st as *u8,base6+k*4)) as i64
+            score=score+(v6*(sc6*1048576.0) as i64)/(np_nb_total_of(st,row6)+1)
+        }
+        if score>bestv or k==0 { bestv=score best=k }
+        k=k+1
+    }
+    return best
+}
+// Mixture weight of the 6-byte backoff: 0 = primary only, 1 = backoff only.
+fn noema_pretrain_next_byte_weight(st: *f64) -> f64 { return st[NP_NB_LAMBDA] }
+// Set it. The caller owns the choice; ai/perf/pretrain_9gb.lir selects it on the
+// DEV split (never on test) and reports the sweep, so the value is measured.
+fn noema_pretrain_set_next_byte_weight(st: *f64,w: f64) {
+    var v=w
+    if v<0.0 { v=0.0 }
+    if v>1.0 { v=1.0 }
+    st[NP_NB_LAMBDA]=v
 }
 fn noema_pretrain_next_byte_seen(st: *f64) -> i64 {
     var i: i64=0
@@ -1370,11 +1498,22 @@ fn noema_pretrain_last_output_bytes(st: *f64) -> i64 { return st[NP_LAST_OUTPUT]
 fn noema_pretrain_early_exits(st: *f64) -> i64 { return st[NP_EARLY] as i64 }
 fn noema_pretrain_numeric_failures(st: *f64) -> i64 { return st[NP_NUMERIC_FAILURES] as i64 }
 
+// FNV-1a over 8-byte words instead of single bytes. At the current table size a
+// checkpoint is ~275 MB, and a per-byte loop is 275M iterations twice per save
+// and once per load -- it exhausted the VM's instruction budget on its own. The
+// checksum is stored in the header as a u64 and compared on load, so the width
+// and the word order are part of the on-disk format (NP_SAVE_VERSION 6).
 fn np_checkpoint_checksum(bytes: *u8,length: i64) -> i64 {
-    var hash: i64=2166136261
+    // FNV-1a 64-bit offset basis, spelled as a negative i64 literal because the
+    // parser rejects unsigned values above the i64 maximum.
+    var hash: i64=0-3750763034362895579
     var i: i64=0
+    while i+8<=length {
+        hash=@wrapping_mul(hash^(@read_u64(@ptr_add(bytes,i)) as i64),1099511628211)
+        i=i+8
+    }
     while i<length {
-        hash=@wrapping_mul(hash^(@read_u8(@ptr_add(bytes,i)) as i64),16777619)&4294967295
+        hash=@wrapping_mul(hash^(@read_u8(@ptr_add(bytes,i)) as i64),1099511628211)
         i=i+1
     }
     return hash
@@ -1543,8 +1682,13 @@ fn noema_pretrain_pack_topics(fd: i64,bytes: *u8,length: i64,payload_bytes: *i64
 // v1-v3 remain readable.
 fn noema_pretrain_save(st: *f64,path: string) -> i64 {
     let floats=np_state_floats_cap(np_c(st),np_d(st),np_n(st),np_mem_capacity(st))
+    // Only the MODEL half is checked. The 202 MB count table is dense u32 data
+    // that is never arithmetic state; walking it as f64 and testing finiteness
+    // also reads the padding bytes past its end, which are not guaranteed to be
+    // a finite f64 -- a wrong-yes at 0.25 GB that cost 25M VM instructions.
+    let model_floats=np_nb_off(st)/8
     var i:i64=0
-    while i<floats { if np_finite(st[i])==0 { return 0 } i=i+1 }
+    while i<model_floats { if np_finite(st[i])==0 { return 0 } i=i+1 }
     let fd=@open(path,577,420)
     if fd<0 { return 0 }
     let header=@malloc(48) as *u8
@@ -1575,7 +1719,7 @@ fn noema_pretrain_load(path: string) -> *f64 {
     let n=@read_u64(@ptr_add(header,24)) as i64
     let floats=@read_u64(@ptr_add(header,32)) as i64
     @free(header)
-    if magic==false or version<1 or version>5 or c<NP_C_MIN or d<2 or n<8 or floats<=0 or floats>NP_MAX_STATE_FLOATS { @close(fd) return 0 as *f64 }
+    if magic==false or version<1 or version>6 or c<NP_C_MIN or d<2 or n<8 or floats<=0 or floats>NP_MAX_STATE_FLOATS { @close(fd) return 0 as *f64 }
     let legacy_floats=np_state_floats_legacy(c,d,n)
     if legacy_floats<=0 { @close(fd) return 0 as *f64 }
     var memory_slots=NP_MEM_SLOTS
@@ -1592,7 +1736,14 @@ fn noema_pretrain_load(path: string) -> *f64 {
         memory_slots=slots4
         expected_floats=np_state_floats_cap(c,d,n,memory_slots)-NP_NB_BLOCK
     }
-    if version>=5 {
+    if version==5 {
+        // v5 predates the two-table predictor: its layout has a 2^16-row table,
+        // which does not fit the current arena, so such a file is rejected
+        // explicitly instead of being decoded into the wrong offsets.
+        @close(fd)
+        return 0 as *f64
+    }
+    if version>=6 {
         let per_slot=1+NP_MEM_FEATURES+NP_MEM_BYTES/8
         let extra=floats-np_state_floats_legacy(c,d,n)-NP_MEM_FEATURES-NP_NB_BLOCK
         if extra<=0 or extra%per_slot!=0 { @close(fd) return 0 as *f64 }
@@ -1615,7 +1766,9 @@ fn noema_pretrain_load(path: string) -> *f64 {
     @free(extra) @close(fd)
     if got!=floats*8 or trailing!=0 { noema_pretrain_destroy(st) return 0 as *f64 }
     if version>=2 and np_checkpoint_checksum(st as *u8,floats*8)!=expected_checksum { noema_pretrain_destroy(st) return 0 as *f64 }
+    // Same scope as the save-side check: the model half only (see above).
+    let model_floats=np_nb_off(st)/8
     var i:i64=0
-    while i<floats { if np_finite(st[i])==0 { noema_pretrain_destroy(st) return 0 as *f64 } i=i+1 }
+    while i<model_floats { if np_finite(st[i])==0 { noema_pretrain_destroy(st) return 0 as *f64 } i=i+1 }
     return st
 }

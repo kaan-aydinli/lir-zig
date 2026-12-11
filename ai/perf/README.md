@@ -103,8 +103,13 @@ the record path: see docs/NOEMA-PRETRAINING.md, "Throughput work".
 
 ```sh
 ./zig-out/bin/lir build ai/perf/pretrain_9gb.lir -O2 -o /tmp/p9
-/tmp/p9 <train.tr.txt> <test.tr.txt> [max_topic=9000] [mem_cap_slots=131072]
+/tmp/p9 <train.tr.txt> <dev.tr.txt> <test.tr.txt> [max_topic=9000] [mem_cap_slots=131072]
 ```
+
+The dev split is not decoration: the 4-byte/6-byte mixture weight is swept
+there (nine values), so the reported test numbers never choose a
+hyper-parameter. The harness also prints the ablation (primary only, backoff
+only, mixture) on dev, and the real arena size (`P9_ALLOC_BYTES`).
 
 Streams the corpus, frames it into records and trains each one through the real
 auto-macro trainer (packing and training are fused: two 9 GB copies do not fit on
@@ -118,14 +123,26 @@ this disk), saves `/tmp/pretrain_9gb.nps`, **reloads that file** and runs:
 | `P9_SATURATED_RECORDS` | records trained after exemplar memory reached the cap |
 | `P9_PROMPT=`, `P9_GEN=` | held-out prompt and the bytes the reloaded model generated |
 | `P9_TEACH_EXACT_RECALL`, `P9_HELDOUT_ABSTAIN` | recall on stored lines vs abstention |
-| `P9_NEXT_BYTE_BPB`, `P9_NEXT_BYTE_TOP1`, `P9_UNIGRAM_BPB` | held-out next-byte cost |
+| `P9_DEV_BPB` (x9), `P9_CHOSEN_WEIGHT` | the dev sweep and the weight it picked |
+| `P9_DEV_PRIMARY_ONLY_BPB`, `P9_DEV_BACKOFF_ONLY_BPB` | the ablation, on dev |
+| `P9_ALLOC_BYTES` | real arena size (VM backend refuses >256 MiB in one alloc) |
+| `P9_NEXT_BYTE_BPB`, `P9_NEXT_BYTE_TOP1`, `P9_UNIGRAM_BPB` | test-split next-byte cost |
 | `P9_RESULT` | `OK` / `FAILED`; exit 1 on `FAILED` |
 
-Measured on 8,100,004,097 B of corpus (2 vCPU, 3.9 GB host): 969,744 records,
-8,087,397,425 B trained (99.8 %), **673.1 s = 720.9 MB/min = 12.01 MB/s**, 0.187
-train-hours, 0.0231 h/GB, checkpoint 639,943,664 B, reload 1.79 s, held-out bpb
-**2.797**, top-1 **52.99 %**, 8/8 prompts generated 128 bytes each. Full table and
-caveats: `ai/docs/NOEMA-PRETRAINING.md`.
+Measured on 8,100,004,097 B of corpus (2 vCPU, 3.9 GB host):
+
+| | 4-byte 2^16 table (shipped) | 2^17 + 2^16 mixture (current) |
+|---|---:|---:|
+| records / bytes trained | 969,744 / 8,087,397,425 (99.8 %) | same |
+| throughput | 622.8 MB/min | 536.2 MB/min |
+| train hours | 0.216 | 0.251 |
+| dev bpb | — (not reported) | 2.524 |
+| test bpb / top-1 | 2.851 / 53.29 % | **2.464 / 57.34 %** |
+| checkpoint | 639,943,664 B | 774,685,744 B |
+
+Cost and quality both moved; the throughput is still 536x the 1 MB/s target, so
+the trade is intentional. Full table, ablation and caveats:
+`ai/docs/NOEMA-PRETRAINING.md`.
 
 Two things this harness had to fix rather than work around:
 

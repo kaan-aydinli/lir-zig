@@ -429,3 +429,74 @@ leaves a 640 MB artifact, and that artifact generates and scores when reloaded.
 "More corpus" is not the lever for quality here; a corpus with new content, and a
 larger next-byte table (the 2^18 row measurement: 2.25 bpb at 200 MB, 8 % better
 but 4x the memory and above the VM's 256 MiB allocation limit), are.
+
+## Kalite turu (2026-12-10): iki tablolu predictor + dev'de seçilen karışım
+
+Amaç, held-out kaliteyi artırırken hızı korumak. Ölçülen durum: tahminci
+kalitenin tek taşıyıcısı, ve ölçek ölü (8,09 GB -> 2,797 bpb; 200 MB -> 2,655;
+100 MB -> 2,620 — korpus aynı ~4 MB metnin rotasyonu, bayt eklemek bilgi
+eklemiyor).
+
+### Ne değişti
+
+1. **İkincil 6-bayt tablosu** (2^16 satır). 6-bayt bağlam tek başına sabit
+   bellekte *daha kötüydü* (3,12 vs 2,62): tabloyu parçalıyor. Birincil 4-bayt
+   tablosuna **backoff** olarak karıştırıldığında ise tam olarak birincilin
+   belirsiz olduğu yerde çözünürlük ekliyor.
+2. **Birincil tablo 2^16 -> 2^17.** 2^18 denendi ve native'de çalışıyor, ama
+   VM backend'inin **ölçülen** tek-tahsis sınırı 256 MiB (268 MB): 2^18+2^16 =
+   337 MB trap ediyor. 2^17+2^16 = 202 MB tablo, toplam durum 275 MB, üç
+   backend'de de çalışıyor.
+3. **Karışım ağırlığı durumda** (`NP_NB_LAMBDA`) ve **dev split'inde** seçiliyor
+   (0..1 arası 9 adım); test split'i yalnızca nihai rapor için kullanılıyor.
+
+### Ölçülen sonuç
+
+**Küçük ölçek (30 MB eğitim, aynı harness, aynı split):**
+
+| ölçüm | önce (4-bayt 2^16) | şimdi (2^17 + 2^16, w=0,125) |
+|---|---:|---:|
+| dev bpb | 2,695 | **2,492** (−7,5 %) |
+| test bpb | 2,668 | **2,456** (−8,0 %) |
+| test top-1 | %53,0 | **%57,4** |
+| hız | 596 MB/min | 562 MB/min (−5,7 %) |
+| durum | 140 MB | 275 MB |
+
+**Tam ölçek (8.100.004.097 B eğitim, 969.744 kayıt):**
+
+İki yapı da **aynı harness, aynı korpus, aynı 969.744 kayıt** ile ölçüldü
+(tek fark tahminci), yani fark mekanizmaya ait, korpusa değil:
+
+| ölçüm | önce (4-bayt 2^16) | şimdi (2^17 + 2^16) |
+|---|---:|---:|
+| test bpb | 2,851 | **2,464** (−%13,6) |
+| test top-1 | %53,29 | **%57,34** |
+| dev bpb (yalnız yeni yapı; ağırlık burada seçiliyor) | — | 2,524 |
+| hız | 622,8 MB/min | 536,2 MB/min (−%13,9) |
+| eğitim süresi | 0,216 h | 0,251 h |
+| durum / tahsis | 640 MB | 774,7 MB (tek arena) |
+| geri yükleme | 1,79 s | 0,98 s |
+
+Hız kaybı, öğrenme döngüsünün **her bayt için iki tabloya** yazmasından
+(2^17'de daha çok cache miss). 536 MB/min hâlâ 1 MB/s hedefinin 536 katı, yani
+takas bilinçli: kalite %13,6 iyileşti, hız hedefin çok üstünde kaldı.
+
+Ablasyon (aynı koşu, dev split'i): yalnız birincil 4-bayt tablo **2,683** ·
+yalnız 6-bayt backoff **3,742** · karışım **2,524**. Yani kazanç "daha büyük
+tablo"dan çok **karışımdan** geliyor: backoff tek başına birincilden kötü,
+birincille karışınca en iyi. Ağırlık her iki koşuda da dev'de 0,125 seçildi.
+
+### Bu turda bulunan iki gerçek hata
+
+- **Finiteness/checksum taraması yanlış kapsamdaydı.** `save` tüm arenayı
+  (`floats` kadar) f64 olarak gezip `np_finite` soruyordu; 202 MB'lık sayım
+  tablosu yoğun u32 veri, sonunun dolgu baytları geçerli bir f64 değil. Artık
+  yalnızca model yarısı (`np_nb_off(st)` öncesi) kontrol ediliyor.
+- **`np_nb_off` bayt cinsinden bir offset.** Yeni finiteness taramasını
+  "float sayısı" sanıp doğrudan kullandım; 572 milyon "float" okuyup arenanın
+  dışına çıktı ve `save` bir `ud2` ile öldü. Doğrusu `np_nb_off(st)/8`. Bu, aynı
+  hatanın iki kez (önce yanlış kapsam, sonra yanlış birim) yapıldığı bir yerdi.
+- **Checksum bayt-bayt FNV-1a'ydı.** 275 MB'lık artefaktta bu, VM'de tek başına
+  komut bütçesini tüketiyordu. 8-bayt kelime bazlı 64-bit FNV-1a'ya geçildi ve
+  checkpoint sürümü **v6** oldu. v5 dosyaları (eski 2^16 tablo) artık
+  yüklenmiyor — yeni arenaya yerleştirilemezler — ve bu açıkça reddediliyor.

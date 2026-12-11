@@ -155,3 +155,60 @@ python3 ai/run_tests.py        # 234 geçti, 0 başarısız
 4. **Üretim niteliksel olarak sınırlı**: 4 baytlık bağlam, kelime düzeyinde
    tutarlılık üretmiyor; ölçülen şey mekanizmanın çalıştığı, "iyi yazdığı"
    değil.
+
+---
+
+## Ek tur: kaliteyi artırma (A + B) — 2026-12-10
+
+Seçilen iki kaldıraç: **A** tahmin tablosunu büyütmek, **B** 6-bayt backoff
+tablosu + eğitilmiş karışım. İkisi de aynı harness ile, aynı korpusta, aynı
+969.744 kayıtla ölçüldü — fark mekanizmaya ait, korpusa değil.
+
+### Sonuç (tam ölçek, 8,1 GB)
+
+| ölçüm | önce (4-bayt, 2^16) | sonra (2^17 + 2^16 karışım) | değişim |
+|---|---:|---:|---:|
+| **test bpb** | 2,851 | **2,464** | **−%13,6** |
+| test top-1 | %53,29 | **%57,34** | +4,1 puan |
+| dev bpb (ağırlık seçimi) | — | 2,524 | — |
+| hız | 622,8 MB/min | 536,2 MB/min | −%13,9 |
+| eğitim süresi (8,09 GB) | 0,216 h | 0,251 h | +0,035 h |
+| durum / artefakt | 640 MB | 774,7 MB | +135 MB |
+| geri yükleme | 1,79 s | 0,98 s | — |
+| üretim | 8/8 prompt × 128 B | 8/8 prompt × 128 B | aynı |
+
+Hız hedefin (1 MB/s) hâlâ **536 katı**; kayıp bilinçli bir takas.
+
+### Ablasyon — kazanç nereden geliyor (dev split'i, aynı koşu)
+
+| yapı | dev bpb |
+|---|---:|
+| yalnız 4-bayt birincil (2^17) | 2,683 |
+| yalnız 6-bayt backoff (2^16) | 3,742 |
+| **karışım (w=0,125)** | **2,524** |
+
+Yani kazanç "daha büyük tablo"dan çok **karışımdan**: 6-bayt bağlam tek başına
+birincilden kötü (eski ölçüm 3,12'yi doğruluyor), birincille karışınca en iyi.
+Ağırlık 0..1 arası 9 değerde taranıp **dev** split'inde seçiliyor; test seti
+hiçbir hiper-parametre seçiminde kullanılmıyor.
+
+### Sınır: neden 2^18 değil
+
+2^18 birincil + 2^16 backoff = 337 MB tablo. Native'de çalışıyor ama VM
+backend'inin **ölçülen** tek-tahsis sınırı 256 MiB (268 MB) — bu yüzden
+2^17+2^16 (202 MB tablo, toplam 275 MB) seçildi; üç backend'de de çalışıyor.
+
+### Bu turda bulunan hatalar (düzeltildi, testlerle korunuyor)
+
+1. Finiteness taraması tüm arenayı gezip sayım tablosunun dolgu baytlarını da
+   f64 sanıyordu → yalnız model yarısı taranıyor.
+2. `np_nb_off` **bayt** offset'i float sanılıp 572 M "float" okundu → arena
+   dışına taşıp `save`'i `ud2` ile öldürdü. Doğrusu `np_nb_off(st)/8`.
+3. Checksum bayt-bayt FNV-1a'ydı; 275 MB artefaktta VM komut bütçesini tek
+   başına tüketiyordu → 8-bayt kelime bazlı 64-bit FNV, checkpoint **v6**.
+4. `res`/`info`/`rr`/`dv` tamponları 64 f64 ayrılıp 64'e kadar yazılıyordu
+   (sınırda taşma) → 512 f64.
+5. `create_with_memory` arenayı skaler döngüyle sıfırlıyordu (274 M VM adımı)
+   → `@memset`.
+
+Testler: **234/234** (native/VM/C).
