@@ -1,0 +1,53 @@
+// backends: native,vm,c
+import "../src/metron_v4/metron_v4_layer12.lir"
+
+// METRON-v4 test 5: Layer 1+2 plan, alpha normalisation, canonical reduction and the strip permutation.
+fn main() -> i64 {
+    // exclusive prefix + alpha + reduction on a synthetic flagged stream
+    let n: i64 = 96
+    let sur = @malloc(n * 8) as *i64
+    let pe = @malloc(n) as *u8
+    var i: i64 = 0
+    while i < n { sur[i] = 65536 * (1 + (i % 5)) pe[i] = 0 i = i + 1 }
+    pe[15] = 1  pe[31] = 1  pe[47] = 1  pe[63] = 1  pe[79] = 1  pe[95] = 1
+    let pid = @malloc(n * 8) as *i64
+    let alpha = @malloc(n * 8) as *f64
+    var plan = Mt12PatchPlan { patch_id: pid, alpha: alpha, n_patch: 0 }
+    mt12_plan(sur, pe, n, plan)
+    print("n_patch=") printInt(plan.n_patch) print(" pid[0..3]=")
+    printInt(pid[0]) print(",") printInt(pid[5]) print(",") printInt(pid[16]) print(",") printInt(pid[95]) println("")
+    // alpha sums to 1 inside each patch (canonical weight normalisation)
+    var q: i64 = 0
+    var bad: i64 = 0
+    while q < plan.n_patch {
+        var s: f64 = 0.0
+        i = 0
+        while i < n { if pid[i] == q { s = s + alpha[i] } i = i + 1 }
+        let d = s - 1.0
+        if d > 0.000000001 or d < 0.000000001 - 0.000000002 { bad = bad + 1 }
+        q = q + 1
+    }
+    print("alpha_not_normalised=") printInt(bad) println("")
+    // canonical reduction vs a direct re-sum
+    let dim: i64 = 256
+    let vec = @malloc(n * dim * 8) as *f64
+    i = 0
+    while i < n * dim { vec[i] = ((i % 17) as f64) - 8.0 i = i + 1 }
+    let z = @malloc(dim * 8) as *f64
+    mt12_reduce_patch(vec, alpha, z, 0, 16, dim)
+    var direct: f64 = 0.0
+    var d0: f64 = 0.0
+    var t: i64 = 0
+    while t < 16 { direct = direct + alpha[t] * vec[t * dim + 3] t = t + 1 }
+    d0 = z[3] - direct
+    print("reduce_channel3=") mt_print_fixed(z[3], 6) print(" direct=") mt_print_fixed(direct, 6) print(" diff=") mt_print_fixed(d0, 9) println("")
+    // strip permutation: flags stay in the low 16 channels, sum preserved
+    let row = @malloc(dim * 8) as *f64
+    let acc = @malloc(dim * 8) as *f64
+    i = 0
+    while i < dim { row[i] = (i as f64) acc[i] = 0.0 i = i + 1 }
+    mt12_strip_add(acc, row, 1, dim)
+    mt12_strip_add(acc, row, 2, dim)
+    print("strip_ch0=") mt_print_fixed(acc[0], 1) print(" ch16=") mt_print_fixed(acc[16], 1) print(" ch17=") mt_print_fixed(acc[17], 1) println("")
+    return 0
+}

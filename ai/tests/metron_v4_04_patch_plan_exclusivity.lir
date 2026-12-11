@@ -1,0 +1,216 @@
+// backends: native,vm,c
+// METRON-v4 mandatory test 3: the patch plan is an exclusive partition.
+//
+// `patch_id[t]` is the id a byte carries while its patch is *open*, and the
+// boundary flag on the last byte of a patch closes it. That makes the mapping
+// from byte positions to patches an exclusive prefix sum, and the whole
+// downstream stack (weights, patch vectors, the striped neighbour permutation)
+// assumes it is a partition. If two adjacent bytes ever shared an id across a
+// boundary, a patch would silently swallow its neighbour and every vector after
+// it would be computed from the wrong span.
+//
+// The test states the partition as three independent predicates over a real
+// stream, and checks the plan against a from-scratch reimplementation of the
+// prefix sum rather than against itself.
+import "../src/metron_v4/metron_v4_layer0.lir"
+import "../src/metron_v4/metron_v4_layer12.lir"
+
+/// Text with repetition, spaces and newlines: the boundary rules fire on all
+/// three, and a stream of random bytes would exercise none of them.
+fn fill_text(buf: *i64, n: i64) -> i64 {
+    let wb0: i64 = 4
+    let wb1: i64 = 10
+    let wb2: i64 = 16
+    let wb3: i64 = 20
+    let wb4: i64 = 26
+    let wb5: i64 = 31
+    let wb6: i64 = 36
+    let wb7: i64 = 40
+    var seed: i64 = 12345
+    var i: i64 = 0
+    var w: i64 = 0
+    var pos: i64 = 0
+    var nl: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        if pos == 0 { w = (seed >> 9) % 8 }
+        var lo: i64 = 0
+        var hi: i64 = wb0
+        if w == 1 { lo = wb0 hi = wb1 }
+        if w == 2 { lo = wb1 hi = wb2 }
+        if w == 3 { lo = wb2 hi = wb3 }
+        if w == 4 { lo = wb3 hi = wb4 }
+        if w == 5 { lo = wb4 hi = wb5 }
+        if w == 6 { lo = wb5 hi = wb6 }
+        if w == 7 { lo = wb6 hi = wb7 }
+        buf[i] = @string_char_at("the quick brown fox jumps over lazy dog ", lo + pos)
+        pos = pos + 1
+        if lo + pos >= hi {
+            pos = 0
+            nl = nl + 1
+            if nl % 7 == 0 {
+                i = i + 1
+                if i < n { buf[i] = 10 }
+                nl = 0
+            }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn main() -> i64 {
+    let n: i64 = 4096
+    let buf = @malloc(n * 8) as *i64
+    let _f = fill_text(buf, n)
+    // Layer 0 must be driven here rather than in a helper: a struct type may not
+    // cross the import boundary, so the buffers cannot be handed back.
+    let st = mt0_state_new(16.0)
+    let p0 = mt0_priors_new()
+    mt0_priors_reset(p0)
+    let b = mt0_bufs_new(n)
+    mt0_run(p0, buf, n, st, b, 0, 1)
+    mt0_run(p0, buf, n, st, b, 0, 1)
+    mt0_run(p0, buf, n, st, b, 0, 0)
+    mt0_priors_free(p0)
+    let np = b.n_patch
+
+    // Re-derive the plan from the boundary flags alone. The reference is a
+    // plain loop with its own counter, so agreeing with it means the plan
+    // really is the exclusive prefix sum of the flags.
+    let pid = @malloc(n * 8) as *i64
+    let alpha = @malloc(n * 8) as *f64
+    let plan = Mt12PatchPlan { patch_id: pid, alpha: alpha, n_patch: 0 }
+    mt12_plan(b.surprise, b.patch_end, n, plan)
+
+    let ref_ids = @malloc(n * 8) as *i64
+    var running: i64 = 0
+    var t: i64 = 0
+    while t < n {
+        ref_ids[t] = running
+        if @read_u8(@ptr_add(b.patch_end, t)) != 0 { running = running + 1 }
+        t = t + 1
+    }
+    print("patches=") printInt(np) print(" plan_patches=") printInt(plan.n_patch) print(" ref_patches=") printInt(running) println("")
+
+    var id_bad: i64 = 0
+    t = 0
+    while t < n {
+        if pid[t] != ref_ids[t] { id_bad = id_bad + 1 }
+        t = t + 1
+    }
+    print("patch_id_vs_reference=") printInt(id_bad) println("")
+
+    // Predicate 1: ids never decrease, and they only step by one. A jump would
+    // mean an empty patch - a boundary with no byte to close it - and a
+    // decrease would mean two patches numbered out of order.
+    var step_bad: i64 = 0
+    var jumps: i64 = 0
+    t = 1
+    while t < n {
+        let d = pid[t] - pid[t - 1]
+        if d < 0 { step_bad = step_bad + 1 }
+        if d > 1 { step_bad = step_bad + 1 }
+        if d == 1 { jumps = jumps + 1 }
+        t = t + 1
+    }
+    print("id_monotone_and_contiguous_bad=") printInt(step_bad) print(" steps=") printInt(jumps) println("")
+
+    // Predicate 2: every id below n_patch is carried by at least one byte. This
+    // is the exclusivity half: an id may not exist and then be skipped, because
+    // a patch vector for it would be all zeros and would still enter the
+    // striped permutation of its neighbours.
+    let seen = @malloc((np + 1) * 8) as *i64
+    var k: i64 = 0
+    while k <= np { seen[k] = 0 k = k + 1 }
+    t = 0
+    while t < n { seen[pid[t]] = seen[pid[t]] + 1 t = t + 1 }
+    var empty: i64 = 0
+    k = 0
+    while k < np {
+        if seen[k] == 0 { empty = empty + 1 }
+        k = k + 1
+    }
+    print("empty_patches=") printInt(empty) println("")
+
+    // Predicate 3: exactly one closing flag per patch, on the last byte that
+    // carries its id, and no flag on a byte that is not the last of its id.
+    var close_bad: i64 = 0
+    t = 0
+    while t < n {
+        let last: bool = (t == n - 1) or (pid[t + 1] != pid[t])
+        let flag: bool = @read_u8(@ptr_add(b.patch_end, t)) != 0
+        if last and !flag { close_bad = close_bad + 1 }
+        if flag and !last { close_bad = close_bad + 1 }
+        t = t + 1
+    }
+    // The final byte of the stream closes the last patch only if it is flagged;
+    // a stream that ends mid-patch is legal, so that one case is excluded.
+    let tail_open: i64 = 0
+    if @read_u8(@ptr_add(b.patch_end, n - 1)) == 0 { close_bad = close_bad - 1 }
+    print("closing_flag_bad=") printInt(close_bad) print(" tail_open=") printInt(tail_open) println("")
+
+    // Predicate 4: alpha is a distribution over each patch, i.e. it sums to 1
+    // over exactly the bytes that carry that patch's id. This is what makes the
+    // patch vector a weighted mean of its own bytes and nothing else.
+    let sums = @malloc((np + 1) * 8) as *f64
+    k = 0
+    while k <= np { sums[k] = 0.0 k = k + 1 }
+    t = 0
+    while t < n { sums[pid[t]] = sums[pid[t]] + alpha[t] t = t + 1 }
+    var worst: f64 = 0.0
+    k = 0
+    while k < np {
+        let d = sums[k] - 1.0
+        if d < 0.0 { if (0.0 - d) > worst { worst = 0.0 - d } } else { if d > worst { worst = d } }
+        k = k + 1
+    }
+    print("alpha_over_patch_maxrel=") mt_print_fixed(worst, 9) println("")
+
+    // Predicate 5: the encoder leaves no row untouched. A patch whose bytes are
+    // all outside the stream would leave a zero row that then perturbs its
+    // neighbours through the permutation.
+    let dim: i64 = MT12_D
+    let p12 = mt12_params_new()
+    mt12_params_init(p12, 7)
+    let mut e = Mt12Emb {
+        e_byte: @malloc(n * MT12_D_BYTE * 8) as *f64,
+        e_bigr: @malloc(n * MT12_D_BIGRAM * 8) as *f64,
+        t_len: n,
+    }
+    mt12_embed(p12, buf, n, e)
+    let z = @malloc(np * dim * 8) as *f64
+    mt12_encode(p12, e, alpha, pid, n, np, z)
+    var zero_rows: i64 = 0
+    var q: i64 = 0
+    while q < np {
+        var norm: f64 = 0.0
+        var d: i64 = 0
+        while d < dim { norm = norm + z[q * dim + d] * z[q * dim + d] d = d + 1 }
+        if norm < 0.000000001 { zero_rows = zero_rows + 1 }
+        q = q + 1
+    }
+    print("zero_patch_rows=") printInt(zero_rows) println("")
+
+    // Predicate 6: coverage. The patch spans must tile [0, n) with no gap and
+    // no overlap, counted byte by byte.
+    var covered: i64 = 0
+    k = 0
+    while k < np { covered = covered + seen[k] k = k + 1 }
+    print("covered_bytes=") printInt(covered) print("/") printInt(n) println("")
+    // A stream may end in the middle of a patch, and then those last bytes carry
+    // the id of the patch that never closed. That is legal and is why the
+    // encoder walks ids below n_patch only - but the open tail can never be
+    // longer than the patch length cap, and it can never be a gap in the middle.
+    var tail_bad: i64 = 0
+    t = n - seen[np]
+    while t < n {
+        if pid[t] != np { tail_bad = tail_bad + 1 }
+        t = t + 1
+    }
+    if seen[np] >= MT0_PATCH_MAX { tail_bad = tail_bad + 1 }
+    print("tail_bytes=") printInt(seen[np]) print(" tail_bad=") printInt(tail_bad) println("")
+
+    print("patch_plan=ok") println("")
+    return 0
+}

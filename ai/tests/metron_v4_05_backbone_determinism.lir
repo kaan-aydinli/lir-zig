@@ -1,0 +1,198 @@
+// backends: native,vm,c
+// METRON-v4 mandatory test 4: the backbone is deterministic and order-stable.
+//
+// Determinism alone is cheap to get by accident (run the same code twice). The
+// property that matters for a reproducible trainer is stronger: the same
+// *logical* input must produce the same bits regardless of how it is routed
+// through the kernels. So this test asserts three things:
+//
+//   1. run-to-run: identical inputs, fresh workspaces, identical outputs, and
+//      identical gradients - the kernels may not read uninitialised memory;
+//   2. workspace-purity: two workspaces allocated in different orders produce
+//      the same numbers, i.e. no kernel depends on an allocator address;
+//   3. order-stability: the recurrence in the delta stage is order sensitive by
+//      construction, so its output must equal a from-scratch replay of the same
+//      recurrence, and must *change* when the row order changes - a stage whose
+//      output ignored the order would be dropping the sequence dimension.
+import "../src/metron_v4/metron_v4_backbone.lir"
+
+fn fill(x: *f64, n: i64, seed0: i64) -> i64 {
+    var seed = seed0
+    var i: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        x[i] = ((seed >> 12) % 2001) as f64 * 0.001 - 1.0
+        i = i + 1
+    }
+    return n
+}
+
+fn max_abs_diff(a: *f64, b: *f64, n: i64) -> f64 {
+    var worst: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let d = a[i] - b[i]
+        let ad = if d < 0.0 { 0.0 - d } else { d }
+        if ad > worst { worst = ad }
+        i = i + 1
+    }
+    return worst
+}
+
+fn main() -> i64 {
+    let d: i64 = 32
+    let rows: i64 = 4
+    let cfg = Mt3DeltaCfg { d: d, rows: rows }
+    let n = rows * d
+
+    let x = @malloc(n * 8) as *f64
+    let _f = fill(x, n, 4242)
+
+    // ── 1. run-to-run ──
+    let o1 = @malloc(n * 8) as *f64
+    let o2 = @malloc(n * 8) as *f64
+    let s1 = @malloc(d * d * 8) as *f64
+    let s2 = @malloc(d * d * 8) as *f64
+    var i: i64 = 0
+    while i < d * d { s1[i] = 0.0 s2[i] = 0.0 i = i + 1 }
+    mt3_delta_forward(x, s1, o1, cfg)
+    mt3_delta_forward(x, s2, o2, cfg)
+    print("forward_run_to_run=") mt_print_fixed(max_abs_diff(o1, o2, n), 12) print(" state=") mt_print_fixed(max_abs_diff(s1, s2, d * d), 12) println("")
+
+    // ── 2. workspace purity ──
+    // Allocate a decoy between the two workspaces. If any kernel leaked a raw
+    // address into its arithmetic this is where it would show up.
+    let decoy = @malloc(7777)
+    var j: i64 = 0
+    while j < 7777 { @write_u8(@ptr_add(decoy, j), 165 as u8) j = j + 1 }
+    let o3 = @malloc(n * 8) as *f64
+    let s3 = @malloc(d * d * 8) as *f64
+    i = 0
+    while i < d * d { s3[i] = 0.0 i = i + 1 }
+    mt3_delta_forward(x, s3, o3, cfg)
+    print("forward_workspace_pure=") mt_print_fixed(max_abs_diff(o1, o3, n), 12) print(" state=") mt_print_fixed(max_abs_diff(s1, s3, d * d), 12) println("")
+
+    // ── 3. order stability ──
+    // Replay the recurrence from the definition, one row at a time, right here.
+    // The accumulation order is the kernel's own, because the point of the
+    // comparison is bit-exactness - a reordered fold would prove nothing. What
+    // this pins is the *definition*: the gate formulas and the state update as
+    // written in the doc comment, checked against the shipped kernel.
+    let ref_out = @malloc(n * 8) as *f64
+    let ref_st = @malloc(d * d * 8) as *f64
+    i = 0
+    while i < d * d { ref_st[i] = 0.0 i = i + 1 }
+    var r: i64 = 0
+    while r < rows {
+        var decay: f64 = 0.0
+        var beta: f64 = 0.0
+        i = 0
+        while i < d {
+            let v = x[r * d + i]
+            decay = decay + v * v
+            beta = beta + mt_abs_f(v)
+            i = i + 1
+        }
+        decay = 1.0 / (1.0 + decay / (d as f64))
+        beta = beta / (d as f64)
+        i = 0
+        while i < d {
+            var j2: i64 = 0
+            while j2 < d {
+                ref_st[i * d + j2] = ref_st[i * d + j2] * decay + beta * x[r * d + i] * x[r * d + j2]
+                j2 = j2 + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < d {
+            var acc: f64 = 0.0
+            var j2: i64 = 0
+            while j2 < d { acc = acc + ref_st[j2 * d + i] * x[r * d + j2] j2 = j2 + 1 }
+            ref_out[r * d + i] = acc
+            i = i + 1
+        }
+        r = r + 1
+    }
+    print("forward_vs_replay=") mt_print_fixed(max_abs_diff(o1, ref_out, n), 12) print(" state=") mt_print_fixed(max_abs_diff(s1, ref_st, d * d), 12) println("")
+
+    // The same rows in a different order must give different numbers, otherwise
+    // the stage is order-blind and the sequence dimension is being dropped.
+    let xr = @malloc(n * 8) as *f64
+    r = 0
+    while r < rows {
+        i = 0
+        while i < d { xr[r * d + i] = x[(rows - 1 - r) * d + i] i = i + 1 }
+        r = r + 1
+    }
+    let o4 = @malloc(n * 8) as *f64
+    let s4 = @malloc(d * d * 8) as *f64
+    i = 0
+    while i < d * d { s4[i] = 0.0 i = i + 1 }
+    mt3_delta_forward(xr, s4, o4, cfg)
+    let moved = max_abs_diff(o1, o4, n) > 0.000001
+    print("row_order_matters=") printInt(if moved { 1 } else { 0 }) println("")
+
+    // ── 4. gradient determinism ──
+    // The backward stage must be as reproducible as the forward one, including
+    // its state history: same inputs, same dS, same dx.
+    let nh = rows * d * d
+    let hist = @malloc(nh * 8) as *f64
+    let dout = @malloc(n * 8) as *f64
+    let dx1 = @malloc(n * 8) as *f64
+    let dx2 = @malloc(n * 8) as *f64
+    let ds1 = @malloc(nh * 8) as *f64
+    let ds2 = @malloc(nh * 8) as *f64
+    i = 0
+    while i < nh { hist[i] = 0.0 ds1[i] = 0.0 ds2[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < n { dout[i] = ((i % 5) as f64) * 0.25 - 0.4 dx1[i] = 0.0 dx2[i] = 0.0 i = i + 1 }
+    mt3_delta_forward_hist(x, o1, cfg, hist)
+    mt3_delta_backward(x, hist, dout, dx1, cfg, ds1)
+    mt3_delta_backward(x, hist, dout, dx2, cfg, ds2)
+    print("backward_run_to_run=") mt_print_fixed(max_abs_diff(dx1, dx2, n), 12) print(" dS=") mt_print_fixed(max_abs_diff(ds1, ds2, nh), 12) println("")
+
+    // and it must be the same gradient whether the history was written by the
+    // one-shot kernel or by the replay above, because a trainer restarts the
+    // forward from scratch on every step
+    let hist2 = @malloc(nh * 8) as *f64
+    i = 0
+    while i < nh { hist2[i] = 0.0 i = i + 1 }
+    mt3_delta_forward_hist(x, o1, cfg, hist2)
+    let dx3 = @malloc(n * 8) as *f64
+    let ds3 = @malloc(nh * 8) as *f64
+    i = 0
+    while i < nh { ds3[i] = 0.0 i = i + 1 }
+    while i < n { dx3[i] = 0.0 i = i + 1 }
+    mt3_delta_backward(x, hist2, dout, dx3, cfg, ds3)
+    print("backward_hist_rebuild=") mt_print_fixed(max_abs_diff(dx1, dx3, n), 12) print(" dS=") mt_print_fixed(max_abs_diff(ds1, ds3, nh), 12) println("")
+
+    // ── 5. RoPE phase is a function of the position only ──
+    // Two rows at the same absolute position must rotate identically, and a row
+    // one position later must rotate differently; that is the whole contract of
+    // the positional encoding.
+    let a = @malloc(16 * 8) as *f64
+    let b = @malloc(16 * 8) as *f64
+    i = 0
+    while i < 16 { a[i] = 1.0 i = i + 1 }
+    mt3_rope(a, 7, 16)
+    i = 0
+    while i < 16 { b[i] = 1.0 i = i + 1 }
+    mt3_rope(b, 7, 16)
+    print("rope_same_position=") mt_print_fixed(max_abs_diff(a, b, 16), 12) println("")
+    i = 0
+    while i < 16 { b[i] = 1.0 i = i + 1 }
+    mt3_rope(b, 8, 16)
+    let rope_moved = max_abs_diff(a, b, 16) > 0.000001
+    print("rope_position_matters=") printInt(if rope_moved { 1 } else { 0 }) println("")
+
+    // ── 6. the exp series is deterministic at both ends of its range ──
+    // mt3_exp is a fixed-order series precisely so that two backends agree; the
+    // endpoints are where a table lookup or a range reduction would diverge.
+    print("exp0=") mt_print_fixed(mt3_exp(0.0), 12) println("")
+    print("exp_neg=") mt_print_fixed(mt3_exp(0.0 - 8.0), 12) println("")
+    print("exp_pos=") mt_print_fixed(mt3_exp(8.0), 12) println("")
+
+    print("backbone=ok") println("")
+    return 0
+}

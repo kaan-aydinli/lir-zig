@@ -1,0 +1,26 @@
+// backends: native,vm,c
+import "../src/metron_v4/metron_v4_decoder.lir"
+
+// METRON-v4 test 7: decoder parameter count and the three next-byte bits/byte readouts.
+fn main() -> i64 {
+    let p = mt4_new()
+    mt4_init(p, 5)
+    print("decoder_params=") printInt(p.n_total) println("")
+    let t: i64 = 32
+    let hprev = @malloc(t * MT4_D * 8) as *f64
+    let raw = @malloc(t * 8) as *i64
+    var i: i64 = 0
+    while i < t * MT4_D { hprev[i] = ((i % 17) as f64) * 0.02 - 0.15 i = i + 1 }
+    i = 0
+    while i < t { raw[i] = (i * 37) % 256 i = i + 1 }
+    let w = mt4_work_new(t)
+    mt4_forward(p, hprev, raw, w)
+    print("bpb_next=") mt_print_fixed(mt4_bpb(p, raw, w, 0), 4) println("")
+    print("bpb_medusa1=") mt_print_fixed(mt4_bpb(p, raw, w, 1), 4) println("")
+    // fused CE vs an independently computed softmax row
+    let hrow = @ptr_add(w.h2 as *u8, 3 * MT4_D * 8) as *f64
+    let head = mt4_w(p, MT4_SL_HEAD)
+    let bits = mt4_head_forward(head, hrow, w.logits, raw[3], 0, w.tmp)
+    print("fused_bits=") mt_print_fixed(bits, 6) println("")
+    return 0
+}

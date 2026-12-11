@@ -1,0 +1,26 @@
+// Minimal reproduction of the -O2 native miscompile hit while building METRON-v4.
+// at -O1 / -O0 / vm / c:  0 0   (correct)
+// at -O2 native:        -1022 0 (the `exp == 0` branch is taken for exp = 1023)
+fn a1(sp: *u8, a: f64) -> i64 {
+    let p = sp as *f64
+    p[0] = a
+    let b = @read_u64(sp)
+    let exp = (b >> 52) & 2047
+    if exp == 0 { return -1022 }
+    return exp - 1023
+}
+fn a2(sp: *u8, a: f64) -> i64 {
+    let p = sp as *f64
+    p[0] = a
+    let b = @read_u64(sp)
+    let exp = (b >> 52) & 2047
+    var r: i64 = exp - 1023
+    if exp == 0 { r = -1022 }
+    return r
+}
+fn main() -> i64 {
+    let sp = @malloc(8)
+    printInt(a1(sp, 1.0)) print(" ")
+    printInt(a2(sp, 1.0)) print("\n")
+    return 0
+}

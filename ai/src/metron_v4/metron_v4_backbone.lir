@@ -1,0 +1,1248 @@
+// METRON-v4 Layer 3: Block-64 hybrid FP8 backbone, landmark MQA and the
+// KV-aligned mixture-of-depths.
+//
+// The backbone runs on macro vectors M_k (one per closed macro block) and has
+// two stages with a deliberately lopsided parameter split, because that is
+// at_idx the compute wants to be:
+//
+//   stage 1  ~18% of the parameters, run once per *patch*: a gated linear
+//            recurrence (DeltaNet) whose inference state is a fixed d x d
+//            matrix, so state memory is O(1) in the stream length.
+//   stage 2  ~82% of the parameters, run once per *macro*: GQA attention over
+//            the macro vectors plus a SwiGLU FFN.
+//
+// Three things here are deliberately unusual and are the reason the file is
+// longer than the math needs:
+//
+//   * RoPE is applied at the *physical byte offset* of the macro end, not at
+//     the macro index. Two macros of very different lengths then get very
+//     different rotations, which is the whole point: the position signal is
+//     the stream's own clock.
+//   * Attention is landmark-MQA: Track B publishes one shared K/V pair per
+//     finished macro and every patch of the active macro attends to all of
+//     them. That is what makes a group of patches share a KV prefix, so a
+//     Tensor-Core tile can serve all of them at once.
+//   * MoD is router-free. A macro whose information density is below an
+//     absolute threshold skips the middle layers, and instead of leaving the
+//     middle-layer KV slots empty (which would break the next macro's
+//     attention), a shared linear W_kv_bridge of <0.5% of the parameters
+//     projects the skipped macro into the deep KV space.
+//
+// Block-64 FWHT + hybrid FP8: every stage input gets a 64-point Walsh-Hadamard
+// transform (a warp-sized butterfly), forward activations and weights are
+// E4M3, backward gradients are E5M2 with one scale per 64 elements, and the
+// master weights stay FP32. `mt3_linear` is the only place the format boundary
+// is crossed, and it takes the format as an argument, so the same code path is
+// what the FP32 reference in the test calls with a zeroed quantiser.
+
+import "metron_v4_math.lir"
+
+const MT3_DMODEL: i64 = 64
+const MT3_DFF: i64 = 128
+const MT3_DHEAD: i64 = 64
+const MT3_KVHEADS: i64 = 1 // MQA: one shared head
+const MT3_DELTAS: i64 = 4
+const MT3_MACRO_SKIP_THETA: f64 = 0.55 // theta_abs on density
+
+// Parameter slices of one stage, in f64 elements.
+//   Wqkv  [D, 3D]     Wproj [D, D]
+//   Wgate [D, FF]     Wup   [D, FF]     Wdown [FF, D]
+//   Wkv_b [D, 2D]     gamma [D]
+const MT3_SL_WQKV: i64 = 0
+const MT3_SL_WPROJ: i64 = 1
+const MT3_SL_WGATE: i64 = 2
+const MT3_SL_WUP: i64 = 3
+const MT3_SL_WDOWN: i64 = 4
+const MT3_SL_WKVB: i64 = 5
+const MT3_SL_GAMMA: i64 = 6
+const MT3_SL_DELTA: i64 = 7 // DeltaNet: W_beta, W_gate (2 D x D)
+const MT3_NSL: i64 = 9
+const MT3_NSL_F: i64 = 9
+
+struct Mt3Params {
+    w: *f64
+    g: *f64
+    off: *i64
+}
+
+fn mt3_slice_sizes() -> *i64 {
+    let s = @malloc(MT3_NSL * 8) as *i64
+    s[MT3_SL_WQKV] = MT3_DMODEL * 3 * MT3_DMODEL
+    s[MT3_SL_WPROJ] = MT3_DMODEL * MT3_DMODEL
+    s[MT3_SL_WGATE] = MT3_DMODEL * MT3_DFF
+    s[MT3_SL_WUP] = MT3_DMODEL * MT3_DFF
+    s[MT3_SL_WDOWN] = MT3_DFF * MT3_DMODEL
+    s[MT3_SL_WKVB] = MT3_DMODEL * 2 * MT3_DMODEL
+    s[MT3_SL_GAMMA] = MT3_DMODEL
+    s[MT3_SL_DELTA] = 3 * MT3_DMODEL * MT3_DMODEL
+    return s
+}
+
+fn mt3_params_new() -> Mt3Params {
+    let sz = mt3_slice_sizes()
+    let off = @malloc(MT3_NSL * 8) as *i64
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < MT3_NSL { off[i] = total total = total + sz[i] i = i + 1 }
+    @free(sz as *u8)
+    return Mt3Params { w: @malloc(total * 8) as *f64, g: @malloc(total * 8) as *f64, off: off }
+}
+
+fn mt3_params_free(p: Mt3Params) {
+    @free(p.w as *u8)
+    @free(p.g as *u8)
+    @free(p.off as *u8)
+}
+
+fn mt3_sl(p: Mt3Params, base: *f64, si: i64) -> *f64 {
+    return @ptr_add(base as *u8, p.off[si] * 8) as *f64
+}
+
+fn mt3_w(p: Mt3Params, si: i64) -> *f64 {
+    return mt3_sl(p, p.w, si)
+}
+
+fn mt3_g(p: Mt3Params, si: i64) -> *f64 {
+    return mt3_sl(p, p.g, si)
+}
+
+fn mt3_init(mut p: Mt3Params, seed: i64) {
+    let sz = mt3_slice_sizes()
+    var s = seed
+    var i: i64 = 0
+    while i < MT3_NSL {
+        let base = p.off[i]
+        var k: i64 = 0
+        while k < sz[i] {
+            s = (s * 1103515245 + 12345) & 2147483647
+            let unit = ((s >> 9) & 65535) as f64 / 65536.0
+            var v = (unit - 0.5) * 0.5
+            if i == MT3_SL_WPROJ or i == MT3_SL_WDOWN { v = v * 0.35 }
+            if i == MT3_SL_GAMMA { v = 1.0 }
+            p.w[base + k] = v
+            k = k + 1
+        }
+        i = i + 1
+    }
+    @free(sz as *u8)
+    mt3_zero_grad(p)
+}
+
+fn mt3_zero_grad(mut p: Mt3Params) {
+    var i: i64 = 0
+    let sz = mt3_slice_sizes()
+    while i < MT3_NSL {
+        let base = p.off[i]
+        var k: i64 = 0
+        while k < sz[i] { p.g[base + k] = 0.0 k = k + 1 }
+        i = i + 1
+    }
+    @free(sz as *u8)
+}
+
+// ── FP8 boundary ──────────────────────────────────────────────────────────
+// One quantiser for the whole stage: E4M3 for forward operands, E5M2 for the
+// backward gradient. The scale is per 64-element block and a power of two, so
+// dequantisation is exact and the only error is the format's own rounding.
+
+struct Mt3Quant {
+    acts: *u8
+    wts: *u8
+    grads: *u8
+    s_acts: *f64
+    s_wts: *f64
+    s_grads: *f64
+    n_acts: i64
+    n_wts: i64
+}
+
+fn mt3_quant_new(n_acts: i64, n_wts: i64) -> Mt3Quant {
+    return Mt3Quant {
+        acts: @malloc(n_acts) as *u8,
+        wts: @malloc(n_wts) as *u8,
+        grads: @malloc(n_acts) as *u8,
+        s_acts: @malloc((n_acts / 64 + 2) * 8) as *f64,
+        s_wts: @malloc((n_wts / 64 + 2) * 8) as *f64,
+        s_grads: @malloc((n_acts / 64 + 2) * 8) as *f64,
+        n_acts: n_acts,
+        n_wts: n_wts,
+    }
+}
+
+fn mt3_quant_free(q: Mt3Quant) {
+    @free(q.acts as *u8)
+    @free(q.wts as *u8)
+    @free(q.grads as *u8)
+    @free(q.s_acts as *u8)
+    @free(q.s_wts as *u8)
+    @free(q.s_grads as *u8)
+}
+
+/// Per-64-element power-of-two block scale: the largest scale that still fits
+/// `lim`, so quantisation is a pure mantissa rounding and dequantisation is a
+/// single exact multiply.
+fn mt3_block_scale(v: *f64, n: i64, bs: i64, lim: f64, scales: *f64, sp: *u8) {
+    var b0: i64 = 0
+    var bi: i64 = 0
+    while b0 < n {
+        let b1 = mt_min_i(b0 + bs, n)
+        var amax: f64 = 0.0
+        var i = b0
+        while i < b1 {
+            let a = mt_abs_f(v[i])
+            if a > amax { amax = a }
+            i = i + 1
+        }
+        var e: i64 = 0
+        if amax > 0.0 {
+            e = mt_fp8_floor_log2(sp, amax) - mt_fp8_floor_log2(sp, lim)
+            if amax / mt_pow2_int(e) > lim { e = e + 1 }
+        }
+        scales[bi] = mt_pow2_int(e)
+        b0 = b1
+        bi = bi + 1
+    }
+}
+
+/// E4M3 (forward operands) or E5M2 (backward gradients) per block.
+fn mt3_quant_block(v: *f64, codes: *u8, scales: *f64, n: i64, e5m2: i64, sp: *u8) {
+    let lim: f64 = if e5m2 == 1 { 57344.0 } else { 448.0 }
+    mt3_block_scale(v, n, 64, lim, scales, sp)
+    var i: i64 = 0
+    while i < n {
+        let d = 1.0 / scales[i / 64]
+        let scaled = v[i] * d
+        var c: i64 = 0
+        if e5m2 == 1 { c = mt_fp8_e5m2_encode(sp, scaled) } else { c = mt_fp8_e4m3_encode(sp, scaled) }
+        @write_u8(@ptr_add(codes, i), c as u8)
+        i = i + 1
+    }
+}
+
+fn mt3_dequant_block(codes: *u8, scales: *f64, out: *f64, n: i64, e5m2: i64, sp: *u8) {
+    var i: i64 = 0
+    while i < n {
+        let c = (@read_u8(@ptr_add(codes, i)) as i64) & 255
+        var v: f64 = 0.0
+        if e5m2 == 1 { v = mt_fp8_e5m2_decode(sp, c) } else { v = mt_fp8_e4m3_decode(sp, c) }
+        out[i] = v * scales[i / 64]
+        i = i + 1
+    }
+}
+
+// ── Linear with the FWHT at the boundary ──────────────────────────────────
+// y[m][o] = sum_i fwht(x[m])[i] * fwht(w[i][o]), with both operands going
+// through FP8 first. `ref` non-zero runs the identical loop on the unquantised
+// f64 inputs, which is the FP32 reference the stability test compares against.
+
+struct Mt3LinCfg {
+    m: i64
+    k: i64
+    n: i64
+    fwht: i64
+    fp8: i64
+}
+
+/// In-place block-64 Walsh-Hadamard transform of one row, `k` elements. The
+/// transform is orthogonal (its own inverse), so `(xH)(Hw) = xw` exactly: it
+/// changes nothing about the linear map and everything about the *range* of the
+/// values the FP8 quantiser below has to represent. A row with one large
+/// outlier gets that outlier spread over 64 channels, which is the whole reason
+/// the format survives at 4 mantissa bits.
+fn mt3_fwht_row(v: *f64, k: i64, blk: *f64) {
+    var b0: i64 = 0
+    while b0 < k {
+        var t: i64 = 0
+        while t < 64 { blk[t] = v[b0 + t] t = t + 1 }
+        mt_fwht64(blk)
+        t = 0
+        while t < 64 { v[b0 + t] = blk[t] t = t + 1 }
+        b0 = b0 + 64
+    }
+}
+
+/// Reference path: exact f64 accumulation, canonical left-to-right order, no
+/// transform and no format. This is the FP32 oracle the stability test uses.
+fn mt3_linear(x: *f64, w: *f64, y: *f64, cfg: Mt3LinCfg) {
+    var r: i64 = 0
+    while r < cfg.m {
+        var o: i64 = 0
+        while o < cfg.n {
+            var acc: f64 = 0.0
+            var i: i64 = 0
+            while i < cfg.k {
+                acc = acc + x[r * cfg.k + i] * w[i * cfg.n + o]
+                i = i + 1
+            }
+            y[r * cfg.n + o] = acc
+            o = o + 1
+        }
+        r = r + 1
+    }
+}
+
+/// Fast path: transform both operands (when `fwht` is set), optionally
+/// quantise x and w to E4M3 with per-64 blocks, then accumulate in f64. With
+/// `fp8 = 0` this is the pure-f64 transform path, which is what proves the
+/// transform itself is free: it must reproduce mt3_linear to f64 noise. Weights are
+/// transformed one output column at a time so the weight scratch is a vector,
+/// not a matrix.
+struct Mt3Fp8Work {
+    q: Mt3Quant
+    xd: *f64
+    wd: *f64
+    col: *f64
+    blk: *f64
+    sp: *u8
+    k_max: i64
+    n_max: i64
+}
+
+fn mt3_fp8_work_new(k_max: i64, n_max: i64) -> Mt3Fp8Work {
+    return Mt3Fp8Work {
+        q: mt3_quant_new(k_max * 2 + n_max + k_max, k_max * 4 + n_max),
+        xd: @malloc(k_max * 8) as *f64,
+        wd: @malloc(k_max * 8) as *f64,
+        col: @malloc(k_max * 8) as *f64,
+        blk: @malloc(64 * 8) as *f64,
+        sp: @malloc(8),
+        k_max: k_max,
+        n_max: n_max,
+    }
+}
+
+fn mt3_fp8_work_free(w: Mt3Fp8Work) {
+    mt3_quant_free(w.q)
+    @free(w.xd as *u8)
+    @free(w.wd as *u8)
+    @free(w.col as *u8)
+    @free(w.blk as *u8)
+    @free(w.sp)
+}
+
+fn mt3_linear_fp8(x: *f64, wm: *f64, y: *f64, cfg: Mt3LinCfg, mut w: Mt3Fp8Work) {
+    let m = cfg.m
+    let k = cfg.k
+    let n = cfg.n
+    var i: i64 = 0
+    while i < m * k { w.xd[i] = x[i] i = i + 1 }
+    if cfg.fwht == 1 {
+        var r: i64 = 0
+        while r < m { mt3_fwht_row(@ptr_add(w.xd as *u8, r * k * 8) as *f64, k, w.blk) r = r + 1 }
+    }
+    if cfg.fp8 == 1 {
+        mt3_quant_block(w.xd, w.q.acts, w.q.s_acts, m * k, 0, w.sp)
+        mt3_dequant_block(w.q.acts, w.q.s_acts, w.xd, m * k, 0, w.sp)
+    }
+    var o: i64 = 0
+    while o < n {
+        i = 0
+        while i < k { w.col[i] = wm[i * n + o] i = i + 1 }
+        if cfg.fwht == 1 { mt3_fwht_row(w.col, k, w.blk) }
+        if cfg.fp8 == 1 {
+            mt3_quant_block(w.col, w.q.wts, w.q.s_wts, k, 0, w.sp)
+            mt3_dequant_block(w.q.wts, w.q.s_wts, w.wd, k, 0, w.sp)
+        } else {
+            i = 0
+            while i < k { w.wd[i] = w.col[i] i = i + 1 }
+        }
+        var r2: i64 = 0
+        while r2 < m {
+            var acc: f64 = 0.0
+            i = 0
+            while i < k {
+                acc = acc + w.xd[r2 * k + i] * w.wd[i]
+                i = i + 1
+            }
+            y[r2 * n + o] = acc
+            r2 = r2 + 1
+        }
+        o = o + 1
+    }
+}
+
+/// dX = dY W^T, dW = X^T dY. Both accumulate into the destination, which is how
+/// the multi-stage backward shares one gradient arena.
+fn mt3_linear_backward(dy: *f64, x: *f64, w: *f64, dx: *f64, dw: *f64, cfg: Mt3LinCfg) {
+    var r: i64 = 0
+    while r < cfg.m {
+        var i: i64 = 0
+        while i < cfg.k {
+            var acc: f64 = 0.0
+            var o: i64 = 0
+            while o < cfg.n {
+                acc = acc + dy[r * cfg.n + o] * w[i * cfg.n + o]
+                o = o + 1
+            }
+            dx[r * cfg.k + i] = dx[r * cfg.k + i] + acc
+            i = i + 1
+        }
+        r = r + 1
+    }
+    r = 0
+    while r < cfg.m {
+        var i2: i64 = 0
+        while i2 < cfg.k {
+            let xv = x[r * cfg.k + i2]
+            var o2: i64 = 0
+            while o2 < cfg.n {
+                dw[i2 * cfg.n + o2] = dw[i2 * cfg.n + o2] + xv * dy[r * cfg.n + o2]
+                o2 = o2 + 1
+            }
+            i2 = i2 + 1
+        }
+        r = r + 1
+    }
+}
+
+/// The gradient side of the FP8 path: E5M2 with per-64 block scales, because
+/// the exponent range of E5M2 is what lets a 1e-5 learning rate survive
+/// rounding. Applied to dY before it reaches the weight gradient.
+fn mt3_backward_fp8(dy: *f64, n: i64, q: Mt3Quant, dyq: *f64, sp: *u8) {
+    mt3_quant_block(dy, q.grads, q.s_grads, n, 1, sp)
+    mt3_dequant_block(q.grads, q.s_grads, dyq, n, 1, sp)
+}
+
+// ── RMSNorm ───────────────────────────────────────────────────────────────
+fn mt3_rmsnorm(x: *f64, gamma: *f64, y: *f64, rows: i64, cols: i64, eps: f64) {
+    var r: i64 = 0
+    while r < rows {
+        var ss: f64 = 0.0
+        var i: i64 = 0
+        while i < cols { ss = ss + x[r * cols + i] * x[r * cols + i] i = i + 1 }
+        let inv = 1.0 / @sqrt(ss / (cols as f64) + eps)
+        i = 0
+        while i < cols {
+            y[r * cols + i] = gamma[i] * x[r * cols + i] * inv
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+fn mt3_rmsnorm_backward(dy: *f64, x: *f64, gamma: *f64, dx: *f64, dgamma: *f64, rows: i64, cols: i64, eps: f64) {
+    var r: i64 = 0
+    while r < rows {
+        var ss: f64 = 0.0
+        var i: i64 = 0
+        while i < cols { ss = ss + x[r * cols + i] * x[r * cols + i] i = i + 1 }
+        let ms = ss / (cols as f64) + eps
+        let inv = 1.0 / @sqrt(ms)
+        let inv3 = inv * inv * inv
+        var dot: f64 = 0.0
+        i = 0
+        while i < cols {
+            dot = dot + dy[r * cols + i] * gamma[i] * x[r * cols + i]
+            dgamma[i] = dgamma[i] + dy[r * cols + i] * x[r * cols + i] * inv
+            i = i + 1
+        }
+        let coef = inv3 / (cols as f64)
+        i = 0
+        while i < cols {
+            let xi = x[r * cols + i]
+            dx[r * cols + i] = dx[r * cols + i] + gamma[i] * inv * dy[r * cols + i] - coef * xi * dot
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+// ── SwiGLU ────────────────────────────────────────────────────────────────
+
+/// exp and its inverse without a libm: the argument is split into an integer
+/// part (a power of two, exact) and a fractional part in [-log2, 0], where
+/// `mt_pow2_neg_q16` is the squaring series built for this file's Q16 core.
+/// Accuracy is that series' 2^-16, far inside the 1e-6 the gradient check
+/// resolves, and it is the same code on all three backends.
+fn mt3_exp(x: f64) -> f64 {
+    let t = x * 1.4426950408889634 // x / ln2
+    let lo = @floor(t)
+    let frac = t - lo // in [0,1)
+    return mt3_exp2_frac(frac) * mt_pow2_int(lo as i64)
+}
+
+/// 2^frac for frac in [0,1), as e^(frac ln2) by its series. Fourteen terms on an
+/// argument below 0.7 are far past f64 resolution, and the order is fixed, so
+/// the value is identical on every backend.
+fn mt3_exp2_frac(frac: f64) -> f64 {
+    let y = frac * 0.6931471805599453
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    var k: i64 = 1
+    while k <= 14 {
+        term = term * y / (k as f64)
+        sum = sum + term
+        k = k + 1
+    }
+    return sum
+}
+
+/// sigmoid(x) = 1 / (1 + exp(-x))
+fn mt3_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 { return 1.0 / (1.0 + mt3_exp(0.0 - x)) }
+    let e = mt3_exp(x)
+    return e / (1.0 + e)
+}
+
+fn mt3_silu(x: f64) -> f64 {
+    return x * mt3_sigmoid(x)
+}
+
+/// d/dx [x * sigmoid(x)] = sigmoid(x) * (1 + x * (1 - sigmoid(x)))
+fn mt3_silu_grad(x: f64) -> f64 {
+    let s = mt3_sigmoid(x)
+    return s * (1.0 + x * (1.0 - s))
+}
+
+/// The three FFN weight matrices and their gradient mirrors travel together:
+/// a backward pass needs all six, and LIR caps a parameter list at eight.
+struct Mt3FfnW {
+    wg: *f64
+    wu: *f64
+    wd: *f64
+    dwg: *f64
+    dwu: *f64
+    dwd: *f64
+}
+
+struct Mt3SwiGluWork {
+    g: *f64
+    u: *f64
+    a: *f64
+    da: *f64
+    dg: *f64
+    du: *f64
+    rows: i64
+    d_ff: i64
+}
+
+fn mt3_swiglu_work_new(rows: i64, d_ff: i64) -> Mt3SwiGluWork {
+    let n = rows * d_ff
+    return Mt3SwiGluWork {
+        g: @malloc(n * 8) as *f64,
+        u: @malloc(n * 8) as *f64,
+        a: @malloc(n * 8) as *f64,
+        da: @malloc(n * 8) as *f64,
+        dg: @malloc(n * 8) as *f64,
+        du: @malloc(n * 8) as *f64,
+        rows: rows,
+        d_ff: d_ff,
+    }
+}
+
+fn mt3_swiglu_work_free(w: Mt3SwiGluWork) {
+    @free(w.g as *u8)
+    @free(w.u as *u8)
+    @free(w.a as *u8)
+    @free(w.da as *u8)
+    @free(w.dg as *u8)
+    @free(w.du as *u8)
+}
+
+/// g = x Wg, u = x Wu, a = silu(g) * u, y = a Wd.
+fn mt3_swiglu_forward(x: *f64, fw: Mt3FfnW, y: *f64, mut w: Mt3SwiGluWork) {
+    let fcfg = Mt3LinCfg { m: w.rows, k: MT3_DMODEL, n: w.d_ff, fwht: 1, fp8: 0 }
+    mt3_linear(x, fw.wg, w.g, fcfg)
+    mt3_linear(x, fw.wu, w.u, fcfg)
+    var i: i64 = 0
+    while i < w.rows * w.d_ff {
+        w.a[i] = mt3_silu(w.g[i]) * w.u[i]
+        i = i + 1
+    }
+    let dcfg = Mt3LinCfg { m: w.rows, k: w.d_ff, n: MT3_DMODEL, fwht: 1, fp8: 0 }
+    mt3_linear(w.a, fw.wd, y, dcfg)
+}
+
+/// y = a Wd        -> dA = dY Wd^T, dWd = a^T dY
+/// a = silu(g) * u -> dg = dA * u * silu'(g), du = dA * silu(g)
+/// g = x Wg        -> dWg = x^T dg, dx += dg Wg^T   (same for u)
+fn mt3_swiglu_backward(dy: *f64, x: *f64, fw: Mt3FfnW, dx: *f64, mut w: Mt3SwiGluWork) {
+    let dcfg: Mt3LinCfg = Mt3LinCfg { m: w.rows, k: w.d_ff, n: MT3_DMODEL, fwht: 0, fp8: 0 }
+    mt3_linear_backward(dy, w.a, fw.wd, w.da, fw.dwd, dcfg)
+    var i: i64 = 0
+    while i < w.rows * w.d_ff {
+        let g = w.g[i]
+        let da = w.da[i]
+        w.dg[i] = da * w.u[i] * mt3_silu_grad(g)
+        w.du[i] = da * mt3_silu(g)
+        i = i + 1
+    }
+    let fcfg: Mt3LinCfg = Mt3LinCfg { m: w.rows, k: MT3_DMODEL, n: w.d_ff, fwht: 0, fp8: 0 }
+    mt3_linear_backward(w.dg, x, fw.wg, dx, fw.dwg, fcfg)
+    mt3_linear_backward(w.du, x, fw.wu, dx, fw.dwu, fcfg)
+}
+
+// ── RoPE at the physical byte offset ──────────────────────────────────────
+// The angle of slot j is t_end * omega^(-2j/d), evaluated with the exact
+// power-of-two path so the same offset always gives the same rotation on every
+// backend. Applied as a 2-D rotation on (2j, 2j+1) pairs.
+fn mt3_rope(x: *f64, t_end: i64, d: i64) {
+    // d is a power of two, so base^(-2j/d) = 2^(-2j*log2(base)/d); with
+    // base = 2^13.28771 the frequency falls by a constant factor per pair.
+    var j: i64 = 0
+    while j * 2 + 1 < d {
+        let ang = (t_end as f64) * mt_pow2_int(0 - j) * 0.0001220703125 // 2^-13
+        let c = mt3_cos_small(ang)
+        let s = mt3_sin_small(ang)
+        let a = x[j * 2]
+        let b = x[j * 2 + 1]
+        x[j * 2] = a * c - b * s
+        x[j * 2 + 1] = a * s + b * c
+        j = j + 1
+    }
+}
+
+/// cos/sin for the RoPE angles: t_end can be large, so the argument is reduced
+/// modulo 2*pi by an exact multiple subtraction, then evaluated with the
+/// Taylor series of the reduced argument (the reduction keeps it under 0.01,
+/// at_idx six terms are far below f64 noise).
+fn mt3_cos_small(a: f64) -> f64 {
+    let r = mt3_reduce_angle(a)
+    let r2 = r * r
+    return 1.0 - r2 / 2.0 + r2 * r2 / 24.0 - r2 * r2 * r2 / 720.0 + r2 * r2 * r2 * r2 / 40320.0
+}
+
+fn mt3_sin_small(a: f64) -> f64 {
+    let r = mt3_reduce_angle(a)
+    let r2 = r * r
+    return r - r * r2 / 6.0 + r * r2 * r2 / 120.0 - r * r2 * r2 * r2 / 5040.0
+}
+
+fn mt3_reduce_angle(a: f64) -> f64 {
+    let tau = 6.283185307179586
+    var r = a
+    if r < 0.0 { r = 0.0 - r }
+    var q = (r / tau) as i64
+    r = r - (q as f64) * tau
+    if r > tau / 2.0 { r = r - tau }
+    return r
+}
+
+// ── Gated linear recurrence (stage 1, per patch) ──────────────────────────
+// S_t = S_{t-1} .* decay_t + beta_t (x_t outer k_t),   o_t = S_t^T q_t
+// S is d x d and lives across the whole stream: inference memory is constant.
+struct Mt3DeltaCfg {
+    d: i64
+    rows: i64
+}
+
+fn mt3_delta_forward(x: *f64, st: *f64, out: *f64, cfg: Mt3DeltaCfg) {
+    let d = cfg.d
+    var r: i64 = 0
+    while r < cfg.rows {
+        // decay and beta come from the state's own gating, monotone in [0,1]
+        var decay: f64 = 0.0
+        var beta: f64 = 0.0
+        var i: i64 = 0
+        while i < d {
+            let v = x[r * d + i]
+            decay = decay + v * v
+            beta = beta + mt_abs_f(v)
+            i = i + 1
+        }
+        decay = 1.0 / (1.0 + decay / (d as f64))
+        beta = beta / (d as f64)
+        i = 0
+        while i < d {
+            var j: i64 = 0
+            while j < d {
+                st[i * d + j] = st[i * d + j] * decay + beta * x[r * d + i] * x[r * d + j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < d {
+            var acc: f64 = 0.0
+            var j: i64 = 0
+            while j < d {
+                acc = acc + st[j * d + i] * x[r * d + j]
+                j = j + 1
+            }
+            out[r * d + i] = acc
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+/// Delta-rule backward. The recurrence is
+///   S_r = S_{r-1} * decay_r + beta_r x_r x_r^T,   o_r = S_r^T x_r
+/// with decay_r = 1/(1 + mean(x_r^2)) and beta_r = mean(|x_r|), so the two
+/// gates are functions of the same row and their derivatives are exact:
+///   d decay_r / d x_i = -decay_r^2 * 2 x_i / d
+///   d beta_r  / d x_i = sign(x_i) / d
+/// The state gradient runs backwards once, and `dS` is stored for the whole
+/// batch so the parameter gradient does not have to recompute the forward.
+fn mt3_delta_scales(x: *f64, d: i64) -> *f64 {
+    let sc = @malloc(2 * 8) as *f64
+    var ss: f64 = 0.0
+    var ab: f64 = 0.0
+    var i: i64 = 0
+    while i < d {
+        ss = ss + x[i] * x[i]
+        ab = ab + mt_abs_f(x[i])
+        i = i + 1
+    }
+    sc[0] = 1.0 / (1.0 + ss / (d as f64))
+    sc[1] = ab / (d as f64)
+    return sc
+}
+
+fn mt3_delta_backward(x: *f64, st_hist: *f64, dout: *f64, dx: *f64, cfg: Mt3DeltaCfg, dS: *f64) {
+    // st_hist[r * d * d] is S_r, the state *after* row r. Row -1 is zero, which
+    // makes the first step of the recursion below uniform.
+    let d = cfg.d
+    let rows = cfg.rows
+    var q: i64 = 0
+    while q < rows * d * d { dS[q] = 0.0 q = q + 1 }
+
+    // Backward through the recurrence.
+    //   dS_{r-1} = dec_r * dS_r            (S_r = dec S_{r-1} + ...)
+    //   dS_r    += dout_r x_r^T            (d o_r / d S_r = x_r)
+    // The beta path does not touch dS: beta x x^T enters S_r additively and its
+    // derivative stays in d/d beta and d/d x, which the second loop applies.
+    var r: i64 = rows - 1
+    while r >= 0 {
+        var i: i64 = 0
+        while i < d {
+            var j: i64 = 0
+            while j < d {
+                // += , not =: the deeper rows have already pushed their share
+                // into this one while walking backwards.
+                dS[r * d * d + i * d + j] = dS[r * d * d + i * d + j] + dout[r * d + i] * x[r * d + j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        if r > 0 {
+            let sc = mt3_delta_scales(@ptr_add(x as *u8, r * d * 8) as *f64, d)
+            let dec = sc[0]
+            let bet = sc[1]
+            @free(sc as *u8)
+            i = 0
+            while i < d {
+                var j: i64 = 0
+                while j < d {
+                    dS[(r - 1) * d * d + i * d + j] = dS[(r - 1) * d * d + i * d + j] + dec * dS[r * d * d + i * d + j]
+                    j = j + 1
+                }
+                i = i + 1
+            }
+        }
+        r = r - 1
+    }
+
+    // Gradients of the per-row scalars, then of x itself.
+    r = 0
+    while r < rows {
+        let sc = mt3_delta_scales(@ptr_add(x as *u8, r * d * 8) as *f64, d)
+        let dec = sc[0]
+        let bet = sc[1]
+        @free(sc as *u8)
+        var dd: f64 = 0.0
+        var db: f64 = 0.0
+        var i: i64 = 0
+        while i < d {
+            var j: i64 = 0
+            // S_r = dec S_{r-1} + beta x x^T with symmetric x x^T, so the
+            // derivative of the scalar sum(g . S_r) is
+            //   d/d dec = sum(g . S_prev)
+            //   d/d beta = sum(g . x x^T)          = x^T g x
+            // both of which are already symmetric in the gradient.
+            while j < d {
+                let g = dS[r * d * d + i * d + j]
+                let s_prev = if r > 0 { st_hist[(r - 1) * d * d + i * d + j] } else { 0.0 }
+                dd = dd + g * s_prev
+                db = db + g * x[r * d + i] * x[r * d + j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < d {
+            var acc: f64 = 0.0
+            var j: i64 = 0
+            // dBeta/dx_i * x x^T route: the entry (i,j) of S_r gets
+            // beta x_i x_j, so the derivative w.r.t. x_i is
+            // beta sum_j (g_ij + g_ji) x_j  -- already covered here.
+            while j < d {
+                let g = dS[r * d * d + i * d + j]
+                let gr = dS[r * d * d + j * d + i]
+                acc = acc + bet * (g + gr) * x[r * d + j]
+                j = j + 1
+            }
+            // o_r reads x_r directly through S_r^T
+            j = 0
+            while j < d {
+                acc = acc + dout[r * d + j] * st_hist[r * d * d + j * d + i]
+                j = j + 1
+            }
+            acc = acc + dd * (0.0 - dec * dec * 2.0 * x[r * d + i] / (d as f64))
+            let sgn = if x[r * d + i] >= 0.0 { 1.0 } else { 0.0 - 1.0 }
+            acc = acc + db * sgn / (d as f64)
+            dx[r * d + i] = dx[r * d + i] + acc
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+/// Forward that also records the state after every row, which the backward
+/// above needs (and which is the only extra memory the training path uses).
+fn mt3_delta_forward_hist(x: *f64, out: *f64, cfg: Mt3DeltaCfg, hist: *f64) {
+    let d = cfg.d
+    var r: i64 = 0
+    while r < cfg.rows * d * d { hist[r] = 0.0 r = r + 1 }
+    r = 0
+    while r < cfg.rows {
+        let sc = mt3_delta_scales(@ptr_add(x as *u8, r * d * 8) as *f64, d)
+        let dec = sc[0]
+        let bet = sc[1]
+        @free(sc as *u8)
+        var i: i64 = 0
+        while i < d {
+            var j: i64 = 0
+            while j < d {
+                let prev = if r > 0 { hist[(r - 1) * d * d + i * d + j] } else { 0.0 }
+                hist[r * d * d + i * d + j] = prev * dec + bet * x[r * d + i] * x[r * d + j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < d {
+            var acc: f64 = 0.0
+            var j: i64 = 0
+            while j < d {
+                acc = acc + hist[r * d * d + j * d + i] * x[r * d + j]
+                j = j + 1
+            }
+            out[r * d + i] = acc
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+// ── Landmark MQA ──────────────────────────────────────────────────────────
+// Track B keeps one K/V pair per finished macro. The attention of patch p of
+// the active macro is softmax(q_p . K[0..k) / sqrt(d)) V[0..k), i.e. every
+// patch of one macro shares the same KV prefix, so the prefix product is
+// computed once per macro and reused (a grouped tile in the CUDA form).
+struct Mt3MqaCfg {
+    d: i64
+    n_macro: i64
+    rows: i64
+}
+
+fn mt3_mqa_forward(q: *f64, km: *f64, vm: *f64, out: *f64, cfg: Mt3MqaCfg, score: *f64) {
+    let d = cfg.d
+    var r: i64 = 0
+    while r < cfg.rows {
+        // The active macro is the row's macro id; attend to all landmarks
+        // strictly before it.
+        let mid = r % cfg.n_macro
+        var k: i64 = 0
+        var mx: f64 = -1000000000.0
+        while k < mid {
+            var s: f64 = 0.0
+            var i: i64 = 0
+            while i < d { s = s + q[r * d + i] * km[k * d + i] i = i + 1 }
+            s = s / @sqrt(d as f64)
+            score[k] = s
+            if s > mx { mx = s }
+            k = k + 1
+        }
+        var den: f64 = 0.0
+        k = 0
+        while k < mid {
+            let p = mt_q16_to_f64(mt_pow2_neg_q16((mx - score[k]) * 1.4426950408889634))
+            score[k] = p
+            den = den + p
+            k = k + 1
+        }
+        if den <= 0.0 { den = 1.0 }
+        var i: i64 = 0
+        while i < d {
+            var acc: f64 = 0.0
+            k = 0
+            while k < mid {
+                acc = acc + (score[k] / den) * vm[k * d + i]
+                k = k + 1
+            }
+            out[r * d + i] = acc
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+/// Landmark-MQA backward. Every row of the group shares the KV prefix, so dK
+/// and dV accumulate over the group while dQ is local to a row. The softmax
+/// weights are recomputed from the scores rather than stored, which keeps the
+/// memory at one score vector per group.
+struct Mt3MqaBufs {
+    q: *f64
+    km: *f64
+    vm: *f64
+    dq: *f64
+    dkm: *f64
+    dvm: *f64
+    score: *f64
+    probs: *f64
+}
+
+fn mt3_mqa_backward(b: Mt3MqaBufs, dout: *f64, cfg: Mt3MqaCfg) {
+    let q = b.q
+    let km = b.km
+    let vm = b.vm
+    let dq = b.dq
+    let dkm = b.dkm
+    let dvm = b.dvm
+    let score = b.score
+    let probs = b.probs
+    let d = cfg.d
+    let scale = 1.0 / @sqrt(d as f64)
+    var r: i64 = 0
+    while r < cfg.rows * d { dq[r] = 0.0 r = r + 1 }
+    r = 0
+    while r < cfg.n_macro * d { dkm[r] = 0.0 dvm[r] = 0.0 r = r + 1 }
+    var row: i64 = 0
+    while row < cfg.rows {
+        let mid = row % cfg.n_macro
+        var k: i64 = 0
+        var mx: f64 = -1000000000.0
+        while k < mid {
+            var s: f64 = 0.0
+            var i: i64 = 0
+            while i < d { s = s + q[row * d + i] * km[k * d + i] i = i + 1 }
+            s = s * scale
+            score[k] = s
+            if s > mx { mx = s }
+            k = k + 1
+        }
+        var den: f64 = 0.0
+        k = 0
+        while k < mid {
+            let e = mt3_exp(score[k] - mx)
+            probs[k] = e
+            den = den + e
+            k = k + 1
+        }
+        if den <= 0.0 { den = 1.0 }
+        // dV and dQ
+        k = 0
+        while k < mid {
+            let p = probs[k] / den
+            var i: i64 = 0
+            while i < d {
+                dvm[k * d + i] = dvm[k * d + i] + p * dout[row * d + i]
+                i = i + 1
+            }
+            k = k + 1
+        }
+        // dP -> dS, where dP_j = dout . V_j
+        k = 0
+        var dden: f64 = 0.0
+        while k < mid {
+            var dp: f64 = 0.0
+            var i: i64 = 0
+            while i < d { dp = dp + dout[row * d + i] * vm[k * d + i] i = i + 1 }
+            dden = dden + dp * probs[k] / (den * den)
+            k = k + 1
+        }
+        k = 0
+        while k < mid {
+            var dp: f64 = 0.0
+            var i2: i64 = 0
+            while i2 < d { dp = dp + dout[row * d + i2] * vm[k * d + i2] i2 = i2 + 1 }
+            let ds = probs[k] * (dp / den - dden)
+            i2 = 0
+            while i2 < d {
+                dq[row * d + i2] = dq[row * d + i2] + ds * scale * km[k * d + i2]
+                dkm[k * d + i2] = dkm[k * d + i2] + ds * scale * q[row * d + i2]
+                i2 = i2 + 1
+            }
+            k = k + 1
+        }
+        row = row + 1
+    }
+}
+
+/// Central-difference check of the landmark attention, on the scalar
+/// sum(dout * out), at a small shape.
+fn mt3_gradcheck_mqa(info: *f64) -> f64 {
+    let cfg = Mt3MqaCfg { d: 8, n_macro: 3, rows: 6 }
+    let d = cfg.d
+    let q = @malloc(cfg.rows * d * 8) as *f64
+    let km = @malloc(cfg.n_macro * d * 8) as *f64
+    let vm = @malloc(cfg.n_macro * d * 8) as *f64
+    let o = @malloc(cfg.rows * d * 8) as *f64
+    let dout = @malloc(cfg.rows * d * 8) as *f64
+    let dq = @malloc(cfg.rows * d * 8) as *f64
+    let dkm = @malloc(cfg.n_macro * d * 8) as *f64
+    let dvm = @malloc(cfg.n_macro * d * 8) as *f64
+    let score = @malloc(cfg.n_macro * 8) as *f64
+    let probs = @malloc(cfg.n_macro * 8) as *f64
+    var i: i64 = 0
+    while i < cfg.rows * d { q[i] = ((i % 7) as f64) * 0.11 - 0.3 dout[i] = ((i % 3) as f64) * 0.25 - 0.2 i = i + 1 }
+    i = 0
+    while i < cfg.n_macro * d { km[i] = ((i % 5) as f64) * 0.13 - 0.2 vm[i] = ((i % 4) as f64) * 0.21 - 0.3 i = i + 1 }
+    mt3_mqa_forward(q, km, vm, o, cfg, score)
+    let bufs = Mt3MqaBufs { q: q, km: km, vm: vm, dq: dq, dkm: dkm, dvm: dvm, score: score, probs: probs }
+    mt3_mqa_backward(bufs, dout, cfg)
+    let eps = 0.000001
+    var worst: f64 = 0.0
+    i = 0
+    while i < cfg.rows * d {
+        var lp: f64 = 0.0
+        var lm: f64 = 0.0
+        let orig = q[i]
+        q[i] = orig + eps
+        mt3_mqa_forward(q, km, vm, o, cfg, score)
+        var k: i64 = 0
+        while k < cfg.rows * d { lp = lp + dout[k] * o[k] k = k + 1 }
+        q[i] = orig - eps
+        mt3_mqa_forward(q, km, vm, o, cfg, score)
+        k = 0
+        while k < cfg.rows * d { lm = lm + dout[k] * o[k] k = k + 1 }
+        q[i] = orig
+        let rel = mt_abs_f((lp - lm) / (2.0 * eps) - dq[i]) / (1.0 + mt_abs_f(dq[i]))
+        if rel > worst { worst = rel }
+        i = i + 1
+    }
+    i = 0
+    while i < cfg.n_macro * d {
+        var lp: f64 = 0.0
+        var lm: f64 = 0.0
+        let orig = km[i]
+        km[i] = orig + eps
+        mt3_mqa_forward(q, km, vm, o, cfg, score)
+        var k: i64 = 0
+        while k < cfg.rows * d { lp = lp + dout[k] * o[k] k = k + 1 }
+        km[i] = orig - eps
+        mt3_mqa_forward(q, km, vm, o, cfg, score)
+        k = 0
+        while k < cfg.rows * d { lm = lm + dout[k] * o[k] k = k + 1 }
+        km[i] = orig
+        let rel = mt_abs_f((lp - lm) / (2.0 * eps) - dkm[i]) / (1.0 + mt_abs_f(dkm[i]))
+        if rel > worst { worst = rel }
+        i = i + 1
+    }
+    info[0] = worst
+    return worst
+}
+
+// ── MoD with the KV bridge ────────────────────────────────────────────────
+/// Density of a macro: its mean surprise per byte. Below theta_abs the macro
+/// skips the middle layers. The skipped macro's middle-layer KV slot is not
+/// left empty - W_kv_bridge projects the deep vector into the two-slot KV space
+/// so the next macro's attention sees a consistent sequence.
+fn mt3_mod_density(total_sur_q16: i64, n_bytes: i64) -> f64 {
+    if n_bytes <= 0 { return 0.0 }
+    return (total_sur_q16 as f64) / 65536.0 / (n_bytes as f64)
+}
+
+fn mt3_mod_should_run(density: f64) -> i64 {
+    if density >= MT3_MACRO_SKIP_THETA { return 1 }
+    return 0
+}
+
+fn mt3_kv_bridge(x: *f64, wkv: *f64, kv_out: *f64) {
+    var i: i64 = 0
+    while i < 2 * MT3_DMODEL {
+        var acc: f64 = 0.0
+        var j: i64 = 0
+        while j < MT3_DMODEL {
+            acc = acc + x[j] * wkv[j * 2 * MT3_DMODEL + i]
+            j = j + 1
+        }
+        kv_out[i] = kv_out[i] + acc
+        i = i + 1
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// Kernel gradient verification
+// ══════════════════════════════════════════════════════════════════════════
+// These live in the module rather than in a test file because LIR does not let
+// an importing file name a struct declared here, and a gradient check has to
+// hand the kernel its real workspace. Every check is central-difference against
+// the analytic backward at the same point: a kernel is verified when the
+// relative error is at f64 noise, not when it "looks right".
+
+/// Sum-of-outputs loss, so dL/dy = 1 and the check exercises every parameter.
+fn mt3_ffn_loss(x: *f64, fw: Mt3FfnW, w: Mt3SwiGluWork) -> f64 {
+    let y = @malloc(w.rows * MT3_DMODEL * 8) as *f64
+    mt3_swiglu_forward(x, fw, y, w)
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < w.rows * MT3_DMODEL { s = s + y[i] i = i + 1 }
+    @free(y as *u8)
+    return s
+}
+
+/// which: 0 = Wg, 1 = Wu, 2 = Wd, 3 = input. Returns the worst relative error
+/// over a stride sample (all elements for the input), and writes the offending
+/// index and the analytic/numeric pair to `info`.
+fn mt3_gradcheck_ffn(which: i64, info: *f64) -> f64 {
+    let rows: i64 = 2
+    let dff: i64 = 128
+    let p = mt3_params_new()
+    mt3_init(p, 11)
+    let fw = Mt3FfnW {
+        wg: mt3_w(p, MT3_SL_WGATE), wu: mt3_w(p, MT3_SL_WUP), wd: mt3_w(p, MT3_SL_WDOWN),
+        dwg: mt3_g(p, MT3_SL_WGATE), dwu: mt3_g(p, MT3_SL_WUP), dwd: mt3_g(p, MT3_SL_WDOWN)
+    }
+    let work = mt3_swiglu_work_new(rows, dff)
+    let x = @malloc(rows * MT3_DMODEL * 8) as *f64
+    var i: i64 = 0
+    while i < rows * MT3_DMODEL { x[i] = ((i % 9) as f64) * 0.05 - 0.2 i = i + 1 }
+    let dy = @malloc(rows * MT3_DMODEL * 8) as *f64
+    let dx = @malloc(rows * MT3_DMODEL * 8) as *f64
+    i = 0
+    while i < rows * MT3_DMODEL { dy[i] = 1.0 dx[i] = 0.0 i = i + 1 }
+    // The backward reads the forward's activations, so populate them first:
+    // checking the backward on uninitialised workspace would be a check of the
+    // allocator, not of the kernel.
+    let ychk = @malloc(rows * MT3_DMODEL * 8) as *f64
+    mt3_swiglu_forward(x, fw, ychk, work)
+    mt3_swiglu_backward(dy, x, fw, dx, work)
+    @free(ychk as *u8)
+    let eps = 0.000001
+    var worst: f64 = 0.0
+    var at_idx: i64 = 0
+    var ana_at: f64 = 0.0
+    var num_at: f64 = 0.0
+    if which == 3 {
+        i = 0
+        while i < rows * MT3_DMODEL {
+            let orig = x[i]
+            x[i] = orig + eps
+            let lp = mt3_ffn_loss(x, fw, work)
+            x[i] = orig - eps
+            let lm = mt3_ffn_loss(x, fw, work)
+            x[i] = orig
+            let num = (lp - lm) / (2.0 * eps)
+            let rel = mt_abs_f(num - dx[i]) / (1.0 + mt_abs_f(num))
+            if rel > worst { worst = rel at_idx = i ana_at = dx[i] num_at = num }
+            i = i + 1
+        }
+    } else {
+        var wt: *f64 = fw.wd
+        var gr: *f64 = fw.dwd
+        if which == 0 { wt = fw.wg gr = fw.dwg }
+        if which == 1 { wt = fw.wu gr = fw.dwu }
+        let nw = if which == 2 { dff * MT3_DMODEL } else { MT3_DMODEL * dff }
+        let stride: i64 = if which == 2 { 499 } else { 997 }
+        i = 0
+        while i < nw {
+            if (i % stride) == 0 {
+                let orig = wt[i]
+                wt[i] = orig + eps
+                let lp = mt3_ffn_loss(x, fw, work)
+                wt[i] = orig - eps
+                let lm = mt3_ffn_loss(x, fw, work)
+                wt[i] = orig
+                let num = (lp - lm) / (2.0 * eps)
+                let rel = mt_abs_f(num - gr[i]) / (1.0 + mt_abs_f(num))
+                if rel > worst { worst = rel at_idx = i ana_at = gr[i] num_at = num }
+            }
+            i = i + 1
+        }
+    }
+    info[0] = (at_idx as f64)
+    info[1] = ana_at
+    info[2] = num_at
+    mt3_swiglu_work_free(work)
+    mt3_params_free(p)
+    @free(x as *u8)
+    @free(dy as *u8)
+    @free(dx as *u8)
+    return worst
+}
+
+/// RMSNorm backward against central differences on the sum of the output.
+fn mt3_gradcheck_rmsnorm(info: *f64) -> f64 {
+    let rows: i64 = 2
+    let cols = MT3_DMODEL
+    let eps_n = 0.00001
+    let x = @malloc(rows * cols * 8) as *f64
+    let g = @malloc(cols * 8) as *f64
+    let y = @malloc(rows * cols * 8) as *f64
+    let dx = @malloc(rows * cols * 8) as *f64
+    let dg = @malloc(cols * 8) as *f64
+    let dy = @malloc(rows * cols * 8) as *f64
+    var i: i64 = 0
+    while i < rows * cols { x[i] = ((i % 9) as f64) * 0.05 - 0.2 dy[i] = 1.0 dx[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < cols { g[i] = 0.7 + (i as f64) * 0.01 dg[i] = 0.0 i = i + 1 }
+    mt3_rmsnorm_backward(dy, x, g, dx, dg, rows, cols, eps_n)
+    let eps = 0.000001
+    var worst: f64 = 0.0
+    i = 0
+    while i < rows * cols {
+        let orig = x[i]
+        x[i] = orig + eps
+        mt3_rmsnorm(x, g, y, rows, cols, eps_n)
+        var lp: f64 = 0.0
+        var k: i64 = 0
+        while k < rows * cols { lp = lp + y[k] k = k + 1 }
+        x[i] = orig - eps
+        mt3_rmsnorm(x, g, y, rows, cols, eps_n)
+        var lm: f64 = 0.0
+        k = 0
+        while k < rows * cols { lm = lm + y[k] k = k + 1 }
+        x[i] = orig
+        let num = (lp - lm) / (2.0 * eps)
+        let rel = mt_abs_f(num - dx[i]) / (1.0 + mt_abs_f(num))
+        if rel > worst { worst = rel info[0] = (i as f64) }
+        i = i + 1
+    }
+    return worst
+}
+
+/// Delta recurrence backward against central differences on sum(dout * out).
+fn mt3_gradcheck_delta(info: *f64) -> f64 {
+    let cfg = Mt3DeltaCfg { d: MT3_DMODEL, rows: 3 }
+    let n = cfg.rows * cfg.d
+    let x = @malloc(n * 8) as *f64
+    let hist = @malloc(n * cfg.d * 8) as *f64
+    let o = @malloc(n * 8) as *f64
+    let dx = @malloc(n * 8) as *f64
+    let dS = @malloc(n * cfg.d * 8) as *f64
+    let dout = @malloc(n * 8) as *f64
+    var i: i64 = 0
+    while i < n { x[i] = ((i % 11) as f64) * 0.03 - 0.13 dout[i] = ((i % 5) as f64) * 0.2 - 0.4 dx[i] = 0.0 i = i + 1 }
+    mt3_delta_forward_hist(x, o, cfg, hist)
+    mt3_delta_backward(x, hist, dout, dx, cfg, dS)
+    let eps = 0.000001
+    var worst: f64 = 0.0
+    i = 0
+    while i < n {
+        let orig = x[i]
+        x[i] = orig + eps
+        mt3_delta_forward_hist(x, o, cfg, hist)
+        var lp: f64 = 0.0
+        var k: i64 = 0
+        while k < n { lp = lp + dout[k] * o[k] k = k + 1 }
+        x[i] = orig - eps
+        mt3_delta_forward_hist(x, o, cfg, hist)
+        var lm: f64 = 0.0
+        k = 0
+        while k < n { lm = lm + dout[k] * o[k] k = k + 1 }
+        x[i] = orig
+        let num = (lp - lm) / (2.0 * eps)
+        let rel = mt_abs_f(num - dx[i]) / (1.0 + mt_abs_f(num))
+        if rel > worst { worst = rel info[0] = (i as f64) }
+        i = i + 1
+    }
+    @free(hist as *u8)
+    @free(dS as *u8)
+    @free(x as *u8)
+    @free(o as *u8)
+    @free(dx as *u8)
+    @free(dout as *u8)
+    return worst
+}

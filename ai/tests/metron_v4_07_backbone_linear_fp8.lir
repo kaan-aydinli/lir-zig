@@ -1,0 +1,47 @@
+// backends: native,vm,c
+import "../src/metron_v4/metron_v4_backbone.lir"
+
+// METRON-v4 test 6: backbone linear, the FWHT round trip and the E4M3 path against it.
+fn main() -> i64 {
+    let p = mt3_params_new()
+    mt3_init(p, 3)
+    let sp = @malloc(8)
+    let m: i64 = 2
+    let k: i64 = 64
+    let n: i64 = 64
+    let x = @malloc(m * k * 8) as *f64
+    let w = @malloc(k * n * 8) as *f64
+    let y = @malloc(m * n * 8) as *f64
+    let y2 = @malloc(m * n * 8) as *f64
+    var i: i64 = 0
+    while i < m * k { x[i] = ((i % 13) as f64) * 0.1 - 0.6 i = i + 1 }
+    i = 0
+    while i < k * n { w[i] = ((i % 7) as f64) * 0.05 - 0.15 i = i + 1 }
+    let cfg = Mt3LinCfg { m: m, k: k, n: n, fwht: 0, fp8: 0 }
+    mt3_linear(x, w, y, cfg)
+    var nrm: f64 = 0.0
+    i = 0
+    while i < m * n { nrm = nrm + y[i] * y[i] i = i + 1 }
+    print("ref_norm=") mt_print_fixed(@sqrt(nrm), 4) println("")
+    // fwht path must be *bit*-close to the plain path: xH H w = x w
+    let fw = mt3_fp8_work_new(m * k, n)
+    let cfgf = Mt3LinCfg { m: m, k: k, n: n, fwht: 1, fp8: 0 }
+    mt3_linear_fp8(x, w, y2, cfgf, fw)
+    var dmax: f64 = 0.0
+    var y0: f64 = 0.0
+    i = 0
+    while i < m * n { let d = mt_abs_f(y[i] - y2[i]) if d > dmax { dmax = d } if i == 0 { y0 = y2[0] } i = i + 1 }
+    print("fwht_roundtrip_maxdiff=") mt_print_fixed(dmax, 9) print(" y2[0]=") mt_print_fixed(y0, 6) println("")
+    // now the same matmul through E4M3
+    let y3 = @malloc(m * n * 8) as *f64
+    let cfgq = Mt3LinCfg { m: m, k: k, n: n, fwht: 1, fp8: 1 }
+    mt3_linear_fp8(x, w, y3, cfgq, fw)
+    var rel: f64 = 0.0
+    var num: f64 = 0.0
+    var den: f64 = 0.0
+    i = 0
+    while i < m * n { let d = y[i] - y3[i] num = num + d * d den = den + y[i] * y[i] i = i + 1 }
+    rel = @sqrt(num) / @sqrt(den)
+    print("e4m3_rel_err=") mt_print_fixed(rel, 6) println("")
+    return 0
+}

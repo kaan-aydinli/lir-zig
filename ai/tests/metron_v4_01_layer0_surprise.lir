@@ -1,0 +1,144 @@
+// backends: native,vm,c
+// Layer 0 smoke: priors, surprise plane, boundary flags, determinism and the
+// streaming/batched scan equivalence. Prints a fixed transcript that the test
+// runner compares against .expected on every backend.
+import "../src/metron_v4/metron_v4_layer0.lir"
+
+/// A small-vocabulary corpus: the same eight words cycling with drift, spaces
+/// at word boundaries and a newline every few words. Repetition is what a
+/// context model can learn, and it is also what the boundary engine has to
+/// handle, so a corpus without it would test neither.
+fn fill_text(buf: *i64, n: i64) -> i64 {
+    // "the quick brown fox jumps over lazy dog " read straight from the literal,
+    // with the word boundaries at 4, 10, 16, 20, 26, 31, 36 and 40
+    let wb0: i64 = 4
+    let wb1: i64 = 10
+    let wb2: i64 = 16
+    let wb3: i64 = 20
+    let wb4: i64 = 26
+    let wb5: i64 = 31
+    let wb6: i64 = 36
+    let wb7: i64 = 40
+    var seed: i64 = 12345
+    var i: i64 = 0
+    var w: i64 = 0
+    var pos: i64 = 0
+    var nl: i64 = 0
+    while i < n {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        if pos == 0 { w = (seed >> 9) % 8 }
+        var lo: i64 = 0
+        var hi: i64 = wb0
+        if w == 1 { lo = wb0 hi = wb1 }
+        if w == 2 { lo = wb1 hi = wb2 }
+        if w == 3 { lo = wb2 hi = wb3 }
+        if w == 4 { lo = wb3 hi = wb4 }
+        if w == 5 { lo = wb4 hi = wb5 }
+        if w == 6 { lo = wb5 hi = wb6 }
+        if w == 7 { lo = wb6 hi = wb7 }
+        buf[i] = @string_char_at("the quick brown fox jumps over lazy dog ", lo + pos)
+        pos = pos + 1
+        if lo + pos >= hi {
+            pos = 0
+            nl = nl + 1
+            // Sentence end every few words: a newline the format will close a
+            // macro on, so the stream exercises both boundary rules.
+            if nl % 7 == 0 {
+                i = i + 1
+                if i < n { buf[i] = 10 }
+                nl = 0
+            }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn compare(sa: *i64, pa: *u8, ma: *u8, sb: *i64, pb: *u8, mb: *u8, n: i64, tag: string) {
+    var i: i64 = 0
+    var first: i64 = -1
+    var ns: i64 = 0
+    var nb: i64 = 0
+    while i < n {
+        if sa[i] != sb[i] {
+            ns = ns + 1
+            if first < 0 { first = i }
+        }
+        if @read_u8(@ptr_add(pa, i)) != @read_u8(@ptr_add(pb, i)) { nb = nb + 1 }
+        if @read_u8(@ptr_add(ma, i)) != @read_u8(@ptr_add(mb, i)) { nb = nb + 1 }
+        i = i + 1
+    }
+    print(tag) print(" surprise_diffs=") printInt(ns) print(" boundary_diffs=") printInt(nb)
+    print(" first=") printInt(first) println("")
+}
+
+fn main() -> i64 {
+    let n: i64 = 8192
+    let buf = @malloc(n * 8) as *i64
+    let _nn = fill_text(buf, n)
+    let st = mt0_state_new(16.0)
+
+    // ── streaming engine: two training passes, then a frozen measurement ──
+    let p_a = mt0_priors_new()
+    mt0_priors_reset(p_a)
+    let bufs_a = mt0_bufs_new(n)
+    mt0_run(p_a, buf, n, st, bufs_a, 0, 1)
+    mt0_run(p_a, buf, n, st, bufs_a, 0, 1)
+
+    // ── the same seed stream through a second, independent model ──
+    let p_b = mt0_priors_new()
+    mt0_priors_reset(p_b)
+    let bufs_b = mt0_bufs_new(n)
+    mt0_run(p_b, buf, n, st, bufs_b, 0, 1)
+    mt0_run(p_b, buf, n, st, bufs_b, 0, 1)
+    print("patch=") printInt(bufs_a.n_patch) print(" macro=") printInt(bufs_a.n_macro) print(" deep=") printInt(bufs_a.n_deep) println("")
+    print("bpb=") mt_print_fixed(mt0_bpb_bits_per_byte(mt0_view(bufs_a, n)), 4) println("")
+    compare(bufs_a.surprise, bufs_a.patch_end, bufs_a.macro_end, bufs_b.surprise, bufs_b.patch_end, bufs_b.macro_end, n, "determinism")
+
+    // ── cold model: the same stream with no training at all ──
+    let p_c = mt0_priors_new()
+    mt0_priors_reset(p_c)
+    let bufs_c = mt0_bufs_new(n)
+    mt0_run(p_c, buf, n, st, bufs_c, 0, 1)
+    print("bpb_cold=") mt_print_fixed(mt0_bpb_bits_per_byte(mt0_view(bufs_c, n)), 4) println("")
+    // Repetition surcharge per byte: the share of the cost that comes from
+    // contexts the model has already seen. Training must push it down.
+    print("repeat_sur_a=")  printInt(bufs_a.n_tracked) println("")
+    print("repeat_sur_b=")  printInt(bufs_b.n_tracked) println("")
+    print("repeat_sur_cold=") printInt(bufs_c.n_tracked) println("")
+    let bpb_a = mt0_bpb_bits_per_byte(mt0_view(bufs_a, n))
+    let bpb_c = mt0_bpb_bits_per_byte(mt0_view(bufs_c, n))
+    var beats: i64 = 0
+    if bpb_a < bpb_c { beats = 1 }
+    print("cmp_vals=") mt_print_fixed(bpb_a, 4) print(",") mt_print_fixed(bpb_c, 4) println("")
+    print("trained_beats_cold=") printInt(beats) println("")
+
+    // ── batched scan mode on the same priors must reproduce the stream ──
+    // (mode 1 defers the group scan; the bytes it prints must not know that)
+    let p_d = mt0_priors_new()
+    mt0_priors_reset(p_d)
+    let bufs_d = mt0_bufs_new(n)
+    mt0_run(p_d, buf, n, st, bufs_d, 1, 1)
+    mt0_run(p_d, buf, n, st, bufs_d, 1, 1)
+    compare(bufs_a.surprise, bufs_a.patch_end, bufs_a.macro_end, bufs_d.surprise, bufs_d.patch_end, bufs_d.macro_end, n, "scan_mode")
+
+    // ── mode register follows the control symbols, causally ──
+    let sb = @malloc(64 * 8) as *i64
+    var i: i64 = 0
+    while i < 64 { sb[i] = 97 i = i + 1 }
+    sb[3] = MT_CTRL_MOD_CODE
+    sb[5] = MT_CTRL_MOD_BIN
+    sb[7] = MT_CTRL_MOD_TEXT
+    let p_e = mt0_priors_new()
+    mt0_priors_reset(p_e)
+    let bufs_e = mt0_bufs_new(64)
+    mt0_run(p_e, sb, 64, st, bufs_e, 0, 1)
+    print("mode[2,4,6,8]=")
+    printInt(bufs_e.mode[2]) print(",") printInt(bufs_e.mode[4]) print(",")
+    printInt(bufs_e.mode[6]) print(",") printInt(bufs_e.mode[8]) println("")
+
+    // ── the packer hands out equal-FLOP slices ──
+    let pk = mt0_pack_next(mt0_view(bufs_a, n), 0, 8, 2, 2)
+    print("pack0 patches=") printInt(pk.n_patch) print(" macros=") printInt(pk.n_macro) print(" len=") printInt(pk.end - pk.start) println("")
+    return 0
+}

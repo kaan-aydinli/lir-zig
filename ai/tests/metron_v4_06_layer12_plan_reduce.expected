@@ -1,0 +1,10 @@
+n_patch=6
+ pid[0..3]=0
+,0
+,1
+,5
+
+alpha_not_normalised=0
+
+reduce_channel3=0.516176 direct=0.516176 diff=0.000000000
+strip_ch0=464.0 ch16=240.0 ch17=242.0

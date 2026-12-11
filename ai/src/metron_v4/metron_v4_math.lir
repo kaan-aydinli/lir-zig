@@ -1,0 +1,601 @@
+// METRON-v4 numeric core (Layer -1, shared by every layer above).
+//
+// Everything here is deterministic integer / IEEE-754 work with no external
+// dependency and no allocation: the few functions that need to look at the bits
+// of an f64 take an 8-byte `sp` scratch block owned by the caller, so a hot loop
+// can encode a million floats without touching the allocator.
+//
+// Fixed point is Q16.16 throughout the surprise plane: 1.0 == 65536, so the
+// representable range is [-32768, 32768) with a resolution of 2^-16. Surprise
+// values live in [0, 64] bits, i.e. comfortably inside it.
+//
+// There is no libm. exp2 and log2 are both built from exact arithmetic:
+//   * 2^-x  : x is split into an integer part (an exact shift) and a fractional
+//             part of n/65536, which is raised to the n-th power by repeated
+//             squaring of the single constant 2^-(1/65536).
+//   * -log2 : binary logarithm by the classic mantissa-squaring method, one bit
+//             of the result per iteration, so the error is bounded by 2^-11 bits
+//             and no approximation table is involved.
+// Both are monotone, which is what the boundary state machine needs: a larger
+// probability must never produce a smaller surprise.
+
+const MT_V_SCHEMA: i64 = 4
+
+// ── Q16.16 ────────────────────────────────────────────────────────────────
+const MT_Q_ONE: i64 = 65536
+const MT_Q_SHIFT: i64 = 16
+const MT_Q_HALF: i64 = 32768
+// 2^-(1/65536), the step used by mt_pow2_neg_q16.
+const MT_QPOW_STEP: f64 = 0.99998942329
+const MT_LN256: f64 = 5.545177444479562
+const MT_LN2: f64 = 0.693147180559945
+
+fn mt_abs_f(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn mt_max_i(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+fn mt_min_i(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+fn mt_max_f(a: f64, b: f64) -> f64 {
+    if a > b { return a }
+    return b
+}
+
+fn mt_pow2_int(k: i64) -> f64 {
+    // Exact powers of two only; used by the decoder paths so that no
+    // approximation ever enters a dequantised weight.
+    var v: f64 = 1.0
+    var n = k
+    while n > 0 { v = v * 2.0 n = n - 1 }
+    while n < 0 { v = v * 0.5 n = n + 1 }
+    return v
+}
+
+fn mt_f64_bits(sp: *u8, x: f64) -> i64 {
+    let p = sp as *f64
+    p[0] = x
+    return @read_u64(sp)
+}
+
+fn mt_bits_f64(sp: *u8, v: i64) -> f64 {
+    @write_u64(sp, v)
+    let p = sp as *f64
+    return p[0]
+}
+
+fn mt_f64_is_nan(x: f64) -> i64 {
+    if x != x { return 1 }
+    return 0
+}
+
+fn mt_f64_is_finite(x: f64) -> i64 {
+    if x != x { return 0 }
+    if x > 1.7976931348623157e308 { return 0 }
+    if x < -1.7976931348623157e308 { return 0 }
+    return 1
+}
+
+fn mt_q16_from_f64(x: f64) -> i64 {
+    if mt_f64_is_nan(x) == 1 { return 0 }
+    let s: f64 = x * 65536.0
+    if s >= 9223372036854770000.0 { return 9223372036854770000 }
+    if s <= -9223372036854770000.0 { return 0 - 9223372036854770000 }
+    if s >= 0.0 { return (s + 0.5) as i64 }
+    return 0 - ((0.0 - s + 0.5) as i64)
+}
+
+fn mt_q16_to_f64(q: i64) -> f64 {
+    return (q as f64) / 65536.0
+}
+
+// Round-half-away-from-zero multiplication. The operands in this file stay well
+// inside 2^31, so a*b cannot leave i64.
+fn mt_q16_mul(a: i64, b: i64) -> i64 {
+    let p = a * b
+    if p >= 0 { return (p + MT_Q_HALF) >> MT_Q_SHIFT }
+    return 0 - (((0 - p) + MT_Q_HALF) >> MT_Q_SHIFT)
+}
+
+fn mt_q16_div(a: i64, b: i64) -> i64 {
+    if b == 0 { return 0 }
+    return (a << MT_Q_SHIFT) / b
+}
+
+fn mt_q16_clamp(q: i64, lo: i64, hi: i64) -> i64 {
+    if q < lo { return lo }
+    if q > hi { return hi }
+    return q
+}
+
+// ── exp2 / log2 without a libm ────────────────────────────────────────────
+
+/// 2^(-x) in Q16.16, clamped to [1, 65536] (i.e. x is clamped to [0, 16]).
+/// `x` is a surprise-like quantity in bits, so negative input is the minimum.
+fn mt_pow2_neg_q16(x: f64) -> i64 {
+    var v = x
+    if mt_f64_is_nan(v) == 1 { return MT_Q_ONE }
+    if v <= 0.0 { return MT_Q_ONE }
+    if v >= 16.0 { return 1 }
+    let ki = v as i64
+    let f = v - (ki as f64)
+    // Fractional part: 2^-f = (2^-(1/65536))^(f*65536), raised by squaring.
+    var n = (f * 65536.0 + 0.5) as i64
+    if n < 0 { n = 0 }
+    if n > 65536 { n = 65536 }
+    var base: f64 = MT_QPOW_STEP
+    var acc: f64 = 1.0
+    var bit: i64 = 1
+    while bit <= 65536 {
+        if (n & bit) != 0 { acc = acc * base }
+        base = base * base
+        bit = bit * 2
+    }
+    // 2^-ki is an exact halving, applied on the Q16.16 integer so the shift can
+    // never round twice.
+    var q = (acc * 65536.0 + 0.5) as i64
+    var s: i64 = 0
+    while s < ki { q = q >> 1 s = s + 1 }
+    if q < 1 { q = 1 }
+    return q
+}
+
+/// -log2(p/65536) for p in [1, 65536]: the number of bits a coding scheme that
+/// assigns probability p/65536 to the observed byte would spend. Ten mantissa
+/// squarings give ~2^-11 bits of error, and the function is monotone in p.
+fn mt_neg_log2_q16(p: i64) -> f64 {
+    // p is the probability in Q16.16, so the answer is 16 - log2(p_integer).
+    var v = p
+    if v < 1 { v = 1 }
+    if v > 65536 { v = 65536 }
+    if v == 65536 { return 0.0 }
+    // Normalise to m * 2^16 with m in [1,2): count the doublings.
+    var d: i64 = 0
+    while v < 65536 { v = v * 2 d = d + 1 }
+    let m = (v as f64) / 65536.0
+    var frac: f64 = 0.0
+    var cur = m
+    var weight: f64 = 0.5
+    var i: i64 = 0
+    while i < 20 {
+        cur = cur * cur
+        if cur >= 2.0 { cur = cur * 0.5 frac = frac + weight }
+        weight = weight * 0.5
+        i = i + 1
+    }
+    // -log2(m * 2^16 / 2^d) = d - log2(m)
+    return (d as f64) - frac
+}
+
+/// Information content of `prob` for one event, in bits, saturated to [0, 64].
+fn mt_surprise_bits(prob: f64) -> f64 {
+    var pr = prob
+    if mt_f64_is_nan(pr) == 1 { return 0.0 }
+    if pr < 0.0000000000000001 { pr = 0.0000000000000001 }
+    if pr > 1.0 { pr = 1.0 }
+    // -ln(p)/ln(256) scaled to bits: bits = -log2(p). Go through Q16.16 so the
+    // parallel scan and the sequential engine compute the identical integer.
+    let q = mt_q16_from_f64(pr)
+    var b = mt_neg_log2_q16(q)
+    if b < 0.0 { b = 0.0 }
+    if b > 64.0 { b = 64.0 }
+    return b
+}
+
+// ── bf16 ──────────────────────────────────────────────────────────────────
+// Stored as the high 16 bits of the binary64 pattern, which is exactly what
+// bf16 means: same exponent field, mantissa truncated to 7 bits. Round to
+// nearest even on the way in so a value survives a round trip without drift.
+
+fn mt_bf16_from_f64(sp: *u8, x: f64) -> i64 {
+    if mt_f64_is_nan(x) == 1 { return 0x7FC0 }
+    let b = mt_f64_bits(sp, x)
+    let sign = (b >> 63) & 1
+    let exp = (b >> 52) & 2047
+    let mant = b & 4503599627370495
+    if exp == 2047 {
+        // Inf / NaN: keep it in bf16 terms rather than silently zeroing.
+        if mant == 0 { return (sign << 15) | 0x7F80 }
+        return (sign << 15) | 0x7FC0
+    }
+    if exp == 0 and mant == 0 { return sign << 15 }
+    var e16 = exp - 1023 + 127
+    var m16 = mant >> 45 // top 7 bits
+    // round to nearest even on the dropped 45 bits
+    let rem = mant & 140737488355327 // (1<<47)-1 masked to dropped part
+    let halfway = 70368744177664 // 1<<46
+    var bump: i64 = 0
+    if rem > halfway { bump = 1 }
+    if rem == halfway and (m16 & 1) == 1 { bump = 1 }
+    m16 = m16 + bump
+    if m16 >= 128 { m16 = 0 e16 = e16 + 1 }
+    if e16 <= 0 { return sign << 15 } // underflow to zero (bf16 subnormals unused)
+    if e16 >= 255 { return (sign << 15) | 0x7F80 }
+    return (sign << 15) | (e16 << 7) | m16
+}
+
+fn mt_f64_from_bf16(sp: *u8, v: i64) -> f64 {
+    let sign = (v >> 15) & 1
+    let exp = (v >> 7) & 255
+    let mant = v & 127
+    var b: i64 = 0
+    if exp == 0 and mant == 0 {
+        b = sign << 63
+    } else if exp == 255 {
+        b = (sign << 63) | (2047 << 52) | (mant << 45)
+    } else {
+        b = (sign << 63) | ((exp - 127 + 1023) << 52) | (mant << 45)
+    }
+    return mt_bits_f64(sp, b)
+}
+
+// ── FP8 ───────────────────────────────────────────────────────────────────
+// E4M3 (4 exp bits, 3 mantissa bits, bias 7, max 448, NaN = 0x7F) for forward
+// activations and weights; E5M2 (5 exp, 2 mantissa, bias 15, max 57344) for
+// backward gradients because its wider exponent range is what keeps a small
+// gradient from flushing to zero. Both encoders round to nearest and are
+// written against the f64 pattern, so no table is needed and the result is the
+// same on every backend.
+
+fn mt_fp8_e4m3_encode(sp: *u8, x: f64) -> i64 {
+    let v: f64 = ((x as f32) as f64)
+    if mt_f64_is_nan(v) == 1 { return 127 }
+    var sign: i64 = 0
+    var a = v
+    if a < 0.0 {
+        sign = 1
+        a = 0.0 - a
+    }
+    // min subnormal is 2^-9; half of it rounds to zero
+    if a < 0.0009765625 {
+        // 2^-10 = 0.0009765625 exactly; anything smaller than half of the
+        // smallest subnormal (2^-10) flushes, above it rounds to 2^-9.
+        if a < 0.00048828125 { return sign << 7 }
+        return (sign << 7) | 1
+    }
+    if a > 448.0 { a = 448.0 }
+    let e = mt_fp8_floor_log2(sp, a)
+    var code: i64 = 0
+    if e >= -6 {
+        // normal: 1.m * 2^e, mantissa step 2^(e-3)
+        let step = mt_pow2_int(e - 3)
+        var q = mt_round_pos(a / step) - 8
+        var ee = e
+        if q >= 8 { q = 0 ee = ee + 1 }
+        if ee > 8 { ee = 8 q = 6 } // saturate to 448
+        code = ((ee + 7) << 3) | (q & 7)
+        if code > 126 { code = 126 }
+    } else {
+        // subnormal: mantissa step 2^-9
+        var q = mt_round_pos(a * 512.0)
+        if q > 7 { q = 7 }
+        code = q
+    }
+    return (sign << 7) | code
+}
+
+fn mt_fp8_e5m2_encode(sp: *u8, x: f64) -> i64 {
+    let v: f64 = ((x as f32) as f64)
+    if mt_f64_is_nan(v) == 1 { return 127 }
+    var sign: i64 = 0
+    var a = v
+    if a < 0.0 {
+        sign = 1
+        a = 0.0 - a
+    }
+    // min subnormal 2^-16
+    if a < 0.00000762939453125 {
+        if a < 0.000003814697265625 { return sign << 7 }
+        return (sign << 7) | 1
+    }
+    if a > 57344.0 { a = 57344.0 }
+    let e = mt_fp8_floor_log2(sp, a)
+    var code: i64 = 0
+    if e >= -14 {
+        let step = mt_pow2_int(e - 2)
+        var q = mt_round_pos(a / step) - 4
+        var ee = e
+        if q >= 4 { q = 0 ee = ee + 1 }
+        if ee > 15 { ee = 15 q = 3 }
+        code = ((ee + 15) << 2) | (q & 3)
+        if code > 123 { code = 123 }
+    } else {
+        var q = mt_round_pos(a * 65536.0)
+        if q > 3 { q = 3 }
+        code = q
+    }
+    return (sign << 7) | code
+}
+
+fn mt_round_pos(x: f64) -> i64 {
+    if x <= 0.0 { return 0 }
+    if x >= 9223372036854770000.0 { return 9223372036854770000 }
+    return (x + 0.5) as i64
+}
+
+/// floor(log2(a)) for finite a > 0, from the f64 exponent field. Subnormal
+/// inputs are normalised by shifting the mantissa until the implicit bit
+/// appears; the shift is bounded by 52, so the loop is closed by construction.
+/// (Single-exit and straight-line on purpose: the -O2 native backend
+/// miscompiles the `return; -1022 <body>; return` shape of this function, see
+/// miscompile_repro.lir, and this file never relies on a branch inside a
+/// helper being speculated away.)
+fn mt_fp8_floor_log2(sp: *u8, a: f64) -> i64 {
+    let b = mt_f64_bits(sp, a)
+    let exp = (b >> 52) & 2047
+    var r: i64 = exp - 1023
+    if exp == 0 {
+        var m = b & 4503599627370495
+        var e: i64 = -1022
+        var steps: i64 = 0
+        while m != 0 and (m & 4503599627370496) == 0 and steps < 64 {
+            m = m << 1
+            e = e - 1
+            steps = steps + 1
+        }
+        r = e
+    }
+    return r
+}
+
+fn mt_fp8_e4m3_decode(sp: *u8, c: i64) -> f64 {
+    let sign = (c >> 7) & 1
+    let exp = (c >> 3) & 15
+    let mant = c & 7
+    var v: f64 = 0.0
+    if exp == 0 {
+        v = (mant as f64) * 0.001953125 // 2^-9
+    } else if exp == 15 and mant == 7 {
+        return mt_bits_f64(sp, 0x7FF8000000000000) // NaN
+    } else {
+        v = (1.0 + (mant as f64) * 0.125) * mt_pow2_int(exp - 7)
+    }
+    if sign == 1 { return 0.0 - v }
+    return v
+}
+
+fn mt_fp8_e5m2_decode(sp: *u8, c: i64) -> f64 {
+    let sign = (c >> 7) & 1
+    let exp = (c >> 2) & 31
+    let mant = c & 3
+    var v: f64 = 0.0
+    if exp == 0 {
+        v = (mant as f64) * 0.0000152587890625 // 2^-16
+    } else if exp == 31 {
+        if mant == 0 {
+            v = mt_bits_f64(sp, 0x7FF0000000000000)
+            if sign == 1 { return 0.0 - v }
+            return v
+        }
+        return mt_bits_f64(sp, 0x7FF8000000000000)
+    } else {
+        v = (1.0 + (mant as f64) * 0.25) * mt_pow2_int(exp - 15)
+    }
+    if sign == 1 { return 0.0 - v }
+    return v
+}
+
+// ── Block-64 FP8 quantisation ─────────────────────────────────────────────
+// One shared scale per 64 elements, and the scale is forced to a power of two
+// so that dequantisation is an exact multiplication and the block reduction
+// cannot drift: `x = code * scale` with scale = 2^k reproduces the encoder's
+// input to the FP8 lattice exactly.
+
+struct MtQuantCfg {
+    n: i64
+    block: i64
+    mode_e5m2: i64
+}
+
+fn mt_fp8_quant_block(x: *f64, out: *u8, scales: *f64, cfg: MtQuantCfg, sp: *u8) {
+    let n = cfg.n
+    let bs = cfg.block
+    var b0: i64 = 0
+    while b0 < n {
+        let b1 = mt_min_i(b0 + bs, n)
+        var amax: f64 = 0.0
+        var i = b0
+        while i < b1 {
+            let a = mt_abs_f(x[i])
+            if a > amax { amax = a }
+            i = i + 1
+        }
+        // Largest power of two whose scaled maximum still fits the format.
+        let lim: f64 = if cfg.mode_e5m2 == 1 { 57344.0 } else { 448.0 }
+        var e: i64 = 0
+        if amax > 0.0 {
+            e = mt_fp8_floor_log2(sp, amax) - mt_fp8_floor_log2(sp, lim)
+            let s = mt_pow2_int(e)
+            if amax / s > lim { e = e + 1 }
+        }
+        let scale = mt_pow2_int(e)
+        scales[b0 / bs] = scale
+        // The code is x*scale and the value is code/scale, so the scaling
+        // factor is the inverse of the stored block scale for every exponent
+        // (including the negative ones; guarding on e > 0 silently disabled
+        // the scaling for every block below 1.0).
+        var d: f64 = 1.0 / scale
+        i = b0
+        while i < b1 {
+            let scaled = x[i] * d
+            var code: i64 = 0
+            if cfg.mode_e5m2 == 1 { code = mt_fp8_e5m2_encode(sp, scaled) } else { code = mt_fp8_e4m3_encode(sp, scaled) }
+            @write_u8(@ptr_add(out, i), code as u8)
+            i = i + 1
+        }
+        b0 = b1
+    }
+}
+
+fn mt_fp8_dequant_block(codes: *u8, scales: *f64, out: *f64, cfg: MtQuantCfg, sp: *u8) {
+    let n = cfg.n
+    let bs = cfg.block
+    var i: i64 = 0
+    while i < n {
+        let s = scales[i / bs]
+        let c = (@read_u8(@ptr_add(codes, i)) as i64) & 255
+        var v: f64 = 0.0
+        if cfg.mode_e5m2 == 1 { v = mt_fp8_e5m2_decode(sp, c) } else { v = mt_fp8_e4m3_decode(sp, c) }
+        out[i] = v * s
+        i = i + 1
+    }
+}
+
+// ── binary32 packing (used by checkpoints and the FP32 reference path) ────
+
+fn mt_f32_pack(sp: *u8, dst: *u8, src: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        let rounded: f64 = ((src[i] as f32) as f64)
+        let b = mt_f64_bits(sp, rounded)
+        let sign = (b >> 63) & 1
+        let exp = (b >> 52) & 2047
+        let mant = b & 4503599627370495
+        var w: i64 = 0
+        if exp == 0 {
+            w = sign << 31
+        } else if exp == 2047 {
+            w = (sign << 31) | (255 << 23) | ((mant >> 29) & 8388607)
+        } else {
+            let e32 = exp - 1023 + 127
+            if e32 >= 255 {
+                w = (sign << 31) | (255 << 23)
+            } else if e32 <= 0 {
+                let sh = 1 - e32
+                if sh < 32 {
+                    let full = (1 << 52) | mant
+                    w = (sign << 31) | ((full >> (29 + sh)) & 8388607)
+                } else {
+                    w = sign << 31
+                }
+            } else {
+                w = (sign << 31) | (e32 << 23) | ((mant >> 29) & 8388607)
+            }
+        }
+        @write_u32(@ptr_add(dst, i * 4), w as u32)
+        i = i + 1
+    }
+}
+
+fn mt_f32_unpack(sp: *u8, dst: *f64, src: *u8, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        let w = (@read_u32(@ptr_add(src, i * 4)) as i64) & 4294967295
+        let sign = (w >> 31) & 1
+        let exp = (w >> 23) & 255
+        let mant = w & 8388607
+        var b: i64 = 0
+        if exp == 0 {
+            if mant == 0 {
+                b = sign << 63
+            } else {
+                var m = mant
+                var e: i64 = 1023 - 126
+                while (m & 8388608) == 0 {
+                    m = m << 1
+                    e = e - 1
+                }
+                m = m & 8388607
+                b = (sign << 63) | (e << 52) | (m << 29)
+            }
+        } else if exp == 255 {
+            b = (sign << 63) | (2047 << 52) | (mant << 29)
+        } else {
+            b = (sign << 63) | ((exp - 127 + 1023) << 52) | (mant << 29)
+        }
+        dst[i] = mt_bits_f64(sp, b)
+        i = i + 1
+    }
+}
+
+// ── Blok-64 FWHT ──────────────────────────────────────────────────────────
+// In-place Fast Walsh-Hadamard Transform of exactly 64 values with the 1/8
+// normalisation folded into the final pass, so the transform is its own inverse
+// and the FP8 range below stays independent of where in the network it sits.
+
+fn mt_fwht64(x: *f64) {
+    var h: i64 = 1
+    while h < 64 {
+        var i: i64 = 0
+        while i < 64 {
+            var j = i
+            while j < i + h {
+                let a = x[j]
+                let b = x[j + h]
+                x[j] = a + b
+                x[j + h] = a - b
+                j = j + 1
+            }
+            i = i + 2 * h
+        }
+        h = h * 2
+    }
+    var k: i64 = 0
+    while k < 64 { x[k] = x[k] * 0.125 k = k + 1 }
+}
+
+// ── Deterministic printing (test transcripts) ─────────────────────────────
+
+fn mt_print_fixed(x: f64, digits: i64) {
+    var v = x
+    if mt_f64_is_nan(v) == 1 { print("nan") return }
+    if v > 1.7976931348623157e308 { print("inf") return }
+    if v < -1.7976931348623157e308 { print("-inf") return }
+    var neg: i64 = 0
+    if v < 0.0 { neg = 1 v = 0.0 - v }
+    var scale: i64 = 1
+    var k: i64 = 0
+    while k < digits { scale = scale * 10 k = k + 1 }
+    var iv: i64 = v as i64
+    var fi: i64 = (((v - (iv as f64)) * (scale as f64)) + 0.5) as i64
+    if fi >= scale {
+        iv = iv + 1
+        fi = fi - scale
+    }
+    // Assembled into a scratch buffer before one write: printInt flushes the
+    // stdout queue (the "formatted string" case) while `print` does not, so
+    // interleaving them inside a number would put a newline in the middle of
+    // it.
+    let buf = @malloc(64)
+    var n: i64 = 0
+    if neg == 1 { @write_u8(@ptr_add(buf, n), 45) n = n + 1 }
+    let ds = @malloc(32)
+    var dn: i64 = 0
+    if iv == 0 { @write_u8(@ptr_add(ds, 0), 48) dn = 1 }
+    while iv > 0 {
+        @write_u8(@ptr_add(ds, dn), (48 + (iv % 10)) as u8)
+        dn = dn + 1
+        iv = iv / 10
+    }
+    while dn > 0 {
+        dn = dn - 1
+        @write_u8(@ptr_add(buf, n), @read_u8(@ptr_add(ds, dn)))
+        n = n + 1
+    }
+    if digits > 0 {
+        @write_u8(@ptr_add(buf, n), 46) n = n + 1
+        var div = scale / 10
+        while div > 0 {
+            let d = (fi / div) % 10
+            @write_u8(@ptr_add(buf, n), (48 + d) as u8)
+            n = n + 1
+            fi = fi - d * div
+            div = div / 10
+        }
+    }
+    @free(ds)
+    print(@string_new(buf, n))
+    @free(buf)
+}
+
+fn mt_print_q16(q: i64, digits: i64) {
+    mt_print_fixed(mt_q16_to_f64(q), digits)
+}

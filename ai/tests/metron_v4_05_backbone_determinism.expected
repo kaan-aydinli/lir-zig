@@ -1,0 +1,14 @@
+forward_run_to_run=0.000000000000 state=0.000000000000
+forward_workspace_pure=0.000000000000 state=0.000000000000
+forward_vs_replay=0.000000000000 state=0.000000000000
+row_order_matters=1
+
+backward_run_to_run=0.000000000000 dS=0.000000000000
+backward_hist_rebuild=0.000000000000 dS=0.000000000000
+rope_same_position=0.000000000000
+rope_position_matters=1
+
+exp0=1.000000000000
+exp_neg=0.000335462628
+exp_pos=2980.957987041728
+backbone=ok

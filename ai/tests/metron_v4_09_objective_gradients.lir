@@ -1,0 +1,78 @@
+// backends: native,vm,c
+import "../src/metron_v4/metron_v4_objective.lir"
+
+// METRON-v4 test 8: objective gradients against closed-form and gradient-checked kernels.
+
+// scalar loss whose gradient we know: L = sum_j w_j x_j
+fn lin_loss(w: *f64, x: *f64, n: i64) -> f64 { return mt5_dot(w, x, n) }
+
+fn main() -> i64 {
+    let d: i64 = 8
+    let rows: i64 = 4
+    let x = @malloc(rows * d * 8) as *f64
+    let y = @malloc(rows * d * 8) as *f64
+    var i: i64 = 0
+    while i < rows * d { x[i] = ((i % 7) as f64) * 0.13 - 0.4 y[i] = ((i % 5) as f64) * 0.11 - 0.2 i = i + 1 }
+    let gp = @malloc(d * 8) as *f64
+    let l1 = mt5_cos_loss(x, y, gp, d)
+    let eps = 0.000001
+    var worst: f64 = 0.0
+    i = 0
+    while i < d {
+        let orig = x[i]
+        x[i] = orig + eps
+        let lp = mt5_cos_loss(x, y, gp, d)
+        x[i] = orig - eps
+        let lm = mt5_cos_loss(x, y, gp, d)
+        x[i] = orig
+        let num = (lp - lm) / (2.0 * eps)
+        let rel = mt_abs_f(num - gp[i]) / (1.0 + mt_abs_f(num))
+        if rel > worst { worst = rel }
+        i = i + 1
+    }
+    print("cos_loss=") mt_print_fixed(l1, 6) print(" grad_maxrel=") mt_print_fixed(worst, 6) println("")
+
+    // OSCR: gradient check against central differences on L_OSCR itself
+    let mut o = mt5_oscr_new(d)
+    mt5_oscr_update(o, x, rows)
+    let gs = @malloc(d * d * 8) as *f64
+    let l2 = mt5_oscr_loss(o, gs)
+    worst = 0.0
+    i = 0
+    while i < d * d {
+        let orig = o.sigma[i]
+        o.sigma[i] = orig + eps
+        let lp = mt5_oscr_loss(o, gs)
+        o.sigma[i] = orig - eps
+        let lm = mt5_oscr_loss(o, gs)
+        o.sigma[i] = orig
+        let num = (lp - lm) / (2.0 * eps)
+        // absolute, not relative: most Sigma entries sit near zero, where a
+        // relative measure would report f64 noise as error
+        let rel = mt_abs_f(num - gs[i])
+        if rel > worst { worst = rel }
+        i = i + 1
+    }
+    print("oscr=") mt_print_fixed(l2, 6) print(" grad_maxabs=") mt_print_fixed(worst, 9) println("")
+    var diag: f64 = 0.0
+    i = 0
+    while i < d { diag = diag + o.sigma[i * d + i] i = i + 1 }
+    print("sigma_trace=") mt_print_fixed(diag, 6) println("")
+
+    // the gradient budget: a large predictive gradient must be scaled down to
+    // exactly 15% of the CE gradient
+    let gpred = @malloc(d * 8) as *f64
+    let gce = @malloc(d * 8) as *f64
+    i = 0
+    while i < d { gpred[i] = 3.0 gce[i] = 1.0 i = i + 1 }
+    let alpha = mt5_gn_alpha(gpred, d, gce, d)
+    print("alpha_gn=") mt_print_fixed(alpha, 8) println("")
+    let np = mt5_norm(gpred, d)
+    let nc = mt5_norm(gce, d)
+    print("ratio_after=") mt_print_fixed(alpha * np / nc, 6) println("")
+    let parts = Mt5Parts { ce: 2.0, gn: 0.5, oscr: 0.1, medusa: 0.4, alpha: alpha }
+    let info = @malloc(5 * 8) as *f64
+    mt5_report(parts, info)
+    print("L_total=") mt_print_fixed(info[4], 6) println("")
+    return 0
+}

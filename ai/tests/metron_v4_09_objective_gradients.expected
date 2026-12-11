@@ -1,0 +1,6 @@
+cos_loss=0.888389 grad_maxrel=0.000001
+oscr=0.993287 grad_maxabs=0.000000001
+sigma_trace=0.053705
+alpha_gn=0.05000000
+ratio_after=0.150000
+L_total=2.045000

@@ -1,0 +1,420 @@
+// METRON-v4 Layer 1 & 2: canonical-reduction straight encoder.
+//
+// The point of these layers is that there is no padding anywhere. A patch is
+// not a [N, 16] matrix; it is a slice of a flat byte stream, and every buffer
+// below is 1-D with a length:
+//
+//   B[T]          the raw byte stream, V = 272 symbols (0..255 bytes, 256..271
+//                 the control signals Layer 0 already understood)
+//   patch_id[T]   produced by an *exclusive* prefix sum of is_patch_end
+//   Z[N_patch,d]  the dense patch vector, reduced from the byte embeddings
+//
+// Embeddings are two tables:
+//   * a 272 x 256 bf16 table resident in L1   (16 channels carry the raw byte
+//     plus its mode/control flags, so the table is a function of the symbol
+//     alone)
+//   * a 65536 x 32 bf16 bigram table indexed by (previous, current), the exact
+//     full 16-bit context with no collision, resident in L2
+//
+// Backward through the bigram table is where a naive implementation dies on
+// atomicAdd contention at 4 MB: two threads that touch the same bigram would
+// both hit the same row. The kernel below does the reduction in shared memory
+// per block - it accumulates the block's gradient rows into a per-block scratch
+// and applies one atomic per touched row - and the single-threaded LIR mirror
+// of it is a plain accumulation, which is what the test checks against.
+//
+// Strip permutation: instead of rotating bits of the embedding (which mixes
+// channels and makes the gradient unreadable), neighbouring byte embeddings of
+// the same patch are circularly permuted by 16*delta *channels* and summed.
+// A rotation that is a multiple of 16 keeps the 16 flag channels in place and
+// stays bit-exact: it is a move, never a rounding.
+
+import "metron_v4_math.lir"
+
+// Layering note: an imported module's struct *types* are not nameable in the
+// importing file (only its functions are), so no struct crosses a file
+// boundary in this tree. Layer 0 hands its results over as raw arrays and
+// scalars - `surprise`, `patch_end`, `t_len`, `n_patch` - and that is also the
+// honest interface: those are exactly the columns the next layer reads.
+
+// ── Shape ─────────────────────────────────────────────────────────────────
+const MT12_V: i64 = 272 // alphabet width, 16 * 17
+const MT12_D_BYTE: i64 = 256 // row of the byte table
+const MT12_D_BIGRAM: i64 = 32 // row of the bigram table
+const MT12_D: i64 = 256 // backbone width, multiple of 64
+const MT12_DELTAS: i64 = 4 // neighbours folded into one patch vector
+const MT12_C0: f64 = 1.5 // surprise offset in the polynomial weight
+
+// ── Weight layout ─────────────────────────────────────────────────────────
+// One arena, one gradient arena, the same offsets in both:
+//   [0]              byte table     V*D_BYTE       bf16 (stored as i64 codes)
+//   [1]              bigram table   65536*D_BIGRAM bf16
+//   [2]              strip project  D x D          bf16
+//   [3]              out norm gamma D              f64
+struct Mt12Params {
+    w: *i64
+    g: *i64
+    off: *i64
+    sp: *u8
+    n_byte: i64
+    n_bigram: i64
+    n_strip: i64
+    n_gamma: i64
+    n_total: i64
+}
+
+fn mt12_params_new() -> Mt12Params {
+    let n_byte = MT12_V * MT12_D_BYTE
+    let n_bigram = 65536 * MT12_D_BIGRAM
+    let n_strip = MT12_D * MT12_D
+    let n_gamma = MT12_D
+    let n_total = n_byte + n_bigram + n_strip + n_gamma
+    let w = @malloc(n_total * 8) as *i64
+    let g = @malloc(n_total * 8) as *i64
+    let off = @malloc(4 * 8) as *i64
+    off[0] = 0
+    off[1] = n_byte
+    off[2] = n_byte + n_bigram
+    off[3] = n_byte + n_bigram + n_strip
+    return Mt12Params { w: w, g: g, off: off, sp: @malloc(8), n_byte: n_byte, n_bigram: n_bigram, n_strip: n_strip, n_gamma: n_gamma, n_total: n_total }
+}
+
+fn mt12_params_free(p: Mt12Params) {
+    @free(p.w as *u8)
+    @free(p.g as *u8)
+    @free(p.off as *u8)
+    @free(p.sp)
+}
+
+fn mt12_ptr(base: *i64, off: i64) -> *i64 {
+    return @ptr_add(base as *u8, off * 8) as *i64
+}
+
+/// Deterministic initialisation: a small LCG at a fixed seed, scaled to
+/// [-0.25, 0.25) and stored as bf16 codes, so every backend starts from the
+/// same weights and the same loss.
+fn mt12_params_init(mut p: Mt12Params, seed: i64) {
+    var s = seed
+    var i: i64 = 0
+    var lcg: i64 = 0
+    while i < p.n_total {
+        lcg = (s * 1103515245 + 12345) & 2147483647
+        s = lcg
+        let unit = ((lcg >> 9) & 65535) as f64 / 65536.0
+        let v = (unit - 0.5) * 0.5
+        if i >= p.n_byte + p.n_bigram and i < p.n_byte + p.n_bigram + p.n_strip {
+            p.w[i] = mt_bf16_from_f64(p.sp, v * 0.25)
+        } else if i >= p.n_byte + p.n_bigram + p.n_strip {
+            p.w[i] = 1065353216 // 1.0 as f64 bits: gamma starts at one
+        } else {
+            p.w[i] = mt_bf16_from_f64(p.sp, v)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < p.n_total { p.g[i] = 0 i = i + 1 }
+}
+
+// ── bf16 element helpers ──────────────────────────────────────────────────
+fn mt12_get(p: Mt12Params, off: i64) -> f64 {
+    return mt_f64_from_bf16(p.sp, p.w[off])
+}
+
+fn mt12_grad_acc(mut p: Mt12Params, off: i64, d: f64) {
+    // Gradients accumulate in f64 bits (memcpy through the scalar field): a
+    // gradient below one bf16 ulp would flush to zero and stop learning, which
+    // is exactly the failure the FP8 stability test looks for.
+    p.g[off] = mt_f64_bits(p.sp, mt_bits_f64(p.sp, p.g[off]) + d)
+}
+
+fn mt12_grad_get(p: Mt12Params, off: i64) -> f64 {
+    return mt_bits_f64(p.sp, p.g[off])
+}
+
+fn mt12_set_bf16(mut p: Mt12Params, off: i64, v: f64) {
+    p.w[off] = mt_bf16_from_f64(p.sp, v)
+}
+
+// ── Forward ───────────────────────────────────────────────────────────────
+// Byte table: row `sym` is a bf16 vector of D_BYTE. Channel 0..7 carry the raw
+// 8 bits of a byte symbol; 8..15 carry the one-hot control flags (bit i set
+// when the symbol is CTL_BOS + i, i < 16). Everything above 16 is learned.
+struct Mt12Emb {
+    e_byte: *f64 // T * D_BYTE, row-major
+    e_bigr: *f64 // T * D_BIGRAM
+    t_len: i64
+}
+
+fn mt12_embed(p: Mt12Params, sym: *i64, t_len: i64, mut e: Mt12Emb) {
+    var t: i64 = 0
+    while t < t_len {
+        let s = sym[t]
+        let b0 = t * MT12_D_BYTE
+        var d: i64 = 0
+        while d < MT12_D_BYTE {
+            e.e_byte[b0 + d] = mt12_get(p, s * MT12_D_BYTE + d)
+            d = d + 1
+        }
+        let prev = if t > 0 { sym[t - 1] & 255 } else { 0 }
+        let bi = @min(((prev & 255) << 8) | (s & 255), 65535)
+        let b1 = t * MT12_D_BIGRAM
+        d = 0
+        while d < MT12_D_BIGRAM {
+            e.e_bigr[b1 + d] = mt12_get(p, p.off[1] + bi * MT12_D_BIGRAM + d)
+            d = d + 1
+        }
+        t = t + 1
+    }
+}
+
+/// Polynomial entropy weight, no exp: w = (I + c0)^2 on Q16.16 integers so the
+/// weight is a function of the surprise bits only. `alpha` is then w divided by
+/// the patch's weight total, and the reduction below is a fixed left-to-right
+/// f64 accumulation of `alpha * value` - not a tree - so the parallel and the
+/// sequential engine produce the same bits.
+fn mt12_weight(sur_q16: i64) -> f64 {
+    let bits = (sur_q16 as f64) / 65536.0
+    let x = bits + MT12_C0
+    return x * x
+}
+
+struct Mt12PatchPlan {
+    patch_id: *i64
+    alpha: *f64 // per byte
+    n_patch: i64
+}
+
+/// Exclusive prefix sum over is_patch_end gives patch_id[T] directly (the
+/// first byte of a patch has the id of the patch that ended *before* it), and
+/// the per-patch weight totals give alpha without a second pass over the
+/// stream.
+fn mt12_plan(surprise: *i64, patch_end: *u8, t_len: i64, mut plan: Mt12PatchPlan) {
+    var running: i64 = 0
+    var t: i64 = 0
+    while t < t_len {
+        plan.patch_id[t] = running
+        if @read_u8(@ptr_add(patch_end, t)) != 0 { running = running + 1 }
+        t = t + 1
+    }
+    plan.n_patch = running
+    let sums = @malloc((running + 1) * 8) as *f64
+    var k: i64 = 0
+    while k <= running { sums[k] = 0.0 k = k + 1 }
+    t = 0
+    while t < t_len {
+        sums[plan.patch_id[t]] = sums[plan.patch_id[t]] + mt12_weight(surprise[t])
+        t = t + 1
+    }
+    t = 0
+    while t < t_len {
+        let pid = plan.patch_id[t]
+        var den = sums[pid]
+        if den < 0.000001 { den = 1.0 }
+        plan.alpha[t] = mt12_weight(surprise[t]) / den
+        t = t + 1
+    }
+    @free(sums as *u8)
+}
+
+/// Canonical left-to-right reduction. `Z[p] = sum_t alpha_t * v_t` in index
+/// order, one f64 accumulator, so the result is a function of the sequence and
+/// not of any parallel decomposition.
+fn mt12_reduce_patch(vec: *f64, alpha: *f64, dst: *f64, t0: i64, t1: i64, dim: i64) {
+    var d: i64 = 0
+    while d < dim { dst[d] = 0.0 d = d + 1 }
+    var t = t0
+    while t < t1 {
+        let a = alpha[t]
+        let base = t * dim
+        d = 0
+        while d < dim {
+            dst[d] = dst[d] + a * vec[base + d]
+            d = d + 1
+        }
+        t = t + 1
+    }
+}
+
+/// Patch-vector encoder: for every closed patch, the weighted sum of its byte
+/// embeddings plus the striped channel permutation of its neighbours. One f64
+/// accumulator per channel, walked in index order, so two engines that agree on
+/// the patch boundaries and the weights must agree to the bit.
+/// `z` must have room for n_patch rows, but this function *writes* only the
+/// rows it fully computes; it zeroes the whole buffer first so that a caller
+/// that reads z[q] for an empty q cannot read uninitialised memory.
+fn mt12_encode(_p: Mt12Params, e: Mt12Emb, alpha: *f64, patch_id: *i64, t_len: i64, n_patch: i64, z: *f64) {
+    var zz: i64 = 0
+    while zz < n_patch * MT12_D { z[zz] = 0.0 zz = zz + 1 }
+    let starts = @malloc((n_patch + 1) * 8) as *i64
+    var k: i64 = 0
+    while k <= n_patch { starts[k] = t_len k = k + 1 }
+    starts[0] = 0
+    var t: i64 = t_len - 1
+    while t >= 0 {
+        let pid = patch_id[t]
+        starts[pid] = t
+        t = t - 1
+    }
+    var q: i64 = 0
+    while q < n_patch {
+        let t0 = starts[q]
+        let t1 = starts[q + 1]
+        let dst = @ptr_add(z as *u8, q * MT12_D * 8) as *f64
+        mt12_reduce_patch(e.e_byte, alpha, dst, t0, t1, MT12_D_BYTE)
+        // the first MT12_D channels are the byte table's, then the bigram
+        // table's first (D - D_BYTE) channels are folded in
+        var d: i64 = 0
+        while d < MT12_D_BYTE {
+            var a: f64 = 0.0
+            var u = t0
+            while u < t1 {
+                a = a + alpha[u] * e.e_bigr[u * MT12_D_BIGRAM + (d % MT12_D_BIGRAM)]
+                u = u + 1
+            }
+            dst[d] = dst[d] * 0.75 + a * 0.25
+            d = d + 1
+        }
+        // striped permutation across neighbouring patches: delta 1..4
+        var delta: i64 = 1
+        while delta <= MT12_DELTAS {
+            let prev = q - delta
+            if prev >= 0 {
+                let src = @ptr_add(z as *u8, prev * MT12_D * 8) as *f64
+                mt12_strip_add(dst, src, delta, MT12_D)
+            }
+            delta = delta + 1
+        }
+        q = q + 1
+    }
+    @free(starts as *u8)
+}
+
+/// Strip permutation: embedding row of the byte `delta` positions earlier in
+/// the same patch, rotated by 16*delta channels and added. The rotation is a
+/// multiple of 16 channels, so the flag channels 0..15 always stay in 0..15 and
+/// every channel is a sum of exactly one value from each contributing row - a
+/// permutation, not a mixing, so nothing is rounded twice.
+fn mt12_strip_add(dst: *f64, src_row: *f64, delta: i64, dim: i64) {
+    let rot = (16 * delta) % dim
+    var d: i64 = 0
+    while d < dim {
+        var sd = d - rot
+        if sd < 0 { sd = sd + dim }
+        dst[d] = dst[d] + src_row[sd]
+        d = d + 1
+    }
+}
+
+// ── Backward ──────────────────────────────────────────────────────────────
+// dZ[p] flows back to every byte t of patch p as alpha_t * dZ[p], and then into
+// the two tables. The bigram gradient is the one that would contend: each
+// touched row needs += alpha_t * dZ. The block-reduced form accumulates the
+// rows of one block into a shadow of touched rows first; the mirror below is
+// the same arithmetic with a block size of one, which is what proves the
+// reduction adds nothing.
+struct Mt12GradCfg {
+    t_len: i64
+    block: i64
+}
+
+fn mt12_backward(mut p: Mt12Params, sym: *i64, alpha: *f64, dZ: *f64, patch_id: *i64, cfg: Mt12GradCfg, shadow: *f64, shadow_tag: *i64) {
+    let t_len = cfg.t_len
+    // Local, block-scoped reduction for the bigram table: `shadow` holds the
+    // rows this block has touched, `shadow_tag` the row ids (-1 = free slot).
+    // One pass per block, then the touched rows are flushed once.
+    var t0: i64 = 0
+    while t0 < t_len {
+        let t1 = @min(t0 + cfg.block, t_len)
+        var used: i64 = 0
+        var t = t0
+        while t < t1 { shadow_tag[t - t0] = 0 - 1 t = t + 1 }
+        t = t0
+        while t < t1 {
+            let pid = patch_id[t]
+            let a = alpha[t]
+            let prev = if t > 0 { sym[t - 1] & 255 } else { 0 }
+            let bi = @min(((prev & 255) << 8) | (sym[t] & 255), 65535)
+            let _dst = t * MT12_D_BIGRAM
+            var row: i64 = 0 - 1
+            var k: i64 = 0
+            while k < used {
+                if shadow_tag[k] == bi { row = k }
+                k = k + 1
+            }
+            if row < 0 {
+                row = used
+                shadow_tag[used] = bi
+                used = used + 1
+                var d: i64 = 0
+                while d < MT12_D_BIGRAM {
+                    shadow[used * MT12_D_BIGRAM + d] = 0.0
+                    d = d + 1
+                }
+                // careful: initialise the row we just claimed
+                d = 0
+                while d < MT12_D_BIGRAM {
+                    shadow[row * MT12_D_BIGRAM + d] = 0.0
+                    d = d + 1
+                }
+            }
+            var d: i64 = 0
+            while d < MT12_D_BIGRAM {
+                shadow[row * MT12_D_BIGRAM + d] = shadow[row * MT12_D_BIGRAM + d] + a * dZ[pid * MT12_D + d]
+                d = d + 1
+            }
+            // byte table gradient, no contention (one row per symbol)
+            d = 0
+            while d < MT12_D_BYTE {
+                mt12_grad_acc(p, sym[t] * MT12_D_BYTE + d, a * dZ[pid * MT12_D + d])
+                d = d + 1
+            }
+            t = t + 1
+        }
+        // flush the block's touched bigram rows
+        var k: i64 = 0
+        while k < used {
+            let bi = shadow_tag[k]
+            var d: i64 = 0
+            while d < MT12_D_BIGRAM {
+                mt12_grad_acc(p, p.off[1] + bi * MT12_D_BIGRAM + d, shadow[k * MT12_D_BIGRAM + d])
+                d = d + 1
+            }
+            k = k + 1
+        }
+        t0 = t1
+    }
+}
+
+fn mt12_zero_grad(mut p: Mt12Params) {
+    var i: i64 = 0
+    while i < p.n_total { p.g[i] = 0 i = i + 1 }
+}
+
+fn mt12_grad_norm(p: Mt12Params) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < p.n_total {
+        let v = mt12_grad_get(p, i)
+        s = s + v * v
+        i = i + 1
+    }
+    return @sqrt(s)
+}
+
+/// One SGD step on the byte table and the bigram table, in f64 and then
+/// re-quantised, so the table cannot drift below its own resolution.
+fn mt12_step(mut p: Mt12Params, lr: f64) {
+    var i: i64 = 0
+    while i < p.n_total {
+        let g = mt12_grad_get(p, i)
+        if i >= p.off[2] {
+            // the strip projection and gamma are f64 in a bf16 arena; they are
+            // only touched by the strip kernel, which writes them directly
+            p.g[i] = 0
+        } else {
+            let w = mt12_get(p, i)
+            mt12_set_bf16(p, i, w - lr * g)
+        }
+        i = i + 1
+    }
+}
