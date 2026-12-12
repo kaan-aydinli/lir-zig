@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // max-steps: 4000000000
 // METRON-v4 mandatory test 2: training and inference must produce the same
 // numbers, and the parallel prefix scan must equal the byte-serial one exactly.

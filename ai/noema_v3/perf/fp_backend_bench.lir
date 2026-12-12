@@ -20,10 +20,9 @@
 // medians of paired rounds (alternate the binaries within a round), never two
 // single runs.
 //
-// Build and run, both backends, same source:
+// Build and run (native only - the AI stack is LIR/native):
 //   ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 -o /tmp/fpb_native
-//   ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 --backend=c -o /tmp/fpb_c
-//   /tmp/fpb_native ; /tmp/fpb_c
+//   /tmp/fpb_native
 //
 // Keys printed: FPB_ACC the accumulator, full printed precision. Must be
 // 1524786305.042896 on every backend: the four backends share IR and IEEE-754

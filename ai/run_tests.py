@@ -36,7 +36,13 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIR = os.path.join(ROOT, "zig-out", "bin", "lir")
 TMPDIR = tempfile.mkdtemp(prefix="lirtest_")
-BACKENDS = ["native", "vm", "c"]
+# The framework is LIR-only: every test runs on the native backend, which
+# compiles the IR straight to x86-64. The C and VM backends still exist in the
+# compiler (they are part of the language, not of this framework), but the AI
+# stack is not measured or accepted through them any more, so they are not part
+# of the suite. `LIR_TEST_BACKENDS=native,c` restores the old sweep for a
+# one-off check while porting something.
+BACKENDS = [b.strip() for b in os.environ.get("LIR_TEST_BACKENDS", "native").split(",") if b.strip()]
 
 
 def mem_available_mb():
@@ -99,10 +105,11 @@ def collect_jobs(tests):
         with open(exp_path) as f:
             expected = [l for l in f.read().splitlines() if l.strip()]
 
-        # Test dosyasının ilk satırında `// backends: native` varsa yalnızca
-        # o backend(ler) koşulur. Gerçek thread kullanan testler VM ve C
-        # backend'lerinde anlamlı değil: VM tek iş parçacıklı, spin-loop
-        # tabanlı bariyer orada ilerlemez.
+        # AI yığını LIR-only: kaynak `.lir`, hedef native makine kodu. Bu
+        # yüzden varsayılan tek backend `native` (BACKENDS). Test dosyasının
+        # ilk satırındaki `// backends:` satırı artık yalnızca bu varsayılanı
+        # daraltmak/başka bir kerelik genişletmek için duruyor; depodaki tüm
+        # testler `// backends: native` diyor.
         backends = BACKENDS
         with open(t) as f:
             head = [f.readline() for _ in range(4)]

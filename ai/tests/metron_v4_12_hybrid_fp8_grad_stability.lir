@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // max-steps: 40000000000
 // METRON-v4 test 11: hybrid FP8 (E4M3 forward / E5M2 backward) gradient
 // stability, and the whole stack training at a small learning rate.

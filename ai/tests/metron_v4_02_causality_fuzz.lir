@@ -1,4 +1,4 @@
-// backends: native,c
+// backends: native
 // METRON-v4 mandatory test 1: strict causality under a byte-flip fuzz.
 //
 // The fuzz runs 26 complete model traces (one clean, one repeat, 24 flips). On

@@ -1,4 +1,4 @@
-// backends: native, c
+// backends: native
 // NOEMA v3 Phase 15: ingest capacity is dynamic, not four fixed constants.
 //
 // The graph ingester used to decide how much of a corpus the model was allowed

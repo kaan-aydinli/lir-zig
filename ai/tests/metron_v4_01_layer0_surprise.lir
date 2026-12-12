@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // Layer 0 smoke: priors, surprise plane, boundary flags, determinism and the
 // streaming/batched scan equivalence. Prints a fixed transcript that the test
 // runner compares against .expected on every backend.

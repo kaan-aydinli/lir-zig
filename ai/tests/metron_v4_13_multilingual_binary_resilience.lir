@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // METRON-v4 test 13: a mixed corpus - Turkish UTF-8 text, system source code and
 // a raw binary block - must survive the whole front of the stack.
 //

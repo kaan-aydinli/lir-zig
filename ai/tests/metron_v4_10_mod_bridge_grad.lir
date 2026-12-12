@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // METRON-v4 test 10: the MoD decision is absolute, and the KV bridge that keeps a
 // skipped macro block visible to the next one is differentiable.
 //

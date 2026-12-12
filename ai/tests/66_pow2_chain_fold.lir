@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // A power-of-two factor at the END of a product chain, folded through the
 // strength-reduction rewrite (`mul x, 8` -> `shl x, 3`).
 //

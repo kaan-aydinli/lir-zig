@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 import "../src/metron_v4/metron_v4_layer12.lir"
 
 // METRON-v4 test 5: Layer 1+2 plan, alpha normalisation, canonical reduction and the strip permutation.

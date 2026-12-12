@@ -40,9 +40,8 @@
 // removes a silent miscompile affecting ANY native -O1/-O2 array access of the
 // form `arr[const + {3,5,9} * loop_var]`, not just the noema_v3 depth loops.
 //
-// Run on each backend to confirm (all must print o5=1 o8=2 o11=3):
-//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=vm
-//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=c
+// Run the native path it guards, at each optimisation level (all must print
+// o5=1 o8=2 o11=3):
 //   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=native
 //   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O0 -o /tmp/r && /tmp/r
 //   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O1 -o /tmp/r && /tmp/r

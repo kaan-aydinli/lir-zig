@@ -53,10 +53,11 @@
 // and VM, because a web that loses its value on one path is silent in a
 // differential probe that computes both spellings the same wrong way.
 //
-// Run (all three backends must print identical numbers):
+// Run (the AI stack is LIR/native, so this is the only path it is measured on):
 //   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=native
-//   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=c
-//   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=vm
+//
+// It used to be run on c and vm too, as a cross-backend equivalence check on
+// the codegen. That check belongs to the compiler's own suite, not here.
 //
 // Keys printed: FPX_S1..FPX_S11 (each CACHED and FORCED), FPX_MISMATCH,
 // FPX_RESULT.

@@ -86,7 +86,7 @@ def main() -> int:
     fd_line_re = re.compile(
         r"^FD_CHECK kernel=(\S+) param=(\S+) eps=1e-4 tol=1e-5 pass=([01])"
     )
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         r = run_lir(["run", "ai/tests/noema_v3_01_finite_diff.lir", f"--backend={backend}"])
         check(r.returncode == 0, f"finite-diff harness exits 0 on backend={backend}")
         lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
@@ -121,7 +121,7 @@ def main() -> int:
         "reset_boundary_blocks_grad_leakage",
     }
     seg_re = re.compile(r"^SEG_HAIB_CHECK test=(\S+) pass=([01])$")
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         r = run_lir(["run", "ai/tests/noema_v3_02_seg_ckpt_haib.lir", f"--backend={backend}"])
         check(r.returncode == 0, f"seg_ckpt_haib suite exits 0 on backend={backend}")
         passed_seg: set[str] = set()
@@ -143,7 +143,7 @@ def main() -> int:
         "raw_utf8_microblock_bpb_descent",
     }
     preopt_re = re.compile(r"^PREOPT_CHECK test=(\S+) pass=([01])$")
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         r = run_lir(["run", "ai/tests/noema_v3_03_preopt_and_step.lir", f"--backend={backend}"])
         check(r.returncode == 0, f"preopt_and_step suite exits 0 on backend={backend}")
         passed_preopt: set[str] = set()

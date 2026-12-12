@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 import "../src/metron_v4/metron_v4_backbone.lir"
 
 // METRON-v4 test 6: backbone linear, the FWHT round trip and the E4M3 path against it.

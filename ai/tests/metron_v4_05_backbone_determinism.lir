@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // METRON-v4 mandatory test 4: the backbone is deterministic and order-stable.
 //
 // Determinism alone is cheap to get by accident (run the same code twice). The

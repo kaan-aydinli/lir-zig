@@ -184,7 +184,7 @@ def main() -> int:
     # ---------------------------------------------------------------- 1) differential test
     print("\n[1] Differential production-contract test across native / vm / c")
     expected = (ROOT / "ai" / "tests" / "noema_v3_13_prod_non_verbatim.expected").read_text(encoding="utf-8")
-    for backend in ("native", "vm", "c"):
+    for backend in ("native",):
         run = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/noema_v3_13_prod_non_verbatim.lir"],
             cwd=ROOT,

@@ -1,4 +1,4 @@
-// backends: native,vm,c
+// backends: native
 // METRON-v4 mandatory test 3: the patch plan is an exclusive partition.
 //
 // `patch_id[t]` is the id a byte carries while its patch is *open*, and the

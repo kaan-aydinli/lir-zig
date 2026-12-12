@@ -118,7 +118,7 @@ def main() -> int:
 
     # 5) Differential execution of noema_v3_12_phase9_scaled_bench.lir across native, vm, c
     expected_p9 = (ROOT / "ai" / "tests" / "noema_v3_12_phase9_scaled_bench.expected").read_text(encoding="utf-8").strip()
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         p9 = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/noema_v3_12_phase9_scaled_bench.lir"],
             cwd=ROOT, capture_output=True, text=True, check=False,

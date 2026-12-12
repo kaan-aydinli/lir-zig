@@ -1,4 +1,4 @@
-// backends: native,c
+// backends: native
 // vars: layer0_alloc_us, layer0_us, layer12_us, front_total_us, layer0_bytes_per_s, layer12_embed_bytes_per_s, layer12_encode_bytes_per_s, front_bytes_per_s, patches_per_s
 // METRON-v4 test 14: throughput and memory profile of the front of the stack.
 //
