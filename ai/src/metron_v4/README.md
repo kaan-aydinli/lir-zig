@@ -105,31 +105,54 @@ parameters — and reports the phase split. On the development host (Xeon
 
 | metric | native | c |
 |---|---|---|
-| `ms_per_step` | 20 200 | 27 100 |
-| `bytes_per_s` | 81.6 | 75.5 |
-| `mb_per_min` | 0.0051 | 0.0043 |
+| `ms_per_step` | 19 650 | 34 200 |
+| `mb_per_min` | 0.0056 | 0.0032 |
 | `bpb_last` | 127.278219 | 127.278219 |
 
 The step used to be 80% decoder forward; it is now decoder forward 62%,
 attention backward 8%, body backward 12%, cross-entropy head 6%, so the phase
 profile is flat instead of one pathological block.
 
-The C backend is the faster one despite going through a C compiler, because
-the scalar f64 path is where the whole step is spent and plain C gets the
-register allocation right: every LIR arithmetic op is emitted as
-`lir_d2u(lir_u2d(a) * lir_u2d(b))` and every array access carries a chunk
-verifier, so the native backend runs at ~0.7 GFLOP/s where an equivalent C
-loop reaches 4.9 GFLOP/s. Closing that gap is a codegen project (typed `double`
-temporaries, branchless guard placement), not a model change.
+The native backend is now the faster one, and by a wide margin: 19 650 ms
+against 34 200 ms for the same program compiled through the C backend at the
+same `-O2` IR level. Two compiler changes did that, neither of them a model
+change:
 
-What moved it a further 1.35x after that: independent accumulator chains. A dot
+* **Span coalescing.** A loop written for independent accumulator chains
+  touches `w[o .. o+3]` in one iteration. In C that is free; in LIR each `*p`
+  carried its own verifier, so four columns cost four probes and four address
+  computations - which is why four columns measured *slower* than two, while
+  the same code in C gained 3.2x. The pass flattens each access address to a
+  linear form over vregs and, for a run of adjacent accesses, keeps only the
+  first and last checked: the chunk verifier accepts an address only when its
+  8 bytes are inside one live chunk, so the two extremes prove the low and
+  high edge and everything between them is covered. Four columns: 31 115 ->
+  21 039 ms/step.
+* **Bounds hoisting that can see plain loads.** The hoisting analysis had
+  only ever recognised the `read_u64`-style builtins as accesses, so every
+  numeric loop - which reads its weights with `*p` - was refused at the body
+  allowlist: `loops_considered=384 loops_hoisted=0`. Teaching it to see
+  `deref_load`/`deref_store` as access sites, and to split the folded address
+  form (`a + (idx << 3)`) into a base pointer and an affine offset, moved the
+  same bench to 19 650 ms with 61 loops proven and 101 accesses unchecked.
+
+The honest caveat: the first of those two is worth more to the C backend than
+to the native one, and the second does nothing for C at all - the C backend is
+now the slow path and stays scalar. A hand-written C kernel of the `a1 -> h1`
+shape at `-O2 -march=native` still beats both (143 ms vs 202 ms for LIR native
+on a 40-pass microbench, 51 ms at `-O3`), so the remaining gap to compiler-tuned
+C is per-access guard work in the hot loop. Closing *that* needs real vector
+code (SSE2/AVX2) in the C backend, not more scalar scheduling.
+
+What moved it 1.35x before the compiler work above: independent accumulator chains. A dot
 product with one accumulator retires one f64 add per ~4 cycles, and every hot
 loop in the decoder was written that way. Measured in plain C on the same shape
 (256x128, noinline): one accumulator 114.9 ns per 128-term dot, two 94.8, four
 36.0, eight 23.2. The same dot in f32 with four accumulators measured 101.2 ns -
 slower than f64 with one - so the float width was never the lever. Four columns
-was tried in the `a1 -> h1` contraction and is *slower* in LIR (each extra column
-stream adds four per-access address guards), which is recorded in the source.
+was tried in the `a1 -> h1` contraction at that point and was *slower* in LIR
+(each extra column stream added four per-access address guards); with span
+coalescing it became the faster choice and is what the decoder runs now.
 
 What moved it 3x earlier: bounds checks lower as a first-class `check_ptr` instruction
 instead of `cond_jump ? body : trap` blocks. One block per array access forced
