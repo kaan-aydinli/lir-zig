@@ -103,20 +103,26 @@ end to end — T=2048 tokens, 8 steps with the first one warmed up, 2.86 M
 parameters — and reports the phase split. On the development host (Xeon
 2.6 GHz, 2 cores, no GPU, no BLAS):
 
-| metric | native | c |
-|---|---|---|
-| `ms_per_step` | 19 650 | 34 200 |
-| `mb_per_min` | 0.0056 | 0.0032 |
-| `bpb_last` | 127.278219 | 127.278219 |
+| metric | value |
+|---|---:|
+| `ms_per_step` | 19 434 (19 434–19 719 across runs) |
+| `mb_per_min` | 0.0056 |
+| `bpb_last` | 127.278219 |
+
+The model is compiled and measured on the native backend only: the AI stack is
+LIR-only, so there is no second implementation of the same program to time
+against. `bpb_last` is the invariant a change must preserve; the earlier
+rows that carried a `c` column were a cross-backend check of the codegen, not
+part of this benchmark.
 
 The step used to be 80% decoder forward; it is now decoder forward 62%,
 attention backward 8%, body backward 12%, cross-entropy head 6%, so the phase
 profile is flat instead of one pathological block.
 
-The native backend is now the faster one, and by a wide margin: 19 650 ms
-against 34 200 ms for the same program compiled through the C backend at the
-same `-O2` IR level. Two compiler changes did that, neither of them a model
-change:
+Two compiler changes moved it there, neither of them a model change (the
+`c` figures below are performance history from when the same program was also
+compiled through the C backend as a codegen check; the framework itself builds
+native only):
 
 * **Span coalescing.** A loop written for independent accumulator chains
   touches `w[o .. o+3]` in one iteration. In C that is free; in LIR each `*p`
@@ -136,13 +142,17 @@ change:
   form (`a + (idx << 3)`) into a base pointer and an affine offset, moved the
   same bench to 19 650 ms with 61 loops proven and 101 accesses unchecked.
 
-The honest caveat: the first of those two is worth more to the C backend than
-to the native one, and the second does nothing for C at all - the C backend is
-now the slow path and stays scalar. A hand-written C kernel of the `a1 -> h1`
-shape at `-O2 -march=native` still beats both (143 ms vs 202 ms for LIR native
-on a 40-pass microbench, 51 ms at `-O3`), so the remaining gap to compiler-tuned
-C is per-access guard work in the hot loop. Closing *that* needs real vector
-code (SSE2/AVX2) in the C backend, not more scalar scheduling.
+The honest caveat: the first of those two was worth more to the C backend than
+to the native one, and the second does nothing for C at all. What is left is
+per-access guard work in the hot loop, and it is measured: a build with every
+`emitPtrTrapN` compiled out runs the same bench in **8 406–8 641 ms/step**
+instead of ~19 500, so the probes are ~57 % of the step. The probes that remain
+are 1 400 checked accesses in the IR and 1 526 probe sites in the emitted code,
+against 831 accesses that hoisting and coalescing already elided. Closing that
+needs vector code (SSE2/AVX2) in the native codegen rather than more scalar
+scheduling. Six attempts to cheapen or remove the probes were measured this
+round and all were neutral or unsound; they are listed under "Measured dead
+ends" below so nobody re-runs them.
 
 What moved it 1.35x before the compiler work above: independent accumulator chains. A dot
 product with one accumulator retires one f64 add per ~4 cycles, and every hot
@@ -161,6 +171,27 @@ into a build that had none went from 3.4 ms to 29.5 ms per step for that reason
 alone. The verifier itself is now a few straight-line compares; a bigger body
 there cost 26 ms per step, not because the compares are expensive but because
 GCC stopped keeping the loop accumulators in registers.
+
+## Measured dead ends (native guard work)
+
+Each of these was compiled, run on `ai/bench/metron_v4_pretrain_throughput.lir`
+three times, and compared against the clean 19 434–19 719 ms/step baseline.
+Every one was reverted: none is in the tree.
+
+| attempt | result | why |
+|---|---|---|
+| Drop the cache's low bound (one compare instead of two) | **16 032–16 242 ms** — 3.5 ms faster | **Unsound.** The first compare is the lower bound; removing it accepts chunks that start below `heap_min`. Reverted. The 3.5 ms it bought is also the ceiling of this whole direction: the two compares cost ~1 cycle. |
+| Keep dedup anchors across a checked store | 19 546–19 704 ms | Neutral. The `load; store` pairs in the kernels are already one check (dedup folds the store into the load's anchor); the store was clearing a window that a following store re-opened anyway. |
+| Add `deref_load`/`deref_store` to the dedup pass | neutral, 0 elisions in `mt4_backward_attn` | The pass never sees a repeated plain address in one block — the address vreg is recomputed per statement. |
+| Store-to-load forwarding (`x[i] = x[i] + v`) | neutral | The dominant shape is `load; store`, not `store; load`, so there is nothing to forward. |
+| Let a body keep an already-`unchecked` store | 61 loops proven either way | 126 candidate loops have one, but they die immediately afterwards on two varying terms (`a[f * D + d]`). |
+| Treat `field_access` on a struct parameter as a permitted body op | 19 568–19 825 ms | Neutral. It admits more loops, but the loops it admits were already dying on the induction-variable test. |
+
+What the same runs *did* establish: the probe cost is 57 % of the step
+(8 406 ms with every probe compiled out), and the cold path is never entered
+— an instrumented build counted 30.7 G guards with `cold=0, slow=0`. The
+guards are pure straight-line compare work, so the remaining lever is not a
+cheaper check but fewer memory operations to check: vector code.
 
 Performance history worth keeping: `mt_pow2_int` used to scale `mt4_exp`
 linearly in the activation magnitude, which cost 760 µs for a 272-way exp on

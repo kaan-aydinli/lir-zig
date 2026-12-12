@@ -80,8 +80,9 @@ ama framework'ün ölçüm veya kabul yolu değiller. Eski C ikizleri
 içinde karşılaştırılacak ikinci bir uygulama yok.
 
 Metron-v4 pretrain ölçümü (`bench/metron_v4_pretrain_throughput.lir`,
-T=2048): **19 650 ms/adım**, `bpb_last` 127.278219. Ayrıntı:
-`src/metron_v4/README.md`.
+T=2048): **19 434 ms/adım** (19 434–19 719 aralığı, 3 koşu),
+`bpb_last` 127.278219. Ayrıntı, guard maliyetinin ölçümü ve bu turda
+ölçülüp geri alınan altı deneme: `src/metron_v4/README.md`.
 
 **Rust ölçümü yoktur**; bu ortamda Rust çalıştırılamıyor. Karşılaştırma
 yalnızca C ile ve öyle etiketlenerek yapılmıştır.
