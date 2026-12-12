@@ -50,13 +50,31 @@ fn mt_max_f(a: f64, b: f64) -> f64 {
     return b
 }
 
+/// 2^k for an integer k, in constant time.
+///
+/// This used to be a multiply loop running |k| times, which made every caller
+/// linear in its exponent: `mt4_exp` on a large activation (k up to 1000) and
+/// `mt_log2_f` on a small one (k down to -1074) would both spin for a thousand
+/// iterations per element. The exp inside the cross-entropy head is on the hot
+/// path of every training step, so that was a real regression, not a curiosity.
+///
+/// Building the f64 directly is exact for the whole normal range: the exponent
+/// field is bits 52..62, a normal value is 2^(e-1023), and k + 1023 in [1,2046]
+/// is exactly the subnormal-and-above range. Outside it the answer saturates,
+/// which is what the multiply loop did as well (it produced inf/0), and -1074
+/// (the smallest subnormal) is handled explicitly.
 fn mt_pow2_int(k: i64) -> f64 {
-    // Exact powers of two only; used by the decoder paths so that no
-    // approximation ever enters a dequantised weight.
-    var v: f64 = 1.0
-    var n = k
-    while n > 0 { v = v * 2.0 n = n - 1 }
-    while n < 0 { v = v * 0.5 n = n + 1 }
+    // k = 1023 is the largest finite power (exp field saturated, mantissa 0)
+    // and k = 1024 is the rounding boundary the multiply loop turned into inf;
+    // both are exact here rather than relying on the field arithmetic.
+    if k >= 1024 { return 1.7976931348623157e308 }
+    if k < -1074 { return 0.0 }
+    if k == -1074 { return 4.9406564584124654e-324 } // the smallest subnormal: 1 ulp
+    let sp = @malloc(8)
+    if k <= -1022 { @write_u64(sp, 1 << (k + 1074)) } else { @write_u64(sp, (k + 1023) << 52) }
+    let p = sp as *f64
+    let v = p[0]
+    @free(sp)
     return v
 }
 

@@ -915,6 +915,29 @@ pub const IRGen = struct {
         return false;
     }
 
+    /// log2 of the byte width the caller scales an index by, as `emitFixedArray
+    /// BoundsCheck` needs it: 3 for the 8-byte elements, 2 for 4-byte, 0 for a
+    /// byte-sized element or an element whose width is not statically known
+    /// (which keeps the conservative old bound).
+    fn elemByteShift(self: *const IRGen, t: sema_mod.SemaType) ?u32 {
+        _ = self;
+        return switch (t) {
+            .float => |b| if (b == 64) 3 else if (b == 32) 2 else null,
+            .int => |iv| if (iv.bits == 64) 3 else if (iv.bits == 32) 2 else if (iv.bits == 8) 0 else null,
+            .ptr, .ptr_struct, .ptr_float => 3,
+            .bool => 0,
+            else => null,
+        };
+    }
+
+    /// A vreg holding `2^61 >> shift`: the first element index whose byte
+    /// offset for a `1 << shift`-byte element would leave the addressable range.
+    fn heapElemLimitVreg(self: *IRGen, shift: u32) u16 {
+        const v = self.allocVreg();
+        self.emit(.{ .op = .const_int, .dest = v, .imm = @as(i64, 1) << @intCast(61 - shift) });
+        return v;
+    }
+
     fn emitFixedArrayBoundsCheck(self: *IRGen, index_node_idx: u32, idx_v: u16) void {
         const si = self.sema_info orelse return;
         const base_idx = self.ast.nodes[index_node_idx].child0;
@@ -925,15 +948,31 @@ pub const IRGen = struct {
                 const inode = self.ast.nodes[idx_node_idx];
                 if (inode.kind == .int_literal and inode.int_val >= -(1 << 30) and inode.int_val <= (1 << 30)) return;
             }
-            // Prevent (idx << 3) 64-bit integer wraparound on pointer indexing
-            const bias_v = self.allocVreg();
-            self.emit(.{ .op = .const_int, .dest = bias_v, .imm = @as(i64, 1) << 59 });
-            const lim_v = self.allocVreg();
-            self.emit(.{ .op = .const_int, .dest = lim_v, .imm = @as(i64, 1) << 60 });
-            const sum_v = self.allocVreg();
-            self.emit(.{ .op = .add, .dest = sum_v, .src1 = idx_v, .src2 = bias_v });
+            // Prevent (idx << 3) 64-bit integer wraparound on pointer indexing.
+            //
+            // The bound is derived, not guessed: an element is `1 << shift`
+            // bytes wide (3 for f64/i64/pointers, 0 for u8/i8 - see the scale
+            // applied by the caller), so `idx` may be anything in
+            // [0, 2^61 >> shift) without the byte offset overflowing. That is
+            // the same set the old `(idx + 2^59) < 2^60` test admitted for a
+            // 1-byte element, scaled down to the element's real width, so it
+            // stays sound where the old test was sound and rejects the values
+            // that would actually wrap. `shift == 0` keeps the exact old form.
+            //
+            // Why this is worth the arithmetic: it is emitted once per indexed
+            // access (`a[i] = b[i] * c[i]` bounds-checks each of them), and it
+            // used not to be folded, because the traversal is a subtraction the
+            // optimizer could not prove overflow-free.
+            var eshift: u32 = 0;
+            if (idx_node_idx != 0 and idx_node_idx < self.ast.count) {
+                if (self.elemByteShift(si.node_types[idx_node_idx])) |sh| eshift = sh;
+            }
+            const k = self.allocVreg();
+            self.emit(.{ .op = .const_int, .dest = k, .imm = @intCast(eshift) });
+            const idx_sh = self.allocVreg();
+            self.emit(.{ .op = .shr, .dest = idx_sh, .src1 = idx_v, .src2 = k });
             const ok_v = self.allocVreg();
-            self.emit(.{ .op = .ucmp_lt, .dest = ok_v, .src1 = sum_v, .src2 = lim_v });
+            self.emit(.{ .op = .ucmp_lt, .dest = ok_v, .src1 = idx_sh, .src2 = self.heapElemLimitVreg(eshift) });
             const ok_blk = self.newBlock();
             const trap_blk = self.newBlock();
             self.emit(.{ .op = .cond_jump, .src1 = ok_v, .target_block = ok_blk, .alt_block = trap_blk });

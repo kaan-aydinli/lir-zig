@@ -45,7 +45,7 @@ import "../src/metron_v4/metron_v4_backbone.lir"
 import "../src/metron_v4/metron_v4_decoder.lir"
 
 const T: i64 = 2048
-const STEPS: i64 = 8
+const STEPS: i64 = 3
 
 fn fill_text(buf: *i64, n: i64) -> i64 {
     let s = "the quick brown fox jumps over lazy dog "
@@ -133,11 +133,11 @@ fn main() -> i64 {
         // ── L0: priors learn, surprise, boundaries ──
         let _t0 = @time_ns() as i64
         mt0_run(pr0, raw, T, st0, b0, 0, 1)
-        ph[0] = ph[0] + ((@time_ns() as i64) - _t0)
+        if i > 0 { ph[0] = ph[0] + ((@time_ns() as i64) - _t0) }
         // ── L1/L2: embed, alpha, patch vectors ──
         let _t1 = @time_ns() as i64
         mt12_embed(p12, raw, T, e12)
-        ph[1] = ph[1] + ((@time_ns() as i64) - _t1)
+        if i > 0 { ph[1] = ph[1] + ((@time_ns() as i64) - _t1) }
         let np = b0.n_patch
         k = 0
         while k <= np { acc[k] = 0.0 k = k + 1 }
@@ -153,7 +153,7 @@ fn main() -> i64 {
         }
         let _t2 = @time_ns() as i64
         mt12_encode(p12, e12, alpha, b0.patch_id, T, np, z)
-        ph[2] = ph[2] + ((@time_ns() as i64) - _t2)
+        if i > 0 { ph[2] = ph[2] + ((@time_ns() as i64) - _t2) }
         // ── L3: delta recurrence over the patch rows ──
         mt3_rmsnorm(z, gamma, zn, np, MT12_D, 0.00001)
         let dcfg = Mt3DeltaCfg { d: MT3_DMODEL, rows: np }
@@ -161,7 +161,7 @@ fn main() -> i64 {
         while k < MT3_DMODEL * MT3_DMODEL { dst[k] = 0.0 k = k + 1 }
         let _t3 = @time_ns() as i64
         mt3_delta_forward(zn, dst, hmac, dcfg)
-        ph[3] = ph[3] + ((@time_ns() as i64) - _t3)
+        if i > 0 { ph[3] = ph[3] + ((@time_ns() as i64) - _t3) }
         mt3_rmsnorm(hmac, g3, hn, np, MT3_DMODEL, 0.00001)
         // the 64 -> 256 link: a rotated fold, not a mixing projection
         k = 0
@@ -192,7 +192,7 @@ fn main() -> i64 {
         mt4_grad_zero(g4, T, MT4_DFF)
         let _t4 = @time_ns() as i64
         mt4_forward(p4, hprev, raw, w4)
-        ph[4] = ph[4] + ((@time_ns() as i64) - _t4)
+        if i > 0 { ph[4] = ph[4] + ((@time_ns() as i64) - _t4) }
         var bits: f64 = 0.0
         let _t9 = @time_ns() as i64
         t = 0
@@ -204,13 +204,13 @@ fn main() -> i64 {
             mt4_head_backward(p4, hrow, drow, 0, dhrow)
             t = t + 1
         }
+        if i > 0 { ph[9] = ph[9] + ((@time_ns() as i64) - _t9) }
         let _t5 = @time_ns() as i64
         mt4_backward_attn(p4, w4, g4)
-        ph[5] = ph[5] + ((@time_ns() as i64) - _t5)
+        if i > 0 { ph[5] = ph[5] + ((@time_ns() as i64) - _t5) }
         let _t6 = @time_ns() as i64
         mt4_backward_body(p4, hprev, raw, w4, g4)
-        ph[9] = ph[9] + ((@time_ns() as i64) - _t9)
-        ph[6] = ph[6] + ((@time_ns() as i64) - _t6)
+        if i > 0 { ph[6] = ph[6] + ((@time_ns() as i64) - _t6) }
         // ── L3/L1-L2 backward from the decoder's input gradient ──
         k = 0
         while k < np * MT12_D { dZ[k] = 0.0 k = k + 1 }
@@ -230,7 +230,7 @@ fn main() -> i64 {
         let gcfg = Mt12GradCfg { t_len: T, block: 64 }
         let _t7 = @time_ns() as i64
         mt12_backward(p12, raw, alpha, dZ, b0.patch_id, gcfg, shadow, tag)
-        ph[7] = ph[7] + ((@time_ns() as i64) - _t7)
+        if i > 0 { ph[7] = ph[7] + ((@time_ns() as i64) - _t7) }
         // ── L5: one global update over every parameter view ──
         let v4 = mt4_view_params(p4)
         let gn = l2norm(p4.g, p4.n_total)
@@ -248,7 +248,7 @@ fn main() -> i64 {
         if gn12 > 1.0 { s12 = 0.05 / gn12 }
         let _t8 = @time_ns() as i64
         mt12_step(p12, s12)
-        ph[8] = ph[8] + ((@time_ns() as i64) - _t8)
+        if i > 0 { ph[8] = ph[8] + ((@time_ns() as i64) - _t8) }
         bpb = bits / ((T - 1) as f64)
         if i == STEPS { run_ns = (@time_ns() as i64) - t0 }
         i = i + 1

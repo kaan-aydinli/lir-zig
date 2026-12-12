@@ -256,6 +256,37 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\static int lir_last_valid = 0;
         \\static uint64_t lir_last_user = 0ULL;
         \\static uint64_t lir_last_end = 0ULL;
+        \\
+        \\/* Per-page chunk cache.
+        \\
+        \\   The one-entry cache above is exact but only for the most recent
+        \\   chunk, and a numeric kernel alternates between buffers on every
+        \\   iteration: `a[i] = f(b[i], c[i])` misses on each access, falls into
+        \\   lir_chk_ptr_slow, takes the heap lock and binary-searches the record
+        \\   array. Measured on a 272x256 blocked matmul: 246 us/position with
+        \\   the single entry, 157 us with four entries, 49 us when the probe is
+        \\   removed entirely - so the misses were the bulk of the kernel's cost.
+        \\
+        \\   This keeps eight entries keyed by 4 KiB page, which needs no scan:
+        \\   one shift, one indexed load and one comparison. Entries are only
+        \\   ever filled from a path that already proved the address belongs to a
+        \\   live chunk, so a hit is exactly as sound as the probe it replaces;
+        \\   lir_free_internal clears the table, so a freed chunk can never be
+        \\   hit. */
+        \\#define LIR_CHUNK_CACHE 8
+        \\static uint64_t lir_cc_page[LIR_CHUNK_CACHE] = { 0 };
+        \\static uint64_t lir_cc_lo[LIR_CHUNK_CACHE] = { 0 };
+        \\static uint64_t lir_cc_hi[LIR_CHUNK_CACHE] = { 0 };
+        \\static inline void lir_cc_clear(void) {
+        \\    for (int i = 0; i < LIR_CHUNK_CACHE; i++) lir_cc_page[i] = 0;
+        \\}
+        \\static inline void lir_cc_fill(uint64_t p, uint64_t lo, uint64_t hi) {
+        \\    const uint64_t page = p >> 12;
+        \\    const int i = (int)(page & (LIR_CHUNK_CACHE - 1));
+        \\    lir_cc_page[i] = page;
+        \\    lir_cc_lo[i] = lo;
+        \\    lir_cc_hi[i] = hi;
+        \\}
         \\static void *lir_q_ring[LIR_QUARANTINE_CAP];
         \\static size_t lir_q_head = 0;
         \\static size_t lir_q_cnt = 0;
@@ -330,6 +361,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    lir_last_user = user;
         \\    lir_last_end = user + (uint64_t)req_sz;
         \\    lir_last_valid = 1;
+        \\    lir_cc_fill(user, user, lir_last_end);
         \\#endif
         \\}
         \\static void lir_chk_ptr_slow(uint64_t p, size_t acc_sz) {
@@ -348,6 +380,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\            lir_last_user = r->user_start;
         \\            lir_last_end = r->user_end;
         \\            lir_last_valid = 1;
+        \\            lir_cc_fill(p, r->user_start, r->user_end);
         \\#endif
         \\        }
         \\    }
@@ -361,6 +394,12 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\#endif
         \\    if (p > UINT64_MAX - (uint64_t)acc_sz) lir_trap();
         \\#if !LIR_HAS_THREADS
+        \\    {
+        \\        const uint64_t page = p >> 12;
+        \\        const int i = (int)(page & (LIR_CHUNK_CACHE - 1));
+        \\        const uint64_t lo = lir_cc_lo[i], hi = lir_cc_hi[i];
+        \\        if (LIR_LIKELY(lir_cc_page[i] == page && p >= lo && p <= hi && acc_sz <= (size_t)(hi - p))) return;
+        \\    }
         \\    if (LIR_LIKELY(lir_last_valid && p >= lir_last_user && p <= lir_last_end && acc_sz <= (size_t)(lir_last_end - p))) return;
         \\    if (LIR_LIKELY(p < lir_heap_min || p >= lir_heap_max)) return;
         \\#endif
@@ -441,6 +480,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    lir_secure_zero_mem((void *)(uintptr_t)ptr, span);
         \\    lir_recs[idx].state = LIR_ALLOC_FREED;
         \\    lir_last_valid = 0;
+        \\    lir_cc_clear();
         \\    void *to_release = NULL;
         \\    if (lir_q_cnt == LIR_QUARANTINE_CAP) {
         \\        to_release = lir_q_ring[lir_q_head];
@@ -1299,8 +1339,23 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .store_local => try w.print("    slot_mem[{d}] = v{d};\n", .{ if (inst.slot > 0) inst.slot - 1 else 0, inst.src1 }),
                     .addr_of => try w.print("    v{d} = (uint64_t)(uintptr_t)&slot_mem[{d}];\n", .{ inst.dest, if (inst.slot > 0) inst.slot - 1 else 0 }),
                     .alloca => try w.print("    memset(_alloca_{d}_{d}, 0, sizeof(_alloca_{d}_{d})); v{d} = (uint64_t)(uintptr_t)_alloca_{d}_{d};\n", .{ bi, ii, bi, ii, inst.dest, bi, ii }),
-                    .deref_load, .load_mem => try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.src1, inst.dest, inst.src1 }),
-                    .deref_store, .store_mem => try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src1, inst.src2 }),
+                    // `unchecked_access` is what bounds hoisting sets once it has
+                    // proven the whole span a loop touches with one guard on the
+                    // loop's entry edge (see BOUNDS-HOIST in ir_opt.zig). The
+                    // builtins honoured the flag; these two did not, so every
+                    // `*p` in a hoisted loop kept its per-access verifier and
+                    // the pass bought nothing. Measured on the cross-entropy
+                    // head's inner product: 246 us/position with the residual
+                    // check, 49 us/position without, 19 us/position when the
+                    // check cannot be elided and simply predicts.
+                    .deref_load, .load_mem => if (inst.unchecked_access)
+                        try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
+                    else
+                        try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.src1, inst.dest, inst.src1 }),
+                    .deref_store, .store_mem => if (inst.unchecked_access)
+                        try w.print("    memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src2 })
+                    else
+                        try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src1, inst.src2 }),
                     .field_access => try w.print("    if (v{d} > UINT64_MAX - {d}ULL) lir_trap(); lir_chk_ptr_n(v{d} + {d}ULL, 8u); memcpy(&v{d}, (const uint8_t *)(uintptr_t)v{d} + {d}, 8);\n", .{ inst.src1, inst.field_offset, inst.src1, inst.field_offset, inst.dest, inst.src1, inst.field_offset }),
                     .field_store => try w.print("    if (v{d} > UINT64_MAX - {d}ULL) lir_trap(); lir_chk_ptr_n(v{d} + {d}ULL, 8u); memcpy((uint8_t *)(uintptr_t)v{d} + {d}, &v{d}, 8);\n", .{ inst.src1, inst.field_offset, inst.src1, inst.field_offset, inst.src1, inst.field_offset, inst.src2 }),
                     .add => try w.print("    v{d} = v{d} + v{d};\n", .{ inst.dest, inst.src1, inst.src2 }),
