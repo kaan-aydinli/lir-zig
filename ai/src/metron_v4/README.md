@@ -105,9 +105,9 @@ parameters — and reports the phase split. On the development host (Xeon
 
 | metric | native | c |
 |---|---|---|
-| `ms_per_step` | 27 400 | 27 700 |
-| `bytes_per_s` | 73.9 | 69.3 |
-| `mb_per_min` | 0.0042 | 0.0042 |
+| `ms_per_step` | 20 200 | 27 100 |
+| `bytes_per_s` | 81.6 | 75.5 |
+| `mb_per_min` | 0.0051 | 0.0043 |
 | `bpb_last` | 127.278219 | 127.278219 |
 
 The step used to be 80% decoder forward; it is now decoder forward 62%,
@@ -122,7 +122,16 @@ verifier, so the native backend runs at ~0.7 GFLOP/s where an equivalent C
 loop reaches 4.9 GFLOP/s. Closing that gap is a codegen project (typed `double`
 temporaries, branchless guard placement), not a model change.
 
-What moved it 3x: bounds checks lower as a first-class `check_ptr` instruction
+What moved it a further 1.35x after that: independent accumulator chains. A dot
+product with one accumulator retires one f64 add per ~4 cycles, and every hot
+loop in the decoder was written that way. Measured in plain C on the same shape
+(256x128, noinline): one accumulator 114.9 ns per 128-term dot, two 94.8, four
+36.0, eight 23.2. The same dot in f32 with four accumulators measured 101.2 ns -
+slower than f64 with one - so the float width was never the lever. Four columns
+was tried in the `a1 -> h1` contraction and is *slower* in LIR (each extra column
+stream adds four per-access address guards), which is recorded in the source.
+
+What moved it 3x earlier: bounds checks lower as a first-class `check_ptr` instruction
 instead of `cond_jump ? body : trap` blocks. One block per array access forced
 every live value across an edge, and plain C with the verifier calls re-inserted
 into a build that had none went from 3.4 ms to 29.5 ms per step for that reason
