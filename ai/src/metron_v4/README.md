@@ -105,10 +105,14 @@ parameters — and reports the phase split. On the development host (Xeon
 
 | metric | native | c |
 |---|---|---|
-| `ms_per_step` | 80 515 | 47 414 |
-| `bytes_per_s` | 25.4 | 43.2 |
-| `mb_per_min` | 0.0015 | 0.0025 |
+| `ms_per_step` | 27 400 | 27 700 |
+| `bytes_per_s` | 73.9 | 69.3 |
+| `mb_per_min` | 0.0042 | 0.0042 |
 | `bpb_last` | 127.278219 | 127.278219 |
+
+The step used to be 80% decoder forward; it is now decoder forward 62%,
+attention backward 8%, body backward 12%, cross-entropy head 6%, so the phase
+profile is flat instead of one pathological block.
 
 The C backend is the faster one despite going through a C compiler, because
 the scalar f64 path is where the whole step is spent and plain C gets the
@@ -118,10 +122,13 @@ verifier, so the native backend runs at ~0.7 GFLOP/s where an equivalent C
 loop reaches 4.9 GFLOP/s. Closing that gap is a codegen project (typed `double`
 temporaries, branchless guard placement), not a model change.
 
-Where the step goes (native, µs per step): decoder forward 17 604, attention
-backward 23 566, decoder body backward 37 729, fused cross-entropy head 1 999.
-The block structure, not the arithmetic, is what dominates — the backward chain
-re-reads the activation buffers several times per layer.
+What moved it 3x: bounds checks lower as a first-class `check_ptr` instruction
+instead of `cond_jump ? body : trap` blocks. One block per array access forced
+every live value across an edge, and plain C with the verifier calls re-inserted
+into a build that had none went from 3.4 ms to 29.5 ms per step for that reason
+alone. The verifier itself is now a few straight-line compares; a bigger body
+there cost 26 ms per step, not because the compares are expensive but because
+GCC stopped keeping the loop accumulators in registers.
 
 Performance history worth keeping: `mt_pow2_int` used to scale `mt4_exp`
 linearly in the activation magnitude, which cost 760 µs for a 272-way exp on
