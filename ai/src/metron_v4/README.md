@@ -94,5 +94,36 @@ of its `.expected` file, because machine speed is not an invariant.
 
 That is a **front-end** profile: the tensors are the full L1/L2 patch-vector
 matrices for every patch in the stream, which is why the tracked footprint is
-~2 850× the input at this size. It is not yet a pretraining throughput number
-for the whole stack — see the note in the session summary.
+~2 850× the input at this size.
+
+## Pretraining throughput
+
+`ai/bench/metron_v4_pretrain_throughput.lir` measures a whole optimisation step
+end to end — T=2048 tokens, 8 steps with the first one warmed up, 2.86 M
+parameters — and reports the phase split. On the development host (Xeon
+2.6 GHz, 2 cores, no GPU, no BLAS):
+
+| metric | native | c |
+|---|---|---|
+| `ms_per_step` | 80 515 | 47 414 |
+| `bytes_per_s` | 25.4 | 43.2 |
+| `mb_per_min` | 0.0015 | 0.0025 |
+| `bpb_last` | 127.278219 | 127.278219 |
+
+The C backend is the faster one despite going through a C compiler, because
+the scalar f64 path is where the whole step is spent and plain C gets the
+register allocation right: every LIR arithmetic op is emitted as
+`lir_d2u(lir_u2d(a) * lir_u2d(b))` and every array access carries a chunk
+verifier, so the native backend runs at ~0.7 GFLOP/s where an equivalent C
+loop reaches 4.9 GFLOP/s. Closing that gap is a codegen project (typed `double`
+temporaries, branchless guard placement), not a model change.
+
+Where the step goes (native, µs per step): decoder forward 17 604, attention
+backward 23 566, decoder body backward 37 729, fused cross-entropy head 1 999.
+The block structure, not the arithmetic, is what dominates — the backward chain
+re-reads the activation buffers several times per layer.
+
+Performance history worth keeping: `mt_pow2_int` used to scale `mt4_exp`
+linearly in the activation magnitude, which cost 760 µs for a 272-way exp on
+large activations; it now builds the exponent field directly and takes 23.5 µs,
+bit-identical on `k ∈ [-1074, 1023]`.
