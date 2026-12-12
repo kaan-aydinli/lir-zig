@@ -260,9 +260,24 @@ fn mt4_work_free(w: Mt4Work) {
 
 // ── Forward ───────────────────────────────────────────────────────────────
 fn mt4_sigmoid(x: f64) -> f64 {
-    if x >= 0.0 { return 1.0 / (1.0 + mt4_exp(0.0 - x)) }
-    let e = mt4_exp(x)
-    return e / (1.0 + e)
+    // One exponential, not two. `mt4_silu` is called MT4_DFF times per position
+    // in the SwiGLU gate, and it used to expand to 1/(1+exp(-x)) for x >= 0 and
+    // exp(x)/(1+exp(x)) otherwise - two separate `mt4_exp` call sites, which the
+    // backend counts as two calls and neither branch can reuse. Both branches
+    // are the same function of |x|:
+    //
+    //     e = exp(-|x|)                  in (0, 1]
+    //     x >= 0 ->  1 / (1 + e)
+    //     x <  0 ->  e / (1 + e)
+    //
+    // so the sign only selects the numerator. `@abs` keeps this exact: at x = 0
+    // both forms give 0.5, and the clamp behaviour at |x| >= 40 is unchanged.
+    let mut ax = x
+    if x < 0.0 { ax = 0.0 - x }
+    let e = mt4_exp(0.0 - ax)
+    let den = 1.0 + e
+    if x >= 0.0 { return 1.0 / den }
+    return e / den
 }
 
 fn mt4_exp(x: f64) -> f64 {

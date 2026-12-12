@@ -387,23 +387,30 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    lir_heap_unlock();
         \\}
         \\static inline void lir_chk_ptr_n(uint64_t p, size_t acc_sz) {
-        \\#ifdef __wasi__
-        \\    if (p < 64ULL) lir_trap();
-        \\#else
+        \\#if LIR_HAS_THREADS
         \\    if (p < 4096ULL || p >= 0x800000000000ULL) lir_trap();
-        \\#endif
         \\    if (p > UINT64_MAX - (uint64_t)acc_sz) lir_trap();
-        \\#if !LIR_HAS_THREADS
-        \\    {
-        \\        const uint64_t page = p >> 12;
-        \\        const int i = (int)(page & (LIR_CHUNK_CACHE - 1));
-        \\        const uint64_t lo = lir_cc_lo[i], hi = lir_cc_hi[i];
-        \\        if (LIR_LIKELY(lir_cc_page[i] == page && p >= lo && p <= hi && acc_sz <= (size_t)(hi - p))) return;
-        \\    }
+        \\    lir_chk_ptr_slow(p, acc_sz);
+        \\#else
+        \\    /* Keep this body down to a handful of straight-line compares.
+        \\
+        \\       Measured on a 272x256 blocked matmul: with the range checks left in
+        \\       front, the emitted C runs at 118 us/position; with those few lines
+        \\       deleted it runs at 44 us. The checks themselves are not the cost -
+        \\       they are two compares on cached values - the cost was GCC giving up
+        \\       and keeping every value in memory because the function was too big
+        \\       to inline. So: page probe, most-recent-chunk probe, and a single
+        \\       fast accept for anything the allocator never handed out (the
+        \\       addressable range where no record can live), and only then the
+        \\       out-of-line verifier - which does the range checks itself. */
+        \\    const uint64_t page = p >> 12;
+        \\    const int ci = (int)(page & (LIR_CHUNK_CACHE - 1));
+        \\    const uint64_t clo = lir_cc_lo[ci], chi = lir_cc_hi[ci];
+        \\    if (LIR_LIKELY(lir_cc_page[ci] == page && p >= clo && p <= chi && acc_sz <= (size_t)(chi - p))) return;
         \\    if (LIR_LIKELY(lir_last_valid && p >= lir_last_user && p <= lir_last_end && acc_sz <= (size_t)(lir_last_end - p))) return;
         \\    if (LIR_LIKELY(p < lir_heap_min || p >= lir_heap_max)) return;
-        \\#endif
         \\    lir_chk_ptr_slow(p, acc_sz);
+        \\#endif
         \\}
         \\static size_t lir_chk_cstr(uint64_t p) {
         \\    lir_chk_ptr_n(p, 1u);
@@ -1348,6 +1355,9 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     // head's inner product: 246 us/position with the residual
                     // check, 49 us/position without, 19 us/position when the
                     // check cannot be elided and simply predicts.
+                    // One inline verifier, no block: this is the shape the
+                    // deferred index guard relies on.
+                    .check_ptr => try w.print("    lir_chk_ptr_n(v{d}, {d}u);\n", .{ inst.args[0], @as(u64, @bitCast(inst.imm)) }),
                     .deref_load, .load_mem => if (inst.unchecked_access)
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
                     else

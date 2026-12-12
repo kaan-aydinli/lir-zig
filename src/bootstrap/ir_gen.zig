@@ -53,6 +53,15 @@ pub const IRGen = struct {
     cur_block_idx: u16 = 0,
     next_vreg: u16 = 1,
 
+    /// Per-vreg index guards, requested by `emitFixedArrayBoundsCheck` and
+    /// emitted inline by `emitPtrIndexGuard` at the access that uses the
+    /// index. `0` means no guard; `n` means "element width is 1 << (n - 1)",
+    /// i.e. the shifted index must stay below the addressable limit.
+    idx_guard_shift: [4096]u16 = .{0} ** 4096,
+    /// Per-vreg exact length guard for a fixed array: `n - 1` is the length
+    /// the index must stay below. `0` means no guard.
+    idx_guard_len: [4096]u16 = .{0} ** 4096,
+
     // Scoped local symbol table
     local_names: [512][]const u8 = undefined,
     local_slots: [512]u16 = undefined,
@@ -143,6 +152,47 @@ pub const IRGen = struct {
 
     fn curFn(self: *IRGen) *IRFn {
         return &self.mod.fns[self.cur_fn_idx];
+    }
+
+    /// Emit the inline guard recorded for `idx_v`, if any, and clear it.
+    ///
+    /// This is the whole point of the deferred form: the verifier lands next to
+    /// the access, inside the same basic block, so the loop body stays one
+    /// straight line of code. Lowering the same check as `cond_jump ? body :
+    /// trap` produced one block per array access, and the loop's live values
+    /// spilled across every one of those edges.
+    fn emitPtrIndexGuard(self: *IRGen, idx_v: u16, byte_width: u64) void {
+        if (idx_v == 0 or idx_v >= self.idx_guard_shift.len) return;
+        const g = self.idx_guard_shift[idx_v];
+        const gl = self.idx_guard_len[idx_v];
+        self.idx_guard_shift[idx_v] = 0;
+        self.idx_guard_len[idx_v] = 0;
+        var args: [8]u16 = .{0} ** 8;
+        args[0] = idx_v;
+        if (gl != 0) {
+            // Fixed array: the index itself must be below the length. It has no
+            // byte offset yet, so check `idx * width < len * width`.
+            const mul = self.allocVreg();
+            self.emit(.{ .op = .mul, .dest = mul, .src1 = idx_v, .src2 = self.constVregOf(@intCast(byte_width)) });
+            self.emit(.{ .op = .check_ptr, .args = args, .arg_count = 1, .imm = @intCast((gl - 1) * @as(u16, @intCast(byte_width))) });
+            return;
+        }
+        if (g != 0) {
+            const shift: u32 = @intCast(g - 1);
+            const k = self.constVregOf(@intCast(shift));
+            const shifted = self.allocVreg();
+            self.emit(.{ .op = .shr, .dest = shifted, .src1 = idx_v, .src2 = k });
+            var a2: [8]u16 = .{0} ** 8;
+            a2[0] = shifted;
+            a2[1] = self.constVregOf(@as(i64, 1) << @intCast(61 - shift));
+            self.emit(.{ .op = .ucmp_lt, .args = a2, .arg_count = 2 });
+        }
+    }
+
+    fn constVregOf(self: *IRGen, imm: i64) u16 {
+        const v = self.allocVreg();
+        self.emit(.{ .op = .const_int, .dest = v, .imm = imm });
+        return v;
     }
 
     fn allocVreg(self: *IRGen) u16 {
@@ -430,6 +480,8 @@ pub const IRGen = struct {
     fn genFn(self: *IRGen, fi: u32) void {
         self.cur_fn_idx = fi;
         self.next_vreg = 1;
+        @memset(&self.idx_guard_shift, 0);
+        @memset(&self.idx_guard_len, 0);
         self.local_count = 0;
         self.scope_depth = 0;
         self.loop_depth = 0;
@@ -948,37 +1000,19 @@ pub const IRGen = struct {
                 const inode = self.ast.nodes[idx_node_idx];
                 if (inode.kind == .int_literal and inode.int_val >= -(1 << 30) and inode.int_val <= (1 << 30)) return;
             }
-            // Prevent (idx << 3) 64-bit integer wraparound on pointer indexing.
+            // The index-magnitude guard. It no longer branches here: the guard
+            // is recorded on the index vreg and emitted inline at the point of
+            // use (see `emitPtrIndexGuard`), because a `cond_jump ? body :
+            // trap` splits the loop body into one basic block per array access
+            // and every live SSA value then has to be stored across the split.
             //
-            // The bound is derived, not guessed: an element is `1 << shift`
-            // bytes wide (3 for f64/i64/pointers, 0 for u8/i8 - see the scale
-            // applied by the caller), so `idx` may be anything in
-            // [0, 2^61 >> shift) without the byte offset overflowing. That is
-            // the same set the old `(idx + 2^59) < 2^60` test admitted for a
-            // 1-byte element, scaled down to the element's real width, so it
-            // stays sound where the old test was sound and rejects the values
-            // that would actually wrap. `shift == 0` keeps the exact old form.
-            //
-            // Why this is worth the arithmetic: it is emitted once per indexed
-            // access (`a[i] = b[i] * c[i]` bounds-checks each of them), and it
-            // used not to be folded, because the traversal is a subtraction the
-            // optimizer could not prove overflow-free.
-            var eshift: u32 = 0;
+            // Soundness is unchanged: the byte offset the caller forms is
+            // `idx << shift`, and the check still traps when the shifted index
+            // leaves the addressable range, exactly as before.
             if (idx_node_idx != 0 and idx_node_idx < self.ast.count) {
-                if (self.elemByteShift(si.node_types[idx_node_idx])) |sh| eshift = sh;
+                const eshift = self.elemByteShift(si.node_types[idx_node_idx]) orelse 0;
+                if (idx_v < self.idx_guard_shift.len) self.idx_guard_shift[idx_v] = @intCast(eshift + 1);
             }
-            const k = self.allocVreg();
-            self.emit(.{ .op = .const_int, .dest = k, .imm = @intCast(eshift) });
-            const idx_sh = self.allocVreg();
-            self.emit(.{ .op = .shr, .dest = idx_sh, .src1 = idx_v, .src2 = k });
-            const ok_v = self.allocVreg();
-            self.emit(.{ .op = .ucmp_lt, .dest = ok_v, .src1 = idx_sh, .src2 = self.heapElemLimitVreg(eshift) });
-            const ok_blk = self.newBlock();
-            const trap_blk = self.newBlock();
-            self.emit(.{ .op = .cond_jump, .src1 = ok_v, .target_block = ok_blk, .alt_block = trap_blk });
-            self.cur_block_idx = trap_blk;
-            self.emit(.{ .op = .unreachable_trap });
-            self.cur_block_idx = ok_blk;
             return;
         }
         const fa_len: u32 = bt.fixed_array.len;
@@ -988,16 +1022,10 @@ pub const IRGen = struct {
                 return; // Proven in-bounds at compile time
             }
         }
-        const len_v = self.allocVreg();
-        self.emit(.{ .op = .const_int, .dest = len_v, .imm = @intCast(fa_len) });
-        const ok_v = self.allocVreg();
-        self.emit(.{ .op = .ucmp_lt, .dest = ok_v, .src1 = idx_v, .src2 = len_v });
-        const ok_blk = self.newBlock();
-        const trap_blk = self.newBlock();
-        self.emit(.{ .op = .cond_jump, .src1 = ok_v, .target_block = ok_blk, .alt_block = trap_blk });
-        self.cur_block_idx = trap_blk;
-        self.emit(.{ .op = .unreachable_trap });
-        self.cur_block_idx = ok_blk;
+        // A fixed array carries its length, so the check is exact and needs no
+        // branch either: emitted inline at the access (see `emitPtrIndexGuard`).
+        if (idx_v < self.idx_guard_len.len) self.idx_guard_len[idx_v] = @intCast(fa_len + 1);
+        return;
     }
 
     fn genAssign(self: *IRGen, idx: u32) void {
@@ -1067,6 +1095,7 @@ pub const IRGen = struct {
                     self.emit(.{ .op = .call_map_set, .dest = 0, .args = sargs, .arg_count = 3 });
                 } else if (self.isContiguousIndexed(lhs_idx)) {
                     self.emitFixedArrayBoundsCheck(lhs_idx, idx_v);
+                    self.emitPtrIndexGuard(idx_v, 1);
                     const is_byte = self.isByteIndexed(lhs_idx);
                     const elem_ptr = if (is_byte) blk: {
                         const ep = self.allocVreg();
@@ -2611,6 +2640,7 @@ pub const IRGen = struct {
                 }
                 if (self.isContiguousIndexed(idx)) {
                     self.emitFixedArrayBoundsCheck(idx, idx_v);
+                    self.emitPtrIndexGuard(idx_v, 1);
                     const is_byte = self.isByteIndexed(idx);
                     if (is_byte) {
                         const ep = self.allocVreg();

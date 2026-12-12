@@ -222,6 +222,16 @@ pub const IROp = enum {
     load_mem, // dest = mem[src1]
     // Module import (no-op)
     module_import,
+    // Inline address check. `check_ptr addr, width` verifies that the
+    // `width` bytes at `addr` lie inside one live chunk and traps otherwise.
+    // It exists so a bounds check does not have to be a branch: lowering a
+    // check as `cond_jump ? body : trap` splits the loop body into one block
+    // per access, and every live SSA value has to be spilled across those
+    // edges, which is what kept plain arithmetic at 0.65 GFLOP/s where the
+    // same code in C reaches 4.9. With this op the body stays a straight line
+    // and the check is one compare and one predictable branch inside the
+    // expression.
+    check_ptr,
     // Nop
     nop,
 
@@ -262,6 +272,7 @@ pub const IROp = enum {
             .call_chan_close,
             .call_assert,
             .call_assert_eq,
+            .check_ptr,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,
