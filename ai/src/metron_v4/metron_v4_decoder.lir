@@ -470,27 +470,25 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
             w.a1[t * MT4_DFF + f + 1] = mt4_silu(ag1) * au1
             f = f + 2
         }
-        // a1 -> h1, four output columns at a time
+        // a1 -> h1, two output columns at a time: the row `a1[t]` is shared, so
+        // two columns put two independent add chains in the body.
+        // NOTE: four columns was measured and is *slower* here (19.0 -> 20.9 ms
+        // per step) even though plain C gains 3.2x from it, because every extra
+        // column stream adds four more per-access address guards to the body.
         d = 0
-        while d + 3 < MT4_D {
-            var c0: f64 = 0.0
-            var c1: f64 = 0.0
-            var c2: f64 = 0.0
-            var c3: f64 = 0.0
+        while d + 1 < MT4_D {
+            var a0: f64 = 0.0
+            var a1: f64 = 0.0
             f = 0
             while f < MT4_DFF {
                 let x = w.a1[t * MT4_DFF + f]
-                c0 = c0 + x * wd[f * MT4_D + d]
-                c1 = c1 + x * wd[f * MT4_D + d + 1]
-                c2 = c2 + x * wd[f * MT4_D + d + 2]
-                c3 = c3 + x * wd[f * MT4_D + d + 3]
+                a0 = a0 + x * wd[f * MT4_D + d]
+                a1 = a1 + x * wd[f * MT4_D + d + 1]
                 f = f + 1
             }
-            w.h1[t * MT4_D + d] = c0
-            w.h1[t * MT4_D + d + 1] = c1
-            w.h1[t * MT4_D + d + 2] = c2
-            w.h1[t * MT4_D + d + 3] = c3
-            d = d + 4
+            w.h1[t * MT4_D + d] = a0
+            w.h1[t * MT4_D + d + 1] = a1
+            d = d + 2
         }
         t = t + 1
     }

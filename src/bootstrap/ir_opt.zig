@@ -7190,6 +7190,29 @@ fn bhAccessWidth(op: IROp) i64 {
         .call_read_byte, .call_write_byte => 1,
         .call_read_u32, .call_write_u32 => 4,
         .call_read_u64, .call_write_u64 => 8,
+        // A plain load or store through a pointer is an access like any other.
+        // Leaving these out of the site list is why this pass reported
+        // `loops_considered=384 loops_hoisted=0` on the decoder: every numeric
+        // loop reads its weights with `*p`, so `bhLoopOpAllowed` saw a
+        // `deref_load`, refused the body, and no loop was ever proven.
+        .deref_load, .load_mem, .deref_store, .store_mem => 8,
+        else => 0,
+    };
+}
+
+/// The address operand of an access, or 0 when the op is not one. Both forms are
+/// covered: the builtins carry their address in `args[0]`, a plain load/store in
+/// `src1`.
+fn bhAccessAddr(inst: *const IRInst) u16 {
+    return switch (inst.op) {
+        .call_read_byte,
+        .call_write_byte,
+        .call_read_u32,
+        .call_write_u32,
+        .call_read_u64,
+        .call_write_u64,
+        => inst.args[0],
+        .deref_load, .load_mem, .deref_store, .store_mem => inst.src1,
         else => 0,
     };
 }
@@ -7201,6 +7224,14 @@ fn bhAccessWidth(op: IROp) i64 {
 /// before a trap that the hoisted guard would raise first.
 fn bhLoopOpAllowed(op: IROp) bool {
     return switch (op) {
+        // An access site, taken out of the body before this list is consulted.
+        // (An *unchecked* store would be a different matter - it writes outside
+        // whatever range the guard describes - so a body holding one is refused
+        // outright; see bhTryLoop step 2a.)
+        .deref_load,
+        .load_mem,
+        .deref_store,
+        .store_mem,
         .const_int,
         .const_str,
         .copy,
@@ -7780,6 +7811,73 @@ fn bhEntryAlwaysTaken(
 
 /// Prove one loop's accesses and, on success, splice a guard block onto the
 /// preheader edge and mark them `unchecked_access`.
+/// Split a flattened address `k + sum(c_i * v_i)` (BYTES) into the pointer the
+/// guard is placed on, plus an affine offset counted in elements of `width`.
+///
+/// The base pointer's coefficient is 1 BYTE - it is the object, not an index -
+/// while every index term carries a multiple of `width`. So exactly one term
+/// with coefficient 1 is the base, and everything else must be a whole number of
+/// elements.
+///
+/// `bhSpanOffset` describes `c * iv + k + ds * d`: one induction term, a
+/// constant, and at most ONE further varying value. That is a real limit, and it
+/// is why `a[f * D + d]` with both `f` and `d` counting is not handled here (the
+/// span coalescer covers it): two varying parts cannot be described. A zero
+/// coefficient is still *kept* as that one value with `ds = 0` - it costs
+/// nothing in the arithmetic, and dropping it would mean deciding by value
+/// inspection which term "does not matter".
+fn bhGroupFromLinForm(
+    ctx: *const bhCtx,
+    width: i64,
+    lf: *const LinForm,
+    out_base: *u16,
+    out_off: *bhSpanOffset,
+) bool {
+    if (width <= 0 or lf.n == 0) return false;
+    if (@rem(lf.k, width) != 0) return false;
+    var off = bhSpanOffset{};
+    var base: u16 = 0;
+    var other: u16 = 0;
+    var other_coeff: i64 = 0;
+    var other_is_iv = false;
+    for (lf.vs[0..lf.n], lf.cs[0..lf.n]) |v, c| {
+        if (c == 1) {
+            // The object itself.
+            if (base != 0 or ctx.defs.cnt[v] == 0) return false;
+            base = v;
+            continue;
+        }
+        if (@rem(c, width) != 0) return false; // not a whole number of elements
+        const scale = @divTrunc(c, width);
+        if (v == ctx.iv) {
+            if (other != 0) return false;
+            other = v;
+            other_coeff = scale;
+            other_is_iv = true;
+            continue;
+        }
+        if (!bhInvariant(ctx, v)) return false;
+        if (other != 0) return false; // two varying parts: not expressible here
+        other = v;
+        other_coeff = scale;
+        other_is_iv = false;
+    }
+    off.k = @divTrunc(lf.k, width);
+    if (base == 0) return false;
+    if (other != 0) {
+        if (other_is_iv) {
+            off.c = other_coeff;
+        } else {
+            off.d = other;
+            off.ds = other_coeff;
+        }
+    }
+    if (off.c < 0 or off.ds < 0) return false;
+    out_base.* = base;
+    out_off.* = off;
+    return true;
+}
+
 fn bhTryLoop(
     f: *IRFn,
     cfg: *const CFGInfo,
@@ -7839,7 +7937,7 @@ fn bhTryLoop(
         const b = &f.blocks[bi];
         for (0..b.inst_count) |ii| {
             const op = b.insts[ii].op;
-            if (bhAccessWidth(op) != 0) {
+            if (bhAccessWidth(op) != 0 and bhAccessAddr(&b.insts[ii]) != 0) {
                 // Already proven by an earlier round: not a site any more. This
                 // is also what makes the pass terminate — a loop whose accesses
                 // are all guarded has nothing left to hoist, so it is not
@@ -7854,6 +7952,19 @@ fn bhTryLoop(
         }
     }
     if (site_n == 0) return false;
+
+    // A store that already runs unchecked was proven by somebody else (struct
+    // parameter elision, or this pass in an earlier round) against a range this
+    // guard does not describe. Refuse the loop rather than guard around a write
+    // nobody bounded.
+    for (loop_blocks[0..loop_n]) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = &b.insts[ii];
+            if (!inst.unchecked_access) continue;
+            if (inst.op == .deref_store or inst.op == .store_mem) return false;
+        }
+    }
 
     // ── 2b. exactly one way out, and it is the backedge test ──────────────
     // With a single exit the induction variable really does run up to `hi`, so
@@ -8100,6 +8211,8 @@ fn bhTryLoop(
     // hoisted. A group is usable only if one of its accesses sits in the
     // header, which — with the single exit above — is the access that touches
     // the group's widest offset on the loop's last iteration.
+    var lin_consts: SpanConsts = .{};
+    spanBuildConsts(f, &lin_consts);
     const Group = struct { base: u16, off: bhSpanOffset, width: i64, header: bool };
     var groups: [HOIST_MAX_GROUPS]Group = undefined;
     var group_n: usize = 0;
@@ -8108,20 +8221,33 @@ fn bhTryLoop(
         ctx.site = s.b;
         const inst = f.blocks[s.b].insts[s.i];
         const width = bhAccessWidth(inst.op);
-        const addr = inst.args[0];
+        const addr = bhAccessAddr(&inst);
         if (addr == 0 or addr >= MAX_TRACKED_VREGS) continue;
         var base: u16 = 0;
         var off: bhSpanOffset = .{};
+        var got = false;
         if (defs.cnt[addr] == 1 and defs.blk[addr] == s.b and in_loop[s.b] and
             defs.idx[addr] < s.i)
         {
             const pa = f.blocks[defs.blk[addr]].insts[defs.idx[addr]];
-            if (pa.op != .call_ptr_add or pa.arg_count < 2) continue;
-            base = pa.args[0];
-            if (!bhAnalyzeOffset(&ctx, pa.args[1], 0, &off)) continue;
+            if (pa.op == .call_ptr_add and pa.arg_count >= 2) {
+                base = pa.args[0];
+                got = bhAnalyzeOffset(&ctx, pa.args[1], 0, &off);
+            } else {
+                // No `@ptr_add` to read: lowering folds the byte offset into the
+                // address itself - `a + idx * width`, or `a + (idx << 3)` after
+                // strength reduction. Flatten the whole address with the same
+                // linear form the span coalescer uses, then split it into the
+                // base pointer and an affine offset in elements.
+                var lf = LinForm{};
+                const form_ok = spanFormOfAt(&f.blocks[s.b], &lin_consts, addr, s.i, &lf, 1, 0);
+                if (form_ok) got = bhGroupFromLinForm(&ctx, width, &lf, &base, &off);
+            }
         } else {
             base = addr; // the access address is the invariant pointer itself
+            got = bhInvariant(&ctx, base);
         }
+        if (!got) continue;
         if (base == iv or !bhInvariant(&ctx, base)) continue;
         if (off.d != 0 and (off.d == iv or !bhInvariant(&ctx, off.d))) continue;
         if (off.c < 0) continue;
