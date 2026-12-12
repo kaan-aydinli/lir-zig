@@ -7171,6 +7171,13 @@ const bhSpanOffset = struct {
     k: i64 = 0,
     d: u16 = 0,
     ds: i64 = 0,
+    // A second varying value, for addresses affine in TWO loop variables -
+    // `wd[f * D + d]`, an inner product over `f` writing row `d`. The span
+    // arithmetic is the same for both: `c*iv + k + ds*d + d2s*d2`. Both extra
+    // values are invariant over the loop being proven, so the widest offset is
+    // still reached with `iv = hi` and them at their iteration values.
+    d2: u16 = 0,
+    d2s: i64 = 0,
 };
 
 const bhCtx = struct {
@@ -7384,6 +7391,36 @@ fn bhStable(ctx: *const bhCtx, v: u16) bool {
     return dominates(ctx.cfg, db, ctx.h);
 }
 
+const bhOffsetTerms = struct { d: u16, ds: i64, d2: u16, d2s: i64 };
+
+/// Add `v * coeff` to one of the two varying slots of an offset, folding it into
+/// a term already present.
+fn bhAddTerm(t: *bhOffsetTerms, v: u16, coeff: i64, first: bool) bool {
+    if (v == 0) return true;
+    if (t.d == v) {
+        const sum = @addWithOverflow(t.ds, coeff);
+        if (sum[1] != 0) return false;
+        t.ds = sum[0];
+        return true;
+    }
+    if (t.d2 == v) {
+        const sum = @addWithOverflow(t.d2s, coeff);
+        if (sum[1] != 0) return false;
+        t.d2s = sum[0];
+        return true;
+    }
+    if (first) {
+        if (t.d != 0 and t.ds != 0) return false;
+        t.d = v;
+        t.ds = coeff;
+        return true;
+    }
+    if (t.d2 != 0 and t.d2s != 0) return false;
+    t.d2 = v;
+    t.d2s = coeff;
+    return true;
+}
+
 fn bhMergeOffset(a: bhSpanOffset, b: bhSpanOffset, neg_b: bool, out: *bhSpanOffset) bool {
     const sgn: i64 = if (neg_b) -1 else 1;
     const bc = @mulWithOverflow(b.c, sgn);
@@ -7396,23 +7433,13 @@ fn bhMergeOffset(a: bhSpanOffset, b: bhSpanOffset, neg_b: bool, out: *bhSpanOffs
     if (c[1] != 0) return false;
     const k = @addWithOverflow(a.k, bk[0]);
     if (k[1] != 0) return false;
-    var d = a.d;
-    var ds = a.ds;
-    if (b.d != 0) {
-        if (d == 0) {
-            d = b.d;
-            ds = bds[0];
-        } else if (d == b.d) {
-            const sum = @addWithOverflow(ds, bds[0]);
-            if (sum[1] != 0) return false;
-            ds = sum[0];
-            if (ds == 0) d = 0;
-        } else {
-            return false; // two distinct runtime values in one offset
-        }
-    }
+    const bd2s = @mulWithOverflow(b.d2s, sgn);
+    if (bd2s[1] != 0) return false;
+    var term = bhOffsetTerms{ .d = a.d, .ds = a.ds, .d2 = a.d2, .d2s = a.d2s };
+    if (!bhAddTerm(&term, b.d, bds[0], true)) return false;
+    if (!bhAddTerm(&term, b.d2, bd2s[0], false)) return false;
     if (c[0] < 0) return false; // a shrinking offset has no [lo,hi] start
-    out.* = .{ .c = c[0], .k = k[0], .d = d, .ds = ds };
+    out.* = .{ .c = c[0], .k = k[0], .d = term.d, .ds = term.ds, .d2 = term.d2, .d2s = term.d2s };
     return true;
 }
 
@@ -7475,7 +7502,9 @@ fn bhAnalyzeOffset(ctx: *const bhCtx, v: u16, depth: u32, out: *bhSpanOffset) bo
             const rds = @mulWithOverflow(other.ds, scale);
             if (rds[1] != 0) return false;
             if (rc[0] < 0) return false;
-            out.* = .{ .c = rc[0], .k = rk[0], .d = other.d, .ds = rds[0] };
+            const rd2s = @mulWithOverflow(other.d2s, scale);
+            if (rd2s[1] != 0) return false;
+            out.* = .{ .c = rc[0], .k = rk[0], .d = other.d, .ds = rds[0], .d2 = other.d2, .d2s = rd2s[0] };
             return true;
         },
         .shl => {
@@ -7493,7 +7522,9 @@ fn bhAnalyzeOffset(ctx: *const bhCtx, v: u16, depth: u32, out: *bhSpanOffset) bo
             const rds = @mulWithOverflow(a.ds, scale);
             if (rds[1] != 0) return false;
             if (rc[0] < 0) return false;
-            out.* = .{ .c = rc[0], .k = rk[0], .d = a.d, .ds = rds[0] };
+            const rd2s2 = @mulWithOverflow(a.d2s, scale);
+            if (rd2s2[1] != 0) return false;
+            out.* = .{ .c = rc[0], .k = rk[0], .d = a.d, .ds = rds[0], .d2 = a.d2, .d2s = rd2s2[0] };
             return true;
         },
         else => return false,
@@ -7840,6 +7871,8 @@ fn bhGroupFromLinForm(
     var other: u16 = 0;
     var other_coeff: i64 = 0;
     var other_is_iv = false;
+    var other2: u16 = 0;
+    var other2_coeff: i64 = 0;
     for (lf.vs[0..lf.n], lf.cs[0..lf.n]) |v, c| {
         if (c == 1) {
             // The object itself.
@@ -7857,10 +7890,18 @@ fn bhGroupFromLinForm(
             continue;
         }
         if (!bhInvariant(ctx, v)) return false;
-        if (other != 0) return false; // two varying parts: not expressible here
-        other = v;
-        other_coeff = scale;
-        other_is_iv = false;
+        if (other == 0) {
+            other = v;
+            other_coeff = scale;
+            other_is_iv = false;
+            continue;
+        }
+        // A second invariant value: `wd[f * D + d]` has two. Both are constant
+        // over the proven loop, so the widest offset is still `iv = hi` with
+        // them unchanged.
+        if (other2 != 0) return false;
+        other2 = v;
+        other2_coeff = scale;
     }
     off.k = @divTrunc(lf.k, width);
     if (base == 0) return false;
@@ -7872,7 +7913,11 @@ fn bhGroupFromLinForm(
             off.ds = other_coeff;
         }
     }
-    if (off.c < 0 or off.ds < 0) return false;
+    if (other2 != 0) {
+        off.d2 = other2;
+        off.d2s = other2_coeff;
+    }
+    if (off.c < 0 or off.ds < 0 or off.d2s < 0) return false;
     out_base.* = base;
     out_off.* = off;
     return true;
@@ -8250,6 +8295,7 @@ fn bhTryLoop(
         if (!got) continue;
         if (base == iv or !bhInvariant(&ctx, base)) continue;
         if (off.d != 0 and (off.d == iv or !bhInvariant(&ctx, off.d))) continue;
+        if (off.d2 != 0 and (off.d2 == iv or !bhInvariant(&ctx, off.d2))) continue;
         if (off.c < 0) continue;
 
         var gi: usize = group_n;
@@ -8257,7 +8303,8 @@ fn bhTryLoop(
         for (0..group_n) |g| {
             if (groups[g].base == base and groups[g].off.c == off.c and
                 groups[g].off.k == off.k and groups[g].off.d == off.d and
-                groups[g].off.ds == off.ds)
+                groups[g].off.ds == off.ds and groups[g].off.d2 == off.d2 and
+                groups[g].off.d2s == off.d2s)
             {
                 gi = g;
                 found = true;
@@ -8328,12 +8375,17 @@ fn bhTryLoop(
         if (g.off.k != 0) {
             t = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_add, t.?, .{ .val = g.off.k }) orelse return false;
         }
-        if (g.off.d != 0) {
-            const dv = bhSpanValue{ .v = g.off.d };
-            if (g.off.ds == 1) {
+        const var_terms = [_]struct { v: u16, s: i64 }{
+            .{ .v = g.off.d, .s = g.off.ds },
+            .{ .v = g.off.d2, .s = g.off.d2s },
+        };
+        for (var_terms) |term| {
+            if (term.v == 0) continue;
+            const dv = bhSpanValue{ .v = term.v };
+            if (term.s == 1) {
                 t = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_add, t.?, dv) orelse return false;
             } else {
-                const scaled = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_mul, .{ .val = g.off.ds }, dv) orelse return false;
+                const scaled = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_mul, .{ .val = term.s }, dv) orelse return false;
                 t = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_add, t.?, scaled) orelse return false;
             }
         }
