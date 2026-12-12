@@ -180,7 +180,7 @@ Every one was reverted: none is in the tree.
 
 | attempt | result | why |
 |---|---|---|
-| Drop the cache's low bound (one compare instead of two) | **16 032–16 242 ms** — 3.5 ms faster | **Unsound.** The first compare is the lower bound; removing it accepts chunks that start below `heap_min`. Reverted. The 3.5 ms it bought is also the ceiling of this whole direction: the two compares cost ~1 cycle. |
+| Drop one of the two hot compares | **15 925–16 011 ms** vs 19 290–19 530 interleaved — **18 %** | **Unsound, and proven so.** The compare is not a redundant bound: `p <= hi` does not imply `p >= lo`, and the cold body does not catch the gap because it asks a different question — "are these 8 bytes inside *some* live chunk" — so it accepts an address that walked into the neighbouring chunk. A 64-byte allocation read at a runtime `p + 64 + 16` printed a value under this build and traps (`SIGILL`) under the clean one. Reverted; the reasoning and the 18 % are recorded at `ir_codegen.zig:emitPtrTrapN` so it is not re-discovered as a win. |
 | Keep dedup anchors across a checked store | 19 546–19 704 ms | Neutral. The `load; store` pairs in the kernels are already one check (dedup folds the store into the load's anchor); the store was clearing a window that a following store re-opened anyway. |
 | Add `deref_load`/`deref_store` to the dedup pass | neutral, 0 elisions in `mt4_backward_attn` | The pass never sees a repeated plain address in one block — the address vreg is recomputed per statement. |
 | Store-to-load forwarding (`x[i] = x[i] + v`) | neutral | The dominant shape is `load; store`, not `store; load`, so there is nothing to forward. |

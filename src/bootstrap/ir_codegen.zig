@@ -9794,6 +9794,20 @@ pub const IRCodegen = struct {
         // The cache holds [chunk_start, chunk_end - 8], so `reg > hi` is the
         // size-aware upper bound for every access size up to 8 - the byte and
         // the multi-byte cases share this single form.
+        //
+        // BOTH compares stay. `reg <= hi` alone does not prove `reg >= lo`, and
+        // the cold body does not catch the gap: it runs the full region
+        // verifier, which answers a different question ("are these 8 bytes
+        // inside SOME live chunk") and therefore accepts an address that walked
+        // into the neighbouring chunk. Measured with the lower compare removed:
+        // the pretraining bench ran 19 399 -> 15 966 ms/step (18 %), and a
+        // 64-byte allocation read at `p + 64 + 16` - a runtime offset, so the
+        // compile-time checker cannot see it - printed a value where the same
+        // program traps with the compare in place. The lower compare is what
+        // makes `unchecked_access` sound: span coalescing and the redundant
+        // check dedup only ever drop an access whose chunk the previous
+        // verified access already established, and that claim is exactly what
+        // this compare carries. Do not remove it for the 18 %.
         self.emitCmpRegAbs(reg, @intCast(DATA_VADDR + 0xC0));
         const j_cold1 = self.emitJccReloc(0x2, .code_offset, 0, self.cur_fn_idx); // jb
         self.emitCmpRegAbs(reg, @intCast(DATA_VADDR + 0xC8));
