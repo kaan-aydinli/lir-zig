@@ -105,7 +105,7 @@ parameters — and reports the phase split. On the development host (Xeon
 
 | metric | value |
 |---|---:|
-| `ms_per_step` | 19 434 (19 434–19 719 across runs) |
+| `ms_per_step` | 12 956 (12 956–13 243 across runs) |
 | `mb_per_min` | 0.0056 |
 | `bpb_last` | 127.278219 |
 
@@ -172,10 +172,57 @@ alone. The verifier itself is now a few straight-line compares; a bigger body
 there cost 26 ms per step, not because the compares are expensive but because
 GCC stopped keeping the loop accumulators in registers.
 
+## Struct-field base pointers: the 1.49x that had nothing to do with arithmetic
+
+The decoder forward was the heaviest phase (12 251 µs/step, 63 % of the step)
+and every millisecond of it looked like GEMM arithmetic. It was not, or not
+only. `mt4_forward` reaches its tensors as `w.cat[i]`, `w.conv[...]`,
+`w.a1[...]` through a **by-value struct parameter**, and the backend reloads
+that struct field out of the parameter's stack home on every iteration of the
+loop that uses it.
+
+Measured on the identical gate GEMM (`/tmp/gemm/g3.lir`, same 134 MFLOP):
+
+| how the row is reached | ms |
+|---|---:|
+| plain `*f64` parameter | **143** |
+| `mut w: Wk` by value, `w.wg[...]` | **260** |
+| struct field, hoisted into a `let` first (271×256 probe) | **201** (from 481) |
+
+So the fix is a source-level one, one line per tensor, no semantic change:
+
+```lir
+fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
+    let cat = w.cat
+    let ein = w.ein
+    let convo = w.conv
+    ...
+    // all hot loops below use the locals
+```
+
+| metric | before | after |
+|---|---:|---:|
+| `phase_l4_fwd_us` | 12 251 206 | **5 127 463–5 286 808** (2.39x) |
+| `ms_per_step` | 19 341 256 | **12 955 665–13 243 194** (1.49x) |
+| `bpb_last` | 127.278219 | 127.278219 |
+
+Attempted and rejected in the same round: the same hoisting in
+`mt4_backward_attn` / `mt4_backward_body` moved those phases by less than run
+noise (2 524 → 2 709–2 800, 3 317 → 3 512–3 662 µs), so it is not in the tree.
+Their inner loops already go through locals.
+
+What is left, and what it is worth, is written up with a measured cost model in
+`ai/docs/METRON-V4-GEMM-DESIGN.md`: the projection GEMMs are still scalar f64
+at 1.2 GFLOP/s, and the 4×16 AVX2+FMA kernel measured 20 ms against 208 ms for
+the same 268 MFLOP (10.4x on that block, 2.55x on the step if the backward
+passes get it too).
+
 ## Measured dead ends (native guard work)
 
 Each of these was compiled, run on `ai/bench/metron_v4_pretrain_throughput.lir`
-three times, and compared against the clean 19 434–19 719 ms/step baseline.
+three times, and compared against the 19 434–19 719 ms/step baseline of that
+round (the current, lower baseline is 12 956: see "Struct-field base pointers"
+below).
 Every one was reverted: none is in the tree.
 
 | attempt | result | why |

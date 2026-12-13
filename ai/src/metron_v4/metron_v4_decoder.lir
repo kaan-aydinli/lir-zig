@@ -385,19 +385,29 @@ fn mt_log2_f(x: f64) -> f64 {
 // and raw[t-15..t-1] only.
 fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     let t_len = w.t
+    // Hoisted base pointers. Reaching a tensor as `w.field` inside a hot loop
+    // makes the backend reload the struct field on every iteration: measured on
+    // the gate GEMM, 260 ms through `w.wg[]` against 143 ms through a local.
+    let cat = w.cat
+    let ein = w.ein
+    let convo = w.conv
+    let g1p = w.g1
+    let u1p = w.u1
+    let a1p = w.a1
+    let h1p = w.h1
     let win = mt4_w(p, MT4_SL_WIN)
     let conv = mt4_w(p, MT4_SL_CONV)
     var t: i64 = 0
     while t < t_len {
         // assemble [hprev(t), raw(t-15..t-1)]
         var c: i64 = 0
-        while c < MT4_D { w.cat[c] = hprev[t * MT4_D + c] c = c + 1 }
+        while c < MT4_D { cat[c] = hprev[t * MT4_D + c] c = c + 1 }
         c = 0
         while c < MT4_CTX {
             let back = t - MT4_CTX + c
             var s: i64 = 0
             if back >= 0 { s = raw[back] }
-            w.cat[MT4_D + c] = (s as f64) / 272.0
+            cat[MT4_D + c] = (s as f64) / 272.0
             c = c + 1
         }
         // projection: two output columns per pass.
@@ -413,13 +423,13 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
             var a1: f64 = 0.0
             var i: i64 = 0
             while i < MT4_DIN {
-                let x = w.cat[i]
+                let x = cat[i]
                 a0 = a0 + x * win[i * MT4_D + d]
                 a1 = a1 + x * win[i * MT4_D + d + 1]
                 i = i + 1
             }
-            w.ein[t * MT4_D + d] = a0
-            w.ein[t * MT4_D + d + 1] = a1
+            ein[t * MT4_D + d] = a0
+            ein[t * MT4_D + d + 1] = a1
             d = d + 2
         }
         // depthwise 16-tap conv, causal: tap j reads position t-15+j
@@ -430,11 +440,11 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
             while j < MT4_WIN {
                 let back = t - MT4_WIN + 1 + j
                 var v: f64 = 0.0
-                if back >= 0 { v = w.ein[back * MT4_D + d] }
+                if back >= 0 { v = ein[back * MT4_D + d] }
                 a = a + v * conv[d * MT4_WIN + j]
                 j = j + 1
             }
-            w.conv[t * MT4_D + d] = a
+            convo[t * MT4_D + d] = a
             d = d + 1
         }
         // SwiGLU gates, two output columns at a time.
@@ -455,19 +465,19 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
             var au1: f64 = 0.0
             d = 0
             while d < MT4_D {
-                let x = w.conv[t * MT4_D + d]
+                let x = convo[t * MT4_D + d]
                 ag0 = ag0 + x * wg[d * MT4_DFF + f]
                 au0 = au0 + x * wu[d * MT4_DFF + f]
                 ag1 = ag1 + x * wg[d * MT4_DFF + f + 1]
                 au1 = au1 + x * wu[d * MT4_DFF + f + 1]
                 d = d + 1
             }
-            w.g1[t * MT4_DFF + f] = ag0
-            w.u1[t * MT4_DFF + f] = au0
-            w.a1[t * MT4_DFF + f] = mt4_silu(ag0) * au0
-            w.g1[t * MT4_DFF + f + 1] = ag1
-            w.u1[t * MT4_DFF + f + 1] = au1
-            w.a1[t * MT4_DFF + f + 1] = mt4_silu(ag1) * au1
+            g1p[t * MT4_DFF + f] = ag0
+            u1p[t * MT4_DFF + f] = au0
+            a1p[t * MT4_DFF + f] = mt4_silu(ag0) * au0
+            g1p[t * MT4_DFF + f + 1] = ag1
+            u1p[t * MT4_DFF + f + 1] = au1
+            a1p[t * MT4_DFF + f + 1] = mt4_silu(ag1) * au1
             f = f + 2
         }
         // a1 -> h1, two output columns at a time: the row `a1[t]` is shared, so
@@ -481,13 +491,13 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
             var a1: f64 = 0.0
             f = 0
             while f < MT4_DFF {
-                let x = w.a1[t * MT4_DFF + f]
+                let x = a1p[t * MT4_DFF + f]
                 a0 = a0 + x * wd[f * MT4_D + d]
                 a1 = a1 + x * wd[f * MT4_D + d + 1]
                 f = f + 1
             }
-            w.h1[t * MT4_D + d] = a0
-            w.h1[t * MT4_D + d + 1] = a1
+            h1p[t * MT4_D + d] = a0
+            h1p[t * MT4_D + d + 1] = a1
             d = d + 2
         }
         t = t + 1
@@ -505,9 +515,9 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
             var ak: f64 = 0.0
             var av: f64 = 0.0
             var d2: i64 = 0
-            while d2 < MT4_DQK { aq = aq + w.h1[t * MT4_D + d2] * wq[d2 * MT4_DQK + i] ak = ak + w.h1[t * MT4_D + d2] * wk[d2 * MT4_DQK + i] d2 = d2 + 1 }
+            while d2 < MT4_DQK { aq = aq + h1p[t * MT4_D + d2] * wq[d2 * MT4_DQK + i] ak = ak + h1p[t * MT4_D + d2] * wk[d2 * MT4_DQK + i] d2 = d2 + 1 }
             d2 = 0
-            while d2 < MT4_D { av = av + w.h1[t * MT4_D + d2] * wv[d2 * MT4_D + i] d2 = d2 + 1 }
+            while d2 < MT4_D { av = av + h1p[t * MT4_D + d2] * wv[d2 * MT4_D + i] d2 = d2 + 1 }
             if i < MT4_DQK { w.q[t * MT4_DQK + i] = aq w.k[t * MT4_DQK + i] = ak }
             w.v[t * MT4_D + i] = av
             i = i + 1
@@ -561,8 +571,8 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
                 b = b + x * wo[i3 * MT4_D + d4 + 1]
                 i3 = i3 + 1
             }
-            w.h2[t * MT4_D + d4] = a + w.h1[t * MT4_D + d4]
-            w.h2[t * MT4_D + d4 + 1] = b + w.h1[t * MT4_D + d4 + 1]
+            w.h2[t * MT4_D + d4] = a + h1p[t * MT4_D + d4]
+            w.h2[t * MT4_D + d4 + 1] = b + h1p[t * MT4_D + d4 + 1]
             d4 = d4 + 2
         }
         t = t + 1

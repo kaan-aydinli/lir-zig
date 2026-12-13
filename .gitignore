@@ -71,3 +71,4 @@ ai/noema-training/user_pretrain_*.nps
 
 # Ad-hoc LIR reproduction probes used during debugging; not part of the build or tests.
 /tmp_dbg/
+.scratch/
