@@ -186,3 +186,82 @@ be negative (32 tokens × 2 bits = exactly one `u64`, no split). Fixing the
 optimizer is out of scope for Phase 1 and is recorded here as a Phase 2 item
 with a reproducer. It matters beyond this phase: any training kernel that
 branches on a per-lane condition is one `-O2` build away from `SIGILL`.
+
+---
+
+## 9. Runtime defect found while building the preloader (blocks Step 2)
+
+This one is bigger than the `select` bug in §8 and it is in the same class:
+the native backend's memory-safety machinery rejects memory the process owns.
+
+### What happens
+
+```
+@malloc(n); @free(p); then mmap() anything and read one byte of it  ->  SIGILL
+```
+
+Not a segfault, not an error code: `ud2`, because the generated bounds check on
+the raw pointer access decides the address is invalid. The size of `n` that
+triggers it is not a constant — it is whatever makes the allocator's *arena*
+large enough that the kernel's next anonymous mapping lands inside it.
+
+Measured, in this order, in one process lifetime:
+
+| heap state before the probe | probe result |
+|---|---|
+| `@malloc(1024)` + free | mmap read OK |
+| `@malloc(2048)` + free | mmap read OK |
+| `@malloc(3000)` + free | mmap read OK |
+| `@malloc(4096)` + free | **SIGILL** |
+| `@malloc(65536)` + free | **SIGILL** |
+| `@malloc(192512)` + free | **SIGILL** |
+| `@malloc(4096)`, no free | mmap read OK |
+| `@malloc(65536)`, no free | mmap read OK |
+
+Earlier runs of the same probe gave a threshold of 192 512 bytes; this run gave
+4 096. It moves because it depends on where the allocator's current chunk ends
+and where the kernel chooses to place the next mapping, not on the value of `n`.
+
+### Why
+
+`src/bootstrap/ir_codegen.zig` (`emitAllocRoutines`, `__lir_free`):
+
+1. `__lir_free` narrows the *heap window* (`heap_min`/`heap_max`, at
+   `DATA_VADDR+0x88`/`+0x90`) to the live chunk it just released, so the window
+   is not the whole address space — it is a moving sub-range.
+2. The verified-access trap for every raw pointer load/store is
+   `[heap_min, heap_max]` plus a **region directory** enumeration
+   (`DATA_VADDR+0x100`, `region_count` at `+0x98`). Only three kinds are
+   registered: SLAB (allocator chunks), LIVE_MMAP and FREED_MMAP — and the last
+   two are only created by the allocator's own internal `mmap` fallback and by
+   the allocator's own live-mapping bookkeeping, never by a user `@syscall`.
+3. `mmap` issued through `@syscall` therefore creates a mapping the region
+   directory has never heard of. If it lands inside `[heap_min, heap_max]`,
+   every access to it is a trap.
+
+`MAP_FIXED` does not help. Measured on this kernel: a *file* mapping succeeds at
+a caller-chosen address, a *shared io_uring ring* mapping does not (EINVAL even
+with `MAP_FIXED_NOREPLACE` or a plain hint), and the window cannot be pushed
+past a mapping either — `@malloc` lands inside the arena and leaves `heap_max`
+exactly where it was.
+
+### What this means for Phase 1
+
+* `RAM_MMAP` (tier 0) is sound **only while the heap window is small**, so it is
+  correct on every committed fixture and will be correct in a training process
+  only if the first mapping happens before the allocator grows. It cannot be
+  made sound by placement alone.
+* `IO_URING_DIRECT` (tier 1) depends entirely on where the kernel puts the ring.
+  Measured 20/20 successes in a minimal process, and the tier test passes when
+  run alone, but it failed 3 times out of 3 when run after the other tiers in
+  one process. That is a coin flip, not a design.
+* `PREAD_RING` (tier 2) is **the only tier with no dependency on kernel
+  placement**: every byte lives in a `@malloc` block the allocator registered,
+  and the prefetch thread only ever writes there. Its measured cost is the copy.
+
+The honest Step 2 deliverable is therefore: three tiers, all implemented and
+all byte-verified against a plain `pread`, with tier 2 as the only one that is
+unconditionally safe, and the window constraint documented as a **compiler
+requirement** — the missing piece is a `@register_region(ptr, len)`-style intrinsic that
+registers a user mapping in the region directory. That is a compiler change,
+not a framework change, and inventing it in `.lir` is not possible.

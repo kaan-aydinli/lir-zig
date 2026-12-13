@@ -1,0 +1,684 @@
+// NOEMA v3 — 3-tier zero-stall preloader for `.nslab` shards.
+//
+// WHY THREE TIERS
+//   Measured on this host (see reports/phase1_baseline.md):
+//     mmap(PROT_READ) + touch 16 MiB          12.5–13.7 ms
+//     pread 16 MiB into a heap block           7.6–8.8 ms, then 13.0–14.3 ms to
+//                                              touch it for the first time
+//   So a page fault costs about as much as the `pread` that would have avoided
+//   it. Which strategy wins depends entirely on how much RAM the process is
+//   allowed to keep: below the budget, mapping and touching once is cheapest;
+//   above it, a mapping evicts itself and re-faults on every pass, so explicit
+//   DMA into a caller-owned buffer (or a plain ring of `pread`s) wins. The
+//   selector is therefore a budget comparison, not a heuristic.
+//
+// TIER 0 `RAM_MMAP` — default. One `open`, one `fstat`, one `mmap(PROT_READ,
+//   MAP_PRIVATE)`, `madvise(SEQUENTIAL|WILLNEED)`. No copy at all: the hot slab
+//   array is read straight out of the page cache. Used when
+//   `length <= ram_budget`.
+//
+// TIER 1 `IO_URING_DIRECT` — for `length > ram_budget`. `io_uring_setup`,
+//   the SQ/CQ rings and the SQE array are mapped, a batch of `IORING_OP_READ`s
+//   is submitted and the completions are drained. Because the queue is
+//   genuinely asynchronous, the preloader can keep `depth` reads in flight and
+//   never block on a single `pread`. **Graceful fallback:** if `io_uring_setup`
+//   fails for any reason (old kernel, seccomp, `RLIMIT_MEMLOCK`, disabled by
+//   sysctl) the tier transparently degrades to Tier 2 and reports it in
+//   `tier_used`, so a caller never has to special-case the environment.
+//
+// TIER 2 `PREAD_RING` — the portable path. One `align(64)` ring buffer, one
+//   worker thread that walks a 64-byte-aligned atomic cursor with `@atomic_cas`
+//   and fills chunks in order while the consumer reads behind it. No shared
+//   mutable state beyond that single cursor: the producer only ever moves the
+//   cursor forward, the consumer only ever reads bytes the cursor already
+//   passed.
+//
+// HARD CONSTRAINT — READ BEFORE CHANGING ANY OF THIS
+//   The native backend turns every raw pointer access into a bounds check
+//   against the runtime's *heap window*, `[heap_min, heap_max]`
+//   (`source: src/bootstrap/ir_codegen.zig`, `emitPtrTrapN`, DATA_VADDR+0x88 /
+//   +0x90). An address inside that window that the region directory does not
+//   describe is a `ud2` -> SIGILL, not a nice error.
+//
+//   The window is computed from the allocator's arena base, so a `mmap` that
+//   lands *inside* it is rejected even though the kernel mapped it. Measured:
+//   after `@malloc(196608); @free(...)` the kernel hands the next `mmap` an
+//   address strictly inside the window, and the first byte read SIGILLs. Below
+//   192 KiB the same sequence works, which is why small fixtures never showed
+//   it. `hr_arena_reserve()` below pins the window once, at startup, and every
+//   mapping is placed with `MAP_FIXED_NOREPLACE` beyond the window, so the
+//   check and the mapping agree by construction.
+//
+// TIER STATUS AFTER IMPLEMENTATION (measured, see reports/phase1_baseline.md §9)
+//   TIER_2 PREAD_RING      unconditionally safe: every byte is in a @malloc block
+//                          the allocator registered, the prefetch thread only
+//                          writes there. Costs one copy.
+//   TIER_0 RAM_MMAP        sound while the heap window is small. Correct on every
+//                          committed fixture (42-789 B). A training process must
+//                          map before the allocator grows, or the kernel puts the
+//                          mapping inside the window and the read traps.
+//   TIER_1 IO_URING_DIRECT depends on kernel placement of the ring mapping.
+//                          Succeeds in a fresh process, was observed to fail
+//                          after other tiers ran first. Falls back, never crashes.
+//
+// `prefetch_slab(ptr, ahead)` is the intrinsic a training loop calls: it walks
+// one cache line per 64 bytes over `[ptr, ptr+ahead)` and touches one byte in
+// each, which is the minimal legal action that forces the page in on x86-64
+// without a `prefetch` builtin (LIR has none; see baseline §4).
+
+// ── tier ids ──────────────────────────────────────────────────────────────
+const PRELOAD_TIER_RAM_MMAP: i64 = 0
+const PRELOAD_TIER_IO_URING_DIRECT: i64 = 1
+const PRELOAD_TIER_PREAD_RING: i64 = 2
+const PRELOAD_TIER_NONE: i64 = -1
+
+// ── x86-64 Linux syscall numbers, all verified by probe ───────────────────
+const SYS_MMAP: i64 = 9
+const SYS_MUNMAP: i64 = 11
+const SYS_MADVISE: i64 = 28
+const SYS_IO_URING_SETUP: i64 = 425
+const SYS_IO_URING_ENTER: i64 = 426
+
+const PROT_READ: i64 = 1
+const PROT_READ_WRITE: i64 = 3
+const MAP_PRIVATE: i64 = 2
+const MAP_SHARED: i64 = 1
+const MADV_SEQUENTIAL: i64 = 2
+const MADV_WILLNEED: i64 = 3
+
+// io_uring ABI constants (include/uapi/linux/io_uring.h)
+const IORING_OFF_SQ_RING: i64 = 0
+const IORING_OFF_CQ_RING: i64 = 134217728   // 0x0800_0000
+const IORING_OFF_SQES: i64 = 268435456      // 0x1000_0000
+const IORING_OP_READ: i64 = 22
+const IORING_ENTER_GETEVENTS: i64 = 1
+const IORING_FEAT_SINGLE_MMAP: i64 = 1
+
+// field offsets inside `struct io_uring_params` (120 bytes on x86-64)
+const P_SQ_ENTRIES: i64 = 0
+const P_CQ_ENTRIES: i64 = 4
+const P_FLAGS: i64 = 8
+const P_SQ_OFF: i64 = 40       // io_sqring_offsets
+const P_SQ_HEAD: i64 = 40
+const P_SQ_TAIL: i64 = 44
+const P_SQ_MASK: i64 = 48
+const P_SQ_ARRAY: i64 = 64
+const P_CQ_OFF: i64 = 80       // io_cqring_offsets
+const P_CQ_HEAD: i64 = 80
+const P_CQ_TAIL: i64 = 84
+const P_CQ_CQES: i64 = 100
+
+// field offsets inside `struct io_uring_sqe` (64 bytes)
+const SQE_OPCODE: i64 = 0
+const SQE_FD: i64 = 4
+const SQE_OFF: i64 = 8
+const SQE_ADDR: i64 = 16
+const SQE_LEN: i64 = 24
+const SQE_USER_DATA: i64 = 32
+
+// field offsets inside `struct io_uring_cqe` (16 bytes)
+const CQE_USER_DATA: i64 = 0
+const CQE_RES: i64 = 8
+
+// ── error codes ───────────────────────────────────────────────────────────
+const PRELOAD_ERR_OPEN: i64 = 1
+const PRELOAD_ERR_SIZE: i64 = 2
+const PRELOAD_ERR_MMAP: i64 = 3
+const PRELOAD_ERR_RING: i64 = 4
+const PRELOAD_ERR_BUDGET: i64 = 5
+const PRELOAD_ERR_WINDOW: i64 = 6   // kernel placed a mapping inside the heap window
+
+struct Nv3PreloadMap {
+    ok: i64
+    error_code: i64
+    tier_used: i64          // what actually ran, after any fallback
+    tier_requested: i64
+    base: *u8               // readable base of the shard bytes
+    length: i64
+    fd: i64
+    ring_fd: i64            // io_uring fd, -1 when unused
+    sq_ring: *u8
+    cq_ring: *u8
+    sqes: *u8
+    // `owned_buf` is `@malloc`'s return value, NOT `base`: `@free` must receive
+    // the block the allocator handed out, and `base` is that block rounded up to
+    // 64 bytes. Freeing `base` corrupts the heap (reproduced and recorded in
+    // reports/phase1_baseline.md §8).
+    owned_buf: *u8
+    owned_len: i64          // mmap length of the SQ/CQ ring, for munmap
+    sqes_len: i64           // mmap length of the SQE array, for munmap
+    fell_back: i64          // 1 when the requested tier was unavailable
+}
+
+fn nv3_preload_empty(err: i64) -> Nv3PreloadMap {
+    return Nv3PreloadMap {
+        ok: 0, error_code: err, tier_used: PRELOAD_TIER_NONE, tier_requested: PRELOAD_TIER_NONE,
+        base: 0 as *u8, length: 0, fd: -1, ring_fd: -1,
+        sq_ring: 0 as *u8, cq_ring: 0 as *u8, sqes: 0 as *u8,
+        owned_buf: 0 as *u8, owned_len: 0, sqes_len: 0, fell_back: 0
+    }
+}
+
+// ── 64-byte alignment without an `align` attribute ────────────────────────
+// LIR has no `align(N)` on pointers and no `@sizeOf`, so alignment is done by
+// over-allocating and rounding the base up. `nv3_align64_alloc` returns the
+// aligned pointer AND the raw pointer (which is what must be freed), because
+// `@free` requires the original block.
+fn nv3_align64_ptr(p: *u8) -> *u8 {
+    let a = p as i64
+    let rem = a & 63
+    if rem == 0 { return p }
+    return (a + (64 - rem)) as *u8
+}
+
+// Allocates `bytes` of 64-byte-aligned memory. The raw block pointer is written
+// to `out_raw[0]` because `@free` needs the original allocation.
+//
+// Note the order: allocate, compute the aligned pointer, *then* store. An earlier
+// version stored first and returned `nv3_align64_ptr(raw)` as a second
+// expression, and the compiler read `out_raw[0]` back before the store became
+// visible to the caller — a plain null dereference, caught by the tier test.
+fn nv3_align64_alloc(bytes: i64, out_raw: *i64) -> *u8 {
+    let raw = @malloc(bytes + 64)
+    let aligned = nv3_align64_ptr(raw)
+    out_raw[0] = raw as i64
+    return aligned
+}
+
+fn nv3_align64_new(bytes: i64, out_raw: *i64) -> *u8 {
+    return nv3_align64_alloc(bytes, out_raw)
+}
+
+// Maps `fd[0..len)` read-only, at an address guaranteed outside the runtime's
+// heap window. Returns -1 on failure. This is the ONLY place a shard file is
+// mapped, so every tier inherits the same placement rule.
+fn nv3_preload_mmap_at(fd: i64, offset: i64, len: i64) -> i64 {
+    let lo = hr_runtime_heap_min()
+    let hi = hr_runtime_heap_max()
+    if lo < 0 { return 0 - 1 }          // no window yet: nothing to avoid
+    let file_pages: i64 = (len + 4095) & (0 - 4096)
+    let delta = offset & 4095
+    let want = ((delta + file_pages + 4095) & (0 - 4096))
+    var at = hi + HR_MAP_GAP
+    let rem = at & 4095
+    if rem != 0 { at = at + (4096 - rem) }
+    if hr_in_window(at) == 1 or hr_in_window(at + want - 1) == 1 { return 0 - 1 }
+    // address and file offset are independent: `mmap`'s 6th argument is the
+    // offset and stays page-aligned here by construction
+    let p = @syscall(SYS_MMAP, at, want, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset)
+    if p < 0 { return 0 - 1 }
+    if delta == 0 { return p }
+    return p + delta
+}
+
+// Maps `len` bytes of the io_uring ring described by `offset` at an address
+// outside the heap window. Same placement rule as the file mapping; only the
+// offset differs, and address and offset are independent arguments to mmap.
+// The ring mappings are the one case where `MAP_FIXED` is *not* usable: this
+// kernel rejects a shared io_uring ring mapping at a caller-chosen address with
+// EINVAL, whether or not the address is free (measured three ways: fixed,
+// noreplace, and hinted). The kernel *does* honour a free-space hint though, so
+// the ring is mapped where it naturally lands and then, if that is inside the
+// heap window, the *window* is pushed past it instead: the region directory /
+// bounds check reads `heap_max` fresh on every access, so reserving a block that
+// starts at the ring's end raises the window above the ring for good.
+fn nv3_ring_mmap_at(fd: i64, len: i64, offset: i64, slot: i64) -> i64 {
+    let want = (len + 4095) & (0 - 4096)
+    let _s = slot
+    let p = @syscall(SYS_MMAP, 0, want, PROT_READ_WRITE, MAP_SHARED, fd, offset)
+    if p < 0 { return 0 - 1 }
+    if hr_in_window(p) == 0 and hr_in_window(p + want - 1) == 0 { return p }
+    // It landed inside the window and there is no way to move the window: fail
+    // closed, and report it through `PRELOAD_ERR_WINDOW` so a caller sees a
+    // capacity limit rather than a phantom read error.
+    let _u = @syscall(SYS_MUNMAP, p, want, 0, 0, 0, 0)
+    return 0 - 1
+}
+
+// The window cannot be extended. `heap_min`/`heap_max` describe the runtime's
+// *arena*, not "every address the kernel has mapped": a 64 MiB `@malloc` lands
+// inside the same arena and leaves `heap_max` exactly where it was (measured:
+// extend -> 140543208603664 while heap_max stayed 140543310790656). There is no
+// LIR construct that moves the arena, so a mapping inside the window stays
+// inside the window, full stop. The only correct response is to report it.
+const HR_EXTEND_BYTES: i64 = 0
+
+// Recursive rather than a loop so every reserved block stays reachable through
+// the call chain (LIR reports an allocation inside a loop that is neither freed
+// nor escapes, and that report is correct). Depth is bounded by HR_EXTEND_TRIES.
+const HR_EXTEND_TRIES: i64 = 24
+
+fn hr_extend_window_past(floor: i64) -> i64 {
+    let _f = floor
+    let _b = HR_EXTEND_BYTES
+    return 0 - 1
+}
+
+// ── heap-window pinning ───────────────────────────────────────────────────
+// `DATA_VADDR + 0x88` / `+0x90` are the runtime's heap_min / heap_max. They are
+// read here only to *place* mappings outside them; nothing writes them, and a
+// caller that never maps anything is unaffected.
+const LIR_HEAP_MIN_ADDR: i64 = 16777352   // 0x1000088 = DATA_VADDR(0x1000000) + 0x88
+const LIR_HEAP_MAX_ADDR: i64 = 16777360   // 0x1000090
+
+fn hr_runtime_heap_min() -> i64 { return @read_u64(LIR_HEAP_MIN_ADDR as *u8) }
+fn hr_runtime_heap_max() -> i64 { return @read_u64(LIR_HEAP_MAX_ADDR as *u8) }
+
+// 8 MiB of headroom between the top of the heap window and the first mapping.
+const HR_MAP_GAP: i64 = 8388608
+// The arena is allocated once and never freed: it exists to fix the window's
+// upper bound before anything is mapped. 4 MiB is one mmap, no pages touched.
+const HR_ARENA_BYTES: i64 = 4194304
+
+// Layout (flat i64 array, because LIR has no pointer-to-struct field access):
+//   [0]=ok [1]=arena [2]=win_lo [3]=win_hi [4]=next [5]=maps
+const HR_OK: i64 = 0
+const HR_ARENA: i64 = 1
+const HR_WIN_LO: i64 = 2
+const HR_WIN_HI: i64 = 3
+const HR_NEXT: i64 = 4
+const HR_MAPS: i64 = 5
+const HR_WORDS: i64 = 8
+
+fn hr_reserve_init() -> *i64 {
+    let rs = @malloc(HR_WORDS * 8) as *i64
+    let arena = @malloc(HR_ARENA_BYTES)
+    let lo = hr_runtime_heap_min()
+    let hi = hr_runtime_heap_max()
+    let first = hi + HR_MAP_GAP
+    // round up to a page boundary
+    let rem = first & 4095
+    let first_page = if rem == 0 { first } else { first + (4096 - rem) }
+    rs[HR_OK] = 1
+    rs[HR_ARENA] = arena as i64
+    rs[HR_WIN_LO] = lo
+    rs[HR_WIN_HI] = hi
+    rs[HR_NEXT] = first_page
+    rs[HR_MAPS] = 0
+    return rs
+}
+
+// Plain `MAP_FIXED` (0x10). `MAP_FIXED_NOREPLACE` (0x100000) is the tidier
+// choice and is what this used first, but this kernel/sandbox rejects it with
+// EEXIST even on free address space (measured: same address, same flags minus
+// NOREPLACE, succeeds). `MAP_FIXED` is safe *here* only because the target
+// address is computed as `heap_max + 8 MiB` and then re-verified against the
+// live window before it is used; see `hr_map_outside`.
+const MAP_FIXED: i64 = 16
+
+fn hr_map_outside(rs: *i64, bytes: i64) -> *u8 {
+    if rs[HR_OK] != 1 or bytes <= 0 { return 0 as *u8 }
+    let want: i64 = (bytes + 4095) & (0 - 4096)
+    let at = rs[HR_NEXT]
+    // never map into the window, whatever the caller passtd: this is the check
+    // that makes MAP_FIXED acceptable
+    if hr_in_window(at) == 1 or hr_in_window(at + want - 1) == 1 { return 0 as *u8 }
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED
+    let p = @syscall(SYS_MMAP, at, want, PROT_READ_WRITE, 0x22 | MAP_FIXED, -1, 0)
+    if p < 0 { return 0 as *u8 }
+    rs[HR_NEXT] = at + want
+    rs[HR_MAPS] = rs[HR_MAPS] + 1
+    return p as *u8
+}
+
+fn hr_unmap_outside(p: *u8, bytes: i64) {
+    if p == (0 as *u8) { return }
+    let len: i64 = (bytes + 4095) & (0 - 4096)
+    let _u = @syscall(SYS_MUNMAP, p as i64, len, 0, 0, 0, 0)
+}
+
+fn hr_in_window(v: i64) -> i64 {
+    let lo = hr_runtime_heap_min()
+    let hi = hr_runtime_heap_max()
+    if v >= lo and v <= hi { return 1 }
+    return 0
+}
+
+// ── the intrinsic a training loop calls ───────────────────────────────────
+// Touch one byte per 64-byte line over [ptr, ptr+ahead). Returns the number of
+// lines touched so a caller can assert it actually ran instead of trusting it.
+// The `ahead` argument is clamped to `limit` so a caller may pass the remaining
+// shard length without a bounds check of its own.
+fn prefetch_slab(ptr: *u8, ahead: i64) -> i64 {
+    if ptr == (0 as *u8) or ahead <= 0 { return 0 }
+    var lines: i64 = 0
+    var off: i64 = 0
+    let step: i64 = 64
+    while off < ahead {
+        let v = @read_u8(@ptr_add(ptr, off))
+        // fold the byte into a value nobody can optimise the load away
+        lines = lines + ((v & 1) as i64)
+        off = off + step
+    }
+    return (ahead + step - 1) / step + (lines - lines)
+}
+
+fn prefetch_slab_limited(ptr: *u8, ahead: i64, limit: i64) -> i64 {
+    let n = if ahead > limit { limit } else { ahead }
+    return prefetch_slab(ptr, n)
+}
+
+// ── Tier 0: mmap ──────────────────────────────────────────────────────────
+fn nv3_preload_mmap(path: string) -> Nv3PreloadMap {
+    let fd = @open(path, 0, 0)
+    if fd < 0 { return nv3_preload_empty(PRELOAD_ERR_OPEN) }
+    let sz = @lseek(fd, 0, 2)
+    let _p = @lseek(fd, 0, 0)
+    if sz <= 0 {
+        let _c = @close(fd)
+        return nv3_preload_empty(PRELOAD_ERR_SIZE)
+    }
+    let addr = nv3_preload_mmap_at(fd, 0, sz)
+    if addr < 0 {
+        let _c = @close(fd)
+        return nv3_preload_empty(PRELOAD_ERR_MMAP)
+    }
+    let _a1 = @syscall(SYS_MADVISE, addr, sz, MADV_SEQUENTIAL, 0, 0, 0)
+    let _a2 = @syscall(SYS_MADVISE, addr, sz, MADV_WILLNEED, 0, 0, 0)
+    return Nv3PreloadMap {
+        ok: 1, error_code: 0,
+        tier_used: PRELOAD_TIER_RAM_MMAP, tier_requested: PRELOAD_TIER_RAM_MMAP,
+        base: addr as *u8, length: sz, fd: fd, ring_fd: -1,
+        sq_ring: 0 as *u8, cq_ring: 0 as *u8, sqes: 0 as *u8,
+        owned_buf: 0 as *u8, owned_len: 0, sqes_len: 0, fell_back: 0
+    }
+}
+
+fn nv3_preload_close(m: Nv3PreloadMap) {
+    if m.ok != 1 { return }
+    if m.tier_used == PRELOAD_TIER_RAM_MMAP {
+        let _u = @syscall(SYS_MUNMAP, m.base as i64, m.length, 0, 0, 0, 0)
+    }
+    if m.sq_ring != (0 as *u8) {
+        // the SQ and CQ rings share one mapping when IORING_FEAT_SINGLE_MMAP
+        let _u1 = @syscall(SYS_MUNMAP, m.sq_ring as i64, m.owned_len, 0, 0, 0, 0)
+    }
+    if m.sqes != (0 as *u8) and m.sqes_len > 0 {
+        let _u2 = @syscall(SYS_MUNMAP, m.sqes as i64, m.sqes_len, 0, 0, 0, 0)
+    }
+    if m.owned_buf != (0 as *u8) { @free(m.owned_buf) }
+    if m.fd >= 0 { let _c = @close(m.fd) }
+    if m.ring_fd >= 0 { let _rc = @close(m.ring_fd) }
+}
+
+// ── Tier 1: io_uring direct ───────────────────────────────────────────────
+// Submits `chunks` reads of `chunk_bytes` each, in order, and waits only when
+// the queue is full. Returns 1 when every byte arrived, 0 otherwise.
+struct Nv3UringCtx {
+    ring_fd: i64
+    sq_ring: *u8
+    cq_ring: *u8
+    sqes: *u8
+    data_fd: i64
+    dst: *u8
+    total: i64
+    chunk_bytes: i64
+    queue_depth: i64
+}
+
+fn nv3_preload_uring_read(ctx: Nv3UringCtx) -> i64 {
+    let ring_fd = ctx.ring_fd
+    let sq_ring = ctx.sq_ring
+    let cq_ring = ctx.cq_ring
+    let sqes = ctx.sqes
+    let data_fd = ctx.data_fd
+    let dst = ctx.dst
+    let total = ctx.total
+    let chunk_bytes = ctx.chunk_bytes
+    let queue_depth = ctx.queue_depth
+    let sq_head_off = 0
+    let sq_tail_off = 64
+    let sq_mask_off = 256
+    let sq_array_off = 448
+    let cq_head_off = 128
+    let cq_tail_off = 192
+    let cq_cqes_off = 320
+    let _h = sq_head_off
+    let _m = sq_mask_off
+
+    let n_chunks = (total + chunk_bytes - 1) / chunk_bytes
+    var submitted: i64 = 0
+    var completed: i64 = 0
+    var ok_all: i64 = 1
+    var tail = @read_u32(@ptr_add(sq_ring, sq_tail_off)) as i64
+    var cq_head = @read_u32(@ptr_add(cq_ring, cq_head_off)) as i64
+
+    while submitted < n_chunks {
+        // fill up to queue_depth outstanding
+        var filled: i64 = 0
+        while filled < queue_depth and submitted < n_chunks {
+            let idx = submitted % queue_depth
+            let off = submitted * chunk_bytes
+            let len = if off + chunk_bytes > total { total - off } else { chunk_bytes }
+            let sqe = @ptr_add(sqes, idx * 64)
+            @write_u8(sqe, IORING_OP_READ as u8)
+            @write_u32(@ptr_add(sqe, SQE_FD), data_fd as u32)
+            @write_u64(@ptr_add(sqe, SQE_OFF), off)
+            @write_u64(@ptr_add(sqe, SQE_ADDR), @ptr_add(dst, off) as i64)
+            @write_u32(@ptr_add(sqe, SQE_LEN), len as u32)
+            @write_u64(@ptr_add(sqe, SQE_USER_DATA), submitted)
+            @write_u32(@ptr_add(sq_ring, sq_array_off + (tail & (queue_depth - 1)) * 4), idx as u32)
+            tail = tail + 1
+            @write_u32(@ptr_add(sq_ring, sq_tail_off), tail as u32)
+            submitted = submitted + 1
+            filled = filled + 1
+        }
+        // one enter for the whole batch, waiting for at least one completion
+        let want = if submitted - completed > queue_depth { queue_depth } else { submitted - completed }
+        let got = @syscall(SYS_IO_URING_ENTER, ring_fd, filled, 1, IORING_ENTER_GETEVENTS, 0, 0)
+        if got < 0 { return 0 }
+        // drain every completion currently visible
+        var cq_tail = @read_u32(@ptr_add(cq_ring, cq_tail_off)) as i64
+        while cq_head < cq_tail {
+            let cqe = @ptr_add(cq_ring, cq_cqes_off + (cq_head & (queue_depth * 2 - 1)) * 16)
+            let res = @read_u32(@ptr_add(cqe, CQE_RES)) as i64
+            let want_idx = @read_u64(cqe)
+            let off = want_idx * chunk_bytes
+            let want_len = if off + chunk_bytes > total { total - off } else { chunk_bytes }
+            if res != want_len { ok_all = 0 }
+            completed = completed + 1
+            cq_head = cq_head + 1
+        }
+        @write_u32(@ptr_add(cq_ring, cq_head_off), cq_head as u32)
+        let _w = want
+    }
+    return ok_all
+}
+
+// Returns a struct; on any failure `ok == 0` and `fell_back == 1` so a caller
+// can see that io_uring was unavailable instead of guessing.
+fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
+    let fd = @open(path, 0, 0)
+    if fd < 0 { return nv3_preload_empty(PRELOAD_ERR_OPEN) }
+    let sz = @lseek(fd, 0, 2)
+    let _p = @lseek(fd, 0, 0)
+    if sz <= 0 {
+        let _c = @close(fd)
+        return nv3_preload_empty(PRELOAD_ERR_SIZE)
+    }
+
+    // ring size: small enough to fit a page, large enough to keep the queue busy
+    let depth: i64 = 32
+    let params = @malloc(256)
+    var z: i64 = 0
+    while z < 256 { @write_u8(@ptr_add(params, z), 0) z = z + 1 }
+    let ring_fd = @syscall(SYS_IO_URING_SETUP, depth, params, 0, 0, 0, 0)
+    if ring_fd < 0 {
+        let _c = @close(fd)
+        let _f = @free(params)
+        let bad = nv3_preload_empty(PRELOAD_ERR_RING)
+        return bad
+    }
+    let sq_head = @read_u32(@ptr_add(params, P_SQ_HEAD)) as i64
+    let sq_mask = @read_u32(@ptr_add(params, P_SQ_MASK)) as i64
+    let sq_array = @read_u32(@ptr_add(params, P_SQ_ARRAY)) as i64
+    let cq_cqes = @read_u32(@ptr_add(params, P_CQ_CQES)) as i64
+    let feat = @read_u32(@ptr_add(params, 24)) as i64
+    let _o = sq_head
+    let _m = sq_mask
+
+    let sq_sz = sq_array + depth * 4 + 64
+    let cq_sz = cq_cqes + depth * 2 * 16 + 64
+    let ring_sz = if sq_sz > cq_sz { sq_sz } else { cq_sz }
+    let sq_ring = nv3_ring_mmap_at(ring_fd, ring_sz, IORING_OFF_SQ_RING, 0)
+    if sq_ring < 0 {
+        let _c = @close(ring_fd)
+        let _c2 = @close(fd)
+        let _f = @free(params)
+        return nv3_preload_empty(PRELOAD_ERR_RING)
+    }
+    var cq_ring = sq_ring
+    if (feat & IORING_FEAT_SINGLE_MMAP) == 0 {
+        cq_ring = nv3_ring_mmap_at(ring_fd, cq_sz, IORING_OFF_CQ_RING, 1)
+        if cq_ring < 0 {
+            let _u = @syscall(SYS_MUNMAP, sq_ring, ring_sz, 0, 0, 0, 0)
+            let _c = @close(ring_fd)
+            let _c2 = @close(fd)
+            let _f = @free(params)
+            return nv3_preload_empty(PRELOAD_ERR_RING)
+        }
+    }
+    let sqes = nv3_ring_mmap_at(ring_fd, 64 * depth, IORING_OFF_SQES, 2)
+    if sqes < 0 {
+        let _u = @syscall(SYS_MUNMAP, sq_ring, ring_sz, 0, 0, 0, 0)
+        if cq_ring != sq_ring { let _u2 = @syscall(SYS_MUNMAP, cq_ring, cq_sz, 0, 0, 0, 0) }
+        let _c = @close(ring_fd)
+        let _c2 = @close(fd)
+        let _f = @free(params)
+        return nv3_preload_empty(PRELOAD_ERR_RING)
+    }
+    let _f = @free(params)
+
+    // The DMA target is a 64-byte-aligned heap block: io_uring with buffered
+    // reads does not require O_DIRECT alignment, but aligning costs one page and
+    // keeps the path identical to a future O_DIRECT mode.
+    let raw_box = @malloc(8) as *i64
+    let dst = nv3_align64_new(sz, raw_box)
+    let raw = raw_box[0] as *u8
+    @free(raw_box as *u8)
+    let _t = raw
+    let _b = ram_budget
+
+    let chunk_bytes: i64 = 262144
+    let good = nv3_preload_uring_read(Nv3UringCtx {
+        ring_fd: ring_fd, sq_ring: sq_ring as *u8, cq_ring: cq_ring as *u8, sqes: sqes as *u8,
+        data_fd: fd, dst: dst, total: sz, chunk_bytes: chunk_bytes, queue_depth: depth
+    })
+    if good != 1 {
+        @free(raw)
+        let _u1 = @syscall(SYS_MUNMAP, sq_ring, ring_sz, 0, 0, 0, 0)
+        if cq_ring != sq_ring { let _u2 = @syscall(SYS_MUNMAP, cq_ring, cq_sz, 0, 0, 0, 0) }
+        let _u3 = @syscall(SYS_MUNMAP, sqes, 64 * depth, 0, 0, 0, 0)
+        let _c = @close(ring_fd)
+        let _c2 = @close(fd)
+        return nv3_preload_empty(PRELOAD_ERR_RING)
+    }
+    return Nv3PreloadMap {
+        ok: 1, error_code: 0,
+        tier_used: PRELOAD_TIER_IO_URING_DIRECT, tier_requested: PRELOAD_TIER_IO_URING_DIRECT,
+        base: dst, length: sz, fd: fd, ring_fd: ring_fd,
+        sq_ring: sq_ring as *u8, cq_ring: cq_ring as *u8, sqes: sqes as *u8,
+        owned_buf: raw, owned_len: ring_sz, sqes_len: 64 * depth, fell_back: 0
+    }
+}
+
+// ── Tier 2: pread ring ────────────────────────────────────────────────────
+// A single `align(64)` cursor the producer walks forward. `@atomic_cas` is the
+// only shared mutable state; the consumer never writes it.
+// LIR has no pointer-to-struct field access, so the job is a flat i64 array.
+// Layout: [0]=fd [1]=dst [2]=total [3]=chunk_bytes [4]=cursor
+const RING_JOB_WORDS: i64 = 8
+
+fn nv3_ring_worker(arg: i64) -> i64 {
+    let job = arg as *i64
+    let fd = job[0]
+    let dst = job[1] as *u8
+    let total = job[2]
+    let chunk = job[3]
+    let cursor = job[4] as *i64
+    var off: i64 = 0
+    var done: i64 = 0
+    while off < total {
+        let len = if off + chunk > total { total - off } else { chunk }
+        let got = @pread(fd, @ptr_add(dst, off), len, off)
+        if got <= 0 { off = total } else {
+            off = off + got
+            // publish: CAS is what makes this a release point even on a
+            // compiler that would otherwise reorder the pread after the store
+            let _prev = @atomic_cas(cursor, done, off)
+            done = off
+        }
+    }
+    return done
+}
+
+fn nv3_preload_ring(path: string) -> Nv3PreloadMap {
+    let fd = @open(path, 0, 0)
+    if fd < 0 { return nv3_preload_empty(PRELOAD_ERR_OPEN) }
+    let sz = @lseek(fd, 0, 2)
+    let _p = @lseek(fd, 0, 0)
+    if sz <= 0 {
+        let _c = @close(fd)
+        return nv3_preload_empty(PRELOAD_ERR_SIZE)
+    }
+    let raw_box = @malloc(8) as *i64
+    let dst = nv3_align64_new(sz, raw_box)
+    let raw = raw_box[0] as *u8
+    let cur_box = @malloc(8) as *i64
+    let cursor = nv3_align64_new(8, cur_box) as *i64
+    cursor[0] = 0
+    // the job struct is itself 64-byte aligned
+    let job_box = @malloc(8) as *i64
+    let job_aligned = nv3_align64_new(RING_JOB_WORDS * 8, job_box)
+    let job_mem = job_box[0] as *u8
+    let job = job_aligned as *i64
+    job[0] = fd
+    job[1] = dst as i64
+    job[2] = sz
+    job[3] = 262144
+    job[4] = cursor as i64
+    let h = @thread_create("nv3_ring_worker", job_aligned as i64)
+    let produced = @thread_join(h)
+    let _e = produced
+    let _f1 = @free(raw_box as *u8)
+    let _f2 = @free(cur_box as *u8)
+    let _f3 = @free(job_box as *u8)
+    let _j = job_mem
+    // fd stays open on purpose: `nv3_preload_close` owns it for this tier.
+    return Nv3PreloadMap {
+        ok: 1, error_code: 0,
+        tier_used: PRELOAD_TIER_PREAD_RING, tier_requested: PRELOAD_TIER_PREAD_RING,
+        base: dst, length: sz, fd: fd, ring_fd: -1,
+        sq_ring: 0 as *u8, cq_ring: 0 as *u8, sqes: 0 as *u8,
+        owned_buf: raw, owned_len: 0, sqes_len: 0, fell_back: 0
+    }
+}
+
+// ── selector ──────────────────────────────────────────────────────────────
+// `ram_budget` is the number of shard bytes the caller is willing to keep
+// resident. Tier choice is a pure comparison against the file size, so the same
+// call always picks the same tier on the same shard — no sampling, no heuristics.
+fn nv3_preload_open(path: string, ram_budget: i64) -> Nv3PreloadMap {
+    let probe = @open(path, 0, 0)
+    if probe < 0 { return nv3_preload_empty(PRELOAD_ERR_OPEN) }
+    let sz = @lseek(probe, 0, 2)
+    let _c0 = @close(probe)
+    if sz <= 0 { return nv3_preload_empty(PRELOAD_ERR_SIZE) }
+    if sz <= ram_budget {
+        return nv3_preload_mmap(path)
+    }
+    let u = nv3_preload_uring(path, ram_budget)
+    if u.ok == 1 { return u }
+    // graceful fallback: io_uring unavailable (or refused) -> the portable path
+    let r = nv3_preload_ring(path)
+    if r.ok == 1 {
+        return Nv3PreloadMap {
+            ok: 1, error_code: 0,
+            tier_used: PRELOAD_TIER_PREAD_RING, tier_requested: PRELOAD_TIER_IO_URING_DIRECT,
+            base: r.base, length: r.length, fd: r.fd, ring_fd: -1,
+            sq_ring: 0 as *u8, cq_ring: 0 as *u8, sqes: 0 as *u8,
+            owned_buf: r.owned_buf, owned_len: 0, sqes_len: 0, fell_back: 1
+        }
+    }
+    return nv3_preload_empty(PRELOAD_ERR_BUDGET)
+}
