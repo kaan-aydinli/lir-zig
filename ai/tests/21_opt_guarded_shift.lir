@@ -1,0 +1,73 @@
+// backends: native
+// Compiler regression: if-conversion must not speculate a shift.
+//
+// `phase1_baseline.md` §8 recorded this shape dying with SIGILL at -O2:
+//
+//     if j < 16 { a = a + 1 } else { b = b | (e << (j - 16)) }
+//
+// The `else` arm was if-converted into a `select`, so the shift ran on every
+// iteration, including the ones where `j - 16` is negative. The native backend
+// lowers a non-constant shift as `cmp count, 64` + `ud2` + `shl`, so the
+// speculative execution trapped. The fix keeps a shift out of if-conversion
+// unless its count is a constant already in `[0, 64)`.
+//
+// The test runs at -O2 (the suite default) and asserts the exact values, so it
+// fails as a wrong answer if the shift is ever executed on the wrong path, and
+// fails as SIGILL if the guard is ever removed.
+fn guarded_shift() -> i64 {
+    var a: i64 = 0
+    var b: i64 = 0
+    var j: i64 = 0
+    while j < 32 {
+        let e: i64 = 4
+        if j < 16 {
+            a = a + 1
+        } else {
+            b = b | (e << (j - 16))
+        }
+        j = j + 1
+    }
+    // a = 16; b = 4 | 8 | ... | 2^19 = 4 * (2^16 - 1) = 262140
+    return a * 1000000 + b
+}
+
+// The same guard with the shift on the *then* side, so neither arm order is a
+// loophole.
+fn guarded_shift_mirrored() -> i64 {
+    var a: i64 = 0
+    var b: i64 = 0
+    var j: i64 = 0
+    while j < 32 {
+        let e: i64 = 1
+        if j >= 16 {
+            a = a + 1
+        } else {
+            b = b | (e << j)
+        }
+        j = j + 1
+    }
+    // a = 16; b = 2^16 - 1 = 65535
+    return a * 1000000 + b
+}
+
+// A shift count that is a *constant* and in range must still be convertible:
+// otherwise the fix would have thrown away the optimisation it was meant to
+// protect, and the loop below would silently get slower rather than wrong.
+fn constant_shift_loop() -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 64 {
+        if i < 32 { s = s + (7 << 4) } else { s = s + (7 >> 4) }
+        i = i + 1
+    }
+    // 32 * 112 + 32 * 0 = 3584
+    return s
+}
+
+fn main() -> i64 {
+    print("guarded=") printInt(guarded_shift()) println("")
+    print("mirrored=") printInt(guarded_shift_mirrored()) println("")
+    print("const_shift=") printInt(constant_shift_loop()) println("")
+    print("OPT_GUARDED_SHIFT_OK=1") println("")
+    return 0
+}

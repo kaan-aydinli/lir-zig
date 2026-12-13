@@ -228,6 +228,14 @@ const DeferredDiv64 = struct {
 // function's last block. Both the branches out of the hot path and the jump
 // back are real relocs - `relaxAndPatch` shortens jumps, so hand-written disp8
 // bytes would go stale.
+// Out-of-line cold body for a fixed-array bounds check. The hot path is one
+// not-taken `jae`; the trap is a `ud2` parked after the function's code, which
+// is the difference between a guard that costs ~0.4 % of a training step and
+// one that costs 15 % (`jb .ok` is taken on every in-bounds iteration).
+const DeferredBoundsTrap = struct {
+    j_trap: u32,
+};
+
 const DeferredPtrCold = struct {
     j_cold1: u32, // jb cold (pointer < cached chunk start)
     j_cold2: u32, // ja cold (pointer > cached chunk end - 8)
@@ -478,6 +486,8 @@ pub const IRCodegen = struct {
 
     deferred_ptr_cold: [4096]DeferredPtrCold = undefined,
     deferred_ptr_cold_count: usize = 0,
+    deferred_bounds: [8192]DeferredBoundsTrap = undefined,
+    deferred_bounds_count: usize = 0,
 
     // Entry register-only parameter tracking for current function
     param_reg_only: [8]bool = .{false} ** 8,
@@ -489,6 +499,7 @@ pub const IRCodegen = struct {
         // NOT applied. Counters that gate deferred-emission loops must be
         // cleared explicitly or the loops index the arrays out of bounds.
         self.deferred_ptr_cold_count = 0;
+        self.deferred_bounds_count = 0;
         self.deferred_div64_count = 0;
         self.code_len = 0;
         self.overflowed = false;
@@ -5824,6 +5835,15 @@ pub const IRCodegen = struct {
         }
         self.deferred_div64_count = 0;
 
+        // Out-of-line trap bodies for the branchless fixed-array checks. Each is
+        // reached by one not-taken `jae` on the hot path.
+        for (self.deferred_bounds[0..self.deferred_bounds_count]) |db| {
+            self.relocs[db.j_trap].target_id = self.code_len;
+            self.emit8(0x0F);
+            self.emit8(0x0B); // ud2
+        }
+        self.deferred_bounds_count = 0;
+
         var needs_fallback = true;
         if (ir_fn.block_count > 0) {
             const lb = &ir_fn.blocks[emit_order[ir_fn.block_count - 1]];
@@ -7033,6 +7053,45 @@ pub const IRCodegen = struct {
             .unreachable_trap => {
                 self.emit8(0x0F);
                 self.emit8(0x0B);
+            },
+
+            // Branchless fixed-array bounds check: `idx` and `len` are both
+            // vregs, so the compare is assembled here rather than going
+            // through `compileRegBinOp` (which would materialise the boolean
+            // result, and the result is not a value anybody reads).
+            //
+            //   cmp idx, len
+            //   jb  .ok          <- one forward, always-taken branch
+            //   ud2              <- the whole trap path, one byte pair
+            // .ok:
+            //
+            // Straight-line: no block edge is created, so the loop body the
+            // check sits in is not split and no live value is spilled. That is
+            // the entire point of the op: the equivalent `cond_jump ? ok :
+            // trap` shape cost 5.7x on the pretrain barometer.
+            .bounds_check => {
+                // `emitCmpOperands` leaves the flags set for `cmp idx, len` and
+                // folds a constant length into `cmp reg, imm` for free, which
+                // is the common case: the length of a `[N]T` is a compile-time
+                // constant.
+                //
+                // The branch is `jae .trap`, i.e. NOT taken on every valid
+                // access, and the trap is parked out of line. Emitting the
+                // trap inline behind a taken `jb .ok` instead measured 15 563
+                // ms/step against a 13 027 ms/step baseline on the pretrain
+                // barometer: a taken branch per element is what costs, not the
+                // compare.
+                _ = self.emitCmpOperands(.ucmp_lt, inst.src1, inst.src2);
+                const j_trap = self.emitJccReloc(0x3, .code_offset, 0, fi); // jae
+                if (self.deferred_bounds_count < self.deferred_bounds.len) {
+                    self.deferred_bounds[self.deferred_bounds_count] = .{ .j_trap = j_trap };
+                    self.deferred_bounds_count += 1;
+                } else {
+                    // Table full: emit the trap inline rather than dropping it.
+                    self.relocs[j_trap].target_id = self.code_len;
+                    self.emit8(0x0F);
+                    self.emit8(0x0B);
+                }
             },
             .jump => {
                 self.fpEmitPinLoadsForTarget(cur_bi, inst.target_block);

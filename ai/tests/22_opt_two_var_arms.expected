@@ -1,0 +1,14 @@
+one_arm=3000
+,14
+two_arms=4002
+,1003
+both_diff=3004
+,14000
+three_vars=3001002
+,3
+nested=100
+,2
+,300
+first_space=3
+field2=219
+OPT_TWO_VAR_ARMS_OK=1

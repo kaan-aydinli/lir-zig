@@ -1,0 +1,136 @@
+// backends: native
+// Compiler regression: an `if/else` whose arms assign DIFFERENT variables.
+//
+// The post-SSA diamond pass rewrites a branch into a chain of `select`s when
+// both arms are copies with the same destinations. When the arms assign
+// different variables the shape is a merge phi per variable, and getting that
+// wiring wrong produces a plausible wrong answer rather than a crash.
+//
+// `phase1_baseline.md` §11.5 originally blamed this for a wrong `/proc` parse;
+// re-measuring (§12) showed the parse was correct at every -O level and the
+// reported number came from a defect in the probe, not the compiler. The cases
+// below are therefore *held* as a permanent gate: they cover one-arm,
+// two-arm, three-variable and nested diamonds, and they pass on the fixed
+// compiler. If a future if-conversion change breaks multi-variable wiring, they
+// fail with a value instead of a SIGILL, which is exactly the failure mode that
+// is hardest to notice in production.
+fn one_arm(x: i64) -> i64 {
+    var p: i64 = 0
+    var q: i64 = 0
+    if x < 5 { p = x } else { q = x * 2 }
+    return p * 1000 + q
+}
+
+fn two_arms(x: i64) -> i64 {
+    var p: i64 = 1
+    var q: i64 = 1
+    if x < 5 {
+        p = p + x
+        q = q + 1
+    } else {
+        q = q * 3
+    }
+    return p * 1000 + q
+}
+
+fn both_but_different(x: i64) -> i64 {
+    var p: i64 = 0
+    var q: i64 = 0
+    if x < 5 {
+        p = x
+        q = x + 1
+    } else {
+        p = x * 2
+    }
+    return p * 1000 + q
+}
+
+fn three_vars(x: i64) -> i64 {
+    var p: i64 = 0
+    var q: i64 = 0
+    var r: i64 = 0
+    if x < 5 {
+        p = x
+        q = 1
+        r = 2
+    } else {
+        r = 3
+    }
+    return p * 1000000 + q * 1000 + r
+}
+
+fn nested(x: i64) -> i64 {
+    var a: i64 = 0
+    var b: i64 = 0
+    if x < 5 {
+        if x < 2 { a = 1 } else { b = 2 }
+    } else {
+        a = 3
+    }
+    return a * 100 + b
+}
+
+// A scan loop: the "found it" arm records the index and stops, the other arm
+// advances the cursor. Both variables live past the loop.
+fn first_space(buf: *u8, n: i64) -> i64 {
+    var sp: i64 = 0 - 1
+    var i: i64 = 0
+    while i < n {
+        let b = (@read_u8(@ptr_add(buf, i)) & 255) as i64
+        if b == 32 and sp < 0 {
+            sp = i
+            i = n
+        } else {
+            i = i + 1
+        }
+    }
+    return sp
+}
+
+fn field2(buf: *u8, n: i64) -> i64 {
+    var sp: i64 = 0 - 1
+    var i: i64 = 0
+    while i < n {
+        if (@read_u8(@ptr_add(buf, i)) & 255) == 32 and sp < 0 {
+            sp = i + 1
+            i = n
+        } else {
+            i = i + 1
+        }
+    }
+    var v: i64 = 0
+    var k: i64 = sp
+    var stop: i64 = 0
+    while k < n and stop == 0 {
+        let b = ((@read_u8(@ptr_add(buf, k)) & 255) as i64) - 48
+        if b >= 0 and b <= 9 {
+            v = v * 10 + b
+            k = k + 1
+        } else {
+            stop = 1
+        }
+    }
+    return v
+}
+
+fn main() -> i64 {
+    print("one_arm=") printInt(one_arm(3)) print(",") printInt(one_arm(7)) println("")
+    print("two_arms=") printInt(two_arms(3)) print(",") printInt(two_arms(7)) println("")
+    print("both_diff=") printInt(both_but_different(3)) print(",") printInt(both_but_different(7)) println("")
+    print("three_vars=") printInt(three_vars(3)) print(",") printInt(three_vars(7)) println("")
+    print("nested=") printInt(nested(1)) print(",") printInt(nested(3)) print(",") printInt(nested(9)) println("")
+
+    let txt = "625 219 198 6 0 89 0\n"
+    let n = @string_len(txt)
+    let buf = @malloc(n + 1)
+    var i: i64 = 0
+    while i < n {
+        @write_u8(@ptr_add(buf, i), @string_char_at(txt, i) as u8)
+        i = i + 1
+    }
+    print("first_space=") printInt(first_space(buf, n)) println("")
+    print("field2=") printInt(field2(buf, n)) println("")
+    @free(buf)
+    print("OPT_TWO_VAR_ARMS_OK=1") println("")
+    return 0
+}

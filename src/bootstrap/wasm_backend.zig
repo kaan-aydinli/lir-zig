@@ -1583,6 +1583,19 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                 // native code blob cannot be carried into a Wasm module. Reject
                 // at compile time instead of emitting a runtime trap.
                 .call_sha256 => return error.UnsupportedBuiltin,
+                // Fixed-array bounds check: the `else` arm below lowers an
+                // unrecognised op to Wasm `unreachable`, which would trap on
+                // *every* access, in bounds or not. The check is real here:
+                // `if idx >= len { unreachable }`.
+                .bounds_check => {
+                    try b.lget(vreg_base + inst.src1);
+                    try b.lget(vreg_base + inst.src2);
+                    try b.b(0x56); // i64.ge_u
+                    try b.b(OP_IF);
+                    try b.b(0x40); // blocktype: empty
+                    try b.b(OP_UNREACHABLE);
+                    try b.b(OP_END);
+                },
                 else => try b.b(OP_UNREACHABLE),
             }
         }

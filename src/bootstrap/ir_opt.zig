@@ -1299,6 +1299,47 @@ fn isSimpleSpeculativeOp(op: IROp) bool {
     };
 }
 
+/// Is `v` defined exactly once in this function, by a `const_int`? Returns the
+/// constant through `out`.
+///
+/// Used by if-conversion to admit a shift only when its count is a compile-time
+/// constant in range: the native backend lowers a non-constant shift as
+/// `cmp count, 64` + `ud2` + `shl`, so speculatively executing one turns a
+/// guarded `else` arm into a SIGILL. An out-of-range *constant* is equally
+/// fatal, so the value has to be checked too, not just the shape.
+fn constOfVreg(f: *IRFn, v: u16, out: *i64) bool {
+    if (v == 0) return false;
+    var found = false;
+    for (f.blocks[0..f.block_count]) |*b| {
+        for (b.insts[0..b.inst_count]) |*inst| {
+            if (inst.dest != v) continue;
+            if (inst.op != .const_int or found) return false;
+            out.* = inst.imm;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/// Can this instruction be executed on a path where it was not executed
+/// before, without changing behaviour or trapping?
+///
+/// This is the gate for every speculative transformation in this file. `add`,
+/// `sub`, `mul`, `and`, `or`, `xor`, `neg` and `copy` are total on i64. Shifts
+/// are **not**: the backend traps on a count outside `[0, 64)`, so a shift is
+/// admitted only when its count is a constant that is already in range.
+fn isSimpleSpeculatableInst(f: *IRFn, inst: *const IRInst) bool {
+    if (!isSimpleSpeculativeOp(inst.op)) return false;
+    switch (inst.op) {
+        .shl, .shr, .ushr => {
+            var c: i64 = 0;
+            if (!constOfVreg(f, inst.src2, &c)) return false;
+            return c >= 0 and c < 64;
+        },
+        else => return true,
+    }
+}
+
 fn isCmpOp(op: IROp) bool {
     return switch (op) {
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
@@ -2403,14 +2444,14 @@ fn ifConversion(f: *IRFn) bool {
 
         var safe = true;
         for (0..b_then.inst_count - 1) |ii| {
-            if (!isSimpleSpeculativeOp(b_then.insts[ii].op)) {
+            if (!isSimpleSpeculatableInst(f, &b_then.insts[ii])) {
                 safe = false;
                 break;
             }
         }
         if (!safe) continue;
         for (0..b_else.inst_count - 1) |ii| {
-            if (!isSimpleSpeculativeOp(b_else.insts[ii].op)) {
+            if (!isSimpleSpeculatableInst(f, &b_else.insts[ii])) {
                 safe = false;
                 break;
             }

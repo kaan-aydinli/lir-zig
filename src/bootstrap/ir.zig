@@ -232,6 +232,21 @@ pub const IROp = enum {
     // and the check is one compare and one predictable branch inside the
     // expression.
     check_ptr,
+    // Branchless fixed-array bounds check. `bounds_check idx, len` traps with
+    // `ud2` unless `idx < len` as unsigned, and falls through otherwise, in a
+    // straight line: no edge, no new block, so it can sit inside a loop body
+    // without splitting it.
+    //
+    // This exists because the obvious form, `cond_jump ? ok : trap`, is what
+    // the allocator cannot survive: one block per array access and every live
+    // value spilled across each edge. Measured on the METRON-v4 pretrain
+    // barometer, converting the `[N]T` index guard to real control flow cost
+    // 5.7x (12 974 -> 73 481 ms/step) with `bpb_last` unchanged - that is the
+    // cost of the block split alone, not of the compare. `check_ptr` was
+    // introduced for the same reason on the heap path and then never given a
+    // native lowering, which is how the fixed-array guard silently became a
+    // no-op. This op has a lowering from the start.
+    bounds_check,
     // Nop
     nop,
 
@@ -273,6 +288,7 @@ pub const IROp = enum {
             .call_assert,
             .call_assert_eq,
             .check_ptr,
+            .bounds_check,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,

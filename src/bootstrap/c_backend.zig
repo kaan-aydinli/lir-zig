@@ -1358,6 +1358,9 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     // One inline verifier, no block: this is the shape the
                     // deferred index guard relies on.
                     .check_ptr => try w.print("    lir_chk_ptr_n(v{d}, {d}u);\n", .{ inst.args[0], @as(u64, @bitCast(inst.imm)) }),
+                    // Branchless fixed-array bounds check: identical semantics
+                    // to the native `cmp; jae .trap` + out-of-line `ud2`.
+                    .bounds_check => try w.print("    if ((uint64_t)v{d} >= (uint64_t)v{d}) lir_trap();\n", .{ inst.src1, inst.src2 }),
                     .deref_load, .load_mem => if (inst.unchecked_access)
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
                     else

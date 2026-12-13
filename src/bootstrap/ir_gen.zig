@@ -162,30 +162,40 @@ pub const IRGen = struct {
     /// trap` produced one block per array access, and the loop's live values
     /// spilled across every one of those edges.
     fn emitPtrIndexGuard(self: *IRGen, idx_v: u16, byte_width: u64) void {
+        _ = byte_width; // the fixed-array check compares the index directly
         if (idx_v == 0 or idx_v >= self.idx_guard_shift.len) return;
         const g = self.idx_guard_shift[idx_v];
         const gl = self.idx_guard_len[idx_v];
         self.idx_guard_shift[idx_v] = 0;
         self.idx_guard_len[idx_v] = 0;
-        var args: [8]u16 = .{0} ** 8;
-        args[0] = idx_v;
         if (gl != 0) {
-            // Fixed array: the index itself must be below the length. It has no
-            // byte offset yet, so check `idx * width < len * width`.
-            const mul = self.allocVreg();
-            self.emit(.{ .op = .mul, .dest = mul, .src1 = idx_v, .src2 = self.constVregOf(@intCast(byte_width)) });
-            self.emit(.{ .op = .check_ptr, .args = args, .arg_count = 1, .imm = @intCast((gl - 1) * @as(u16, @intCast(byte_width))) });
+            // Fixed array: the exact length is known, so the check is
+            // `idx < len`, unsigned - which also rejects a negative index,
+            // since it becomes a huge unsigned value.
+            //
+            // This used to be emitted as `check_ptr`, which the native backend
+            // silently dropped (it fell into the `else => {}` arm), so a
+            // `[N]T` local indexed out of bounds read the neighbouring stack
+            // word and returned 0 at -O2. A guard that is recorded and then
+            // not emitted is worse than no guard. The trap is now real
+            // control flow, using the same `cond_jump ? ok : trap` shape the
+            // `pre` contracts use.
+            const len = gl - 1;
+            // `gl - 1` is the length; `check_ptr`'s `imm` encoded `len * width`
+            // so the two conventions cannot be confused. The width is 8 for
+            // every `[N]T` the frontend lowers to `alloca` today.
+            self.emit(.{ .op = .bounds_check, .src1 = idx_v, .src2 = self.constVregOf(@intCast(len)), .arg_count = 2 });
             return;
         }
         if (g != 0) {
+            // Untyped/pointer base: the byte offset the caller forms is
+            // `idx << shift`, so the guard is that the shift cannot overflow
+            // the addressable 63-bit range.
             const shift: u32 = @intCast(g - 1);
             const k = self.constVregOf(@intCast(shift));
             const shifted = self.allocVreg();
             self.emit(.{ .op = .shr, .dest = shifted, .src1 = idx_v, .src2 = k });
-            var a2: [8]u16 = .{0} ** 8;
-            a2[0] = shifted;
-            a2[1] = self.constVregOf(@as(i64, 1) << @intCast(61 - shift));
-            self.emit(.{ .op = .ucmp_lt, .args = a2, .arg_count = 2 });
+            self.emit(.{ .op = .bounds_check, .src1 = shifted, .src2 = self.constVregOf(@as(i64, 1) << @intCast(61 - shift)), .arg_count = 2 });
         }
     }
 
