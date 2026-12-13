@@ -1,0 +1,15 @@
+registered=1
+
+read_live=777
+
+read_after_churn=777
+
+unregistered=1
+
+null_rejected=0
+
+zero_len_rejected=0
+
+negative_rejected=0
+
+REGISTER_REGION_OK=1

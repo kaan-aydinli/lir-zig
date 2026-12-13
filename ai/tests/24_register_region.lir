@@ -1,0 +1,45 @@
+// backends: native
+// Compiler/runtime regression: @register_region / @unregister_region.
+//
+// Before this, memory the process mapped itself was invisible to every pointer
+// check: the region directory was only ever written by allocator. The only
+// ways to touch an mmap'd buffer from LIR were to bypass checking or to copy
+// it through @malloc.
+//
+// The three things that have to hold, and each one was a separate bug while
+// this was being written:
+//
+//   1. A registered range is readable/writable through the checked accessors.
+//   2. After @unregister_region the same access TRAPS (that half is asserted
+//      by `src/bootstrap/tests.zig`, which can check the signal - here it is
+//      only described, because a trap ends the program).
+//   3. malloc/free churn does not evict the directory entry.
+fn main() -> i64 {
+    // mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
+    let p = @syscall(9, 0, 4096, 3, 34, -1, 0)
+    if p < 0 {
+        print("MMAP_UNAVAILABLE=1") println("")
+        return 0
+    }
+    let ptr = p as *u8
+    print("registered=") printInt(@register_region(ptr, 4096)) println("")
+    @write_u64(ptr, 777)
+    print("read_live=") printInt(@read_u64(ptr)) println("")
+
+    // Churn the allocator after registering: the entry must survive.
+    var i: i64 = 0
+    while i < 200 {
+        let t = @malloc(8192)
+        @free(t)
+        i = i + 1
+    }
+    print("read_after_churn=") printInt(@read_u64(ptr)) println("")
+    print("unregistered=") printInt(@unregister_region(ptr, 4096)) println("")
+
+    // Rejections: the caller gets 0, not a crash.
+    print("null_rejected=") printInt(@register_region(0 as *u8, 4096)) println("")
+    print("zero_len_rejected=") printInt(@register_region(ptr, 0)) println("")
+    print("negative_rejected=") printInt(@register_region(ptr, -1)) println("")
+    print("REGISTER_REGION_OK=1") println("")
+    return 0
+}

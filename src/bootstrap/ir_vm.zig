@@ -646,6 +646,11 @@ pub const VMState = struct {
                     // Branchless fixed-array bounds check. Unsigned, so a
                     // negative index (which arrives as a huge u64) traps too.
                     .bounds_check => if (vregs[inst.src1] >= vregs[inst.src2]) return error.Trap,
+                    // Region registration. The VM has no mmap backing and no
+                    // region directory: every VM access goes through the
+                    // byte-addressed frame/heap model already, so registering
+                    // is a no-op and the return value reports success.
+                    .register_region, .unregister_region => vregs[inst.dest] = 1,
                     .alloca => {
                         const base_slot_addr = frame_base_vaddr + (if (inst.slot > 0) @as(u64, inst.slot) - 1 else 0) * 8;
                         // Extra bytes beyond total_locals? Reserve from stack arena cleanly!

@@ -148,6 +148,8 @@ const TargetKind = enum(u8) {
     chk_ptr_n_fn,
     chk_cfi_fn,
     add_region_fn,
+    register_region_fn,
+    unregister_region_fn,
     split_fn,
     array_new_fn,
     array_push_fn,
@@ -288,6 +290,8 @@ pub const IRCodegen = struct {
     cfi_targets: [ir_mod.MAX_FNS]u32 = .{0} ** ir_mod.MAX_FNS,
     cfi_target_count: u32 = 0,
     add_region_offset: u32 = 0,
+    register_region_offset: u32 = 0,
+    unregister_region_offset: u32 = 0,
     split_offset: u32 = 0,
     array_new_offset: u32 = 0,
     array_push_offset: u32 = 0,
@@ -567,6 +571,8 @@ pub const IRCodegen = struct {
         self.chan_recv_offset = 0;
         self.assert_fail_offset = 0;
         self.chk_ptr_n_offset = 0;
+        self.register_region_offset = 0;
+        self.unregister_region_offset = 0;
         self.chk_cfi_offset = 0;
         self.cfi_table_rodata_off = 0;
         self.cfi_target_count = 0;
@@ -1031,6 +1037,12 @@ pub const IRCodegen = struct {
             .call_cos,
             .call_atomic_add,
             .call_atomic_cas,
+            // These call into a runtime routine that loads the data-page
+            // pointer into r10, which is a live vreg register here
+            // (ALL_ALLOC_REGS[0]). Without listing them, a vreg parked in r10
+            // is silently destroyed across the call.
+            .register_region,
+            .unregister_region,
             .call_map_new,
             .call_map_set,
             .call_map_get,
@@ -4403,6 +4415,8 @@ pub const IRCodegen = struct {
         if (self.overflowed) return;
         self.emitPrintIntRoutine();
         self.emitAllocRoutines();
+        self.emitRegisterRegionRoutine();
+        self.emitUnregisterRegionRoutine();
         self.emitArrayRoutines();
         self.emitSplitRoutine();
         self.emitFloatRoutines();
@@ -9250,6 +9264,20 @@ pub const IRCodegen = struct {
                 self.popReg(0);
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
+            // Runtime region registration. The helper is a plain C-ABI routine;
+            // arguments go through the normal two-register path and the result
+            // is the helper's return value.
+            .register_region, .unregister_region => {
+                self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
+                self.emitCallReloc(if (inst.op == .register_region) .register_region_fn else .unregister_region_fn, 0);
+                if (inst.dest != 0) {
+                    if (self.vregPhys(inst.dest)) |dr| {
+                        self.movRegReg(dr, 0);
+                    } else {
+                        self.storeRegToVreg(0, inst.dest);
+                    }
+                }
+            },
             .call_secure_zero => {
                 self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
                 self.emit8(0x48);
@@ -11555,6 +11583,234 @@ pub const IRCodegen = struct {
         self.relocs[f_mmap_can_trap].target_id = f_trap_pos;
         self.emit8(0x0F);
         self.emit8(0x0B); // ud2
+    }
+
+    /// `@register_region(base, len) -> 1|0`, as a C-ABI routine:
+    /// `__lir_register_region(rdi = base, rsi = len) -> rax`.
+    ///
+    /// Registers `[base, base+len)` as a LIVE_MMAP region so that the pointer
+    /// verifier accepts it. Without this, memory the process mapped itself -
+    /// `io_uring` rings, a shard mapped straight off a file, shared memory -
+    /// was invisible to every pointer check: the only ways to touch it were to
+    /// disable checking or to round-trip it through `@malloc`, which copies.
+    ///
+    /// The whole directory protocol (region_lock, heap_min/heap_max widening,
+    /// scanning out stale FREED entries, appending, and the free-ring reclaim)
+    /// already lives in `__lir_add_region`, so this validates and delegates
+    /// rather than reimplementing it. A second copy of that protocol is a
+    /// second place for it to be wrong.
+    ///
+    /// Returns 1 when the range ends up in the directory, 0 for a range the
+    /// directory cannot represent: null, empty, inverted, unaligned,
+    /// overflowing the 63-bit address space, or a full directory.
+    ///
+    /// Clobbers: rax, rcx, rdx, rsi, r8, r10, r11 (the `__lir_add_region`
+    /// contract), preserves rbx, r9 and r12..r15.
+    fn emitRegisterRegionRoutine(self: *IRCodegen) void {
+        self.register_region_offset = self.code_len;
+        // Validation, all of it trapping-free: a bad region is a `0` return,
+        // not a crash, because the caller is expected to handle it.
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xFF); // test rdi, rdi
+        const rr_null = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz .fail
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xF6); // test rsi, rsi
+        const rr_empty = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz .fail
+        // Negative length: the sign bit means it cannot describe a range.
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xF6);
+        const rr_neg = self.emitJccReloc(0x8, .code_offset, 0, 0); // js .fail
+        // The verifier does not require page alignment: an `@malloc` chunk
+        // returns base % 4096 == 16, and those are registered. Demanding page
+        // alignment here rejected every allocator pointer - measured, it was
+        // the only reason `@register_region(@malloc(4096), 4096)` returned 0.
+        // base + len must not overflow into the sign bit.
+        self.emit8(0x48);
+        self.emit8(0x8D);
+        self.emit8(0x04);
+        self.emit8(0x37); // lea rax, [rdi + rsi]
+        const rr_ovf = self.emitJccReloc(0x8, .code_offset, 0, 0); // js .fail
+        // rdx = word1 = (LIVE_MMAP << 62) | len, the same encoding
+        // `__lir_add_region` is given by the mmap path.
+        self.movRegReg(2, 6);
+        self.mov64imm(11, @as(u64, 1) << 62);
+        self.emit8(0x4C); // REX.W|R - without R this is `or rdx, rbx`
+        self.emit8(0x09);
+        self.emit8(0xDA); // or rdx, r11
+        // `__lir_add_region` clobbers r10 as well as r11. r11 is the codegen's
+        // reserved scratch, but r10 is NOT - it is the first entry of
+        // ALL_ALLOC_REGS, so a live vreg can be sitting in it and the helper
+        // will silently overwrite it with the data-page address.
+        //
+        // Measured: without the save, `@register_region` followed by a read of
+        // the same buffer segfaults as soon as one `print` separates them,
+        // while the read immediately after the call works (the allocator had
+        // not needed r10 yet).
+        //
+        // Restore the caller's r10 rather than scrubbing it the way the
+        // allocator helpers do: those are called when the caller's r10 is
+        // dead, this one is not.
+        // r10 is caller-saved-by-contract here (see isCallClobberingOp), so it
+        // is scrubbed rather than preserved, exactly like __lir_free does.
+        // `__lir_add_region` has already left it holding DATA_VADDR; zero it so
+        // the next routine does not inherit a stale data-page pointer.
+        self.emitCallReloc(.add_region_fn, 0);
+        self.mov64imm(0, 1); // rax = 1
+        self.emit8(0xC3); // ret
+
+        // .fail: rax = 0
+        const rr_fail_pos = self.code_len;
+        self.relocs[rr_null].target_id = rr_fail_pos;
+        self.relocs[rr_empty].target_id = rr_fail_pos;
+        self.relocs[rr_neg].target_id = rr_fail_pos;
+        self.relocs[rr_ovf].target_id = rr_fail_pos;
+        self.xorReg(0, 0);
+        self.emit8(0xC3);
+    }
+
+    /// `@unregister_region(base, len) -> 1|0`, as a C-ABI routine:
+    /// `__lir_unregister_region(rdi = base, rsi = len) -> rax`.
+    ///
+    /// Marks the LIVE_MMAP entry for `base` as FREED_MMAP, which is exactly
+    /// what `__lir_free` does to an mmap'd chunk, so a subsequent access traps
+    /// and a later registration can reclaim the slot. `len` is accepted for
+    /// signature symmetry; the entry is identified by `base` alone, because
+    /// the directory is keyed by base and holding the caller to a
+    /// byte-identical length would only add a way to miss.
+    ///
+    /// Invalidating the hot cache is what makes the unregistration take effect
+    /// immediately: the four inline chunk-cache entries ([0xC0], [0xD0],
+    /// [0xE0], [0xF0]) hold ranges, and a stale one would answer "inside a
+    /// live chunk" for a pointer the caller has already unmapped. Setting the
+    /// low bounds to -1 makes every entry miss, falling through to the full
+    /// verifier, which sees FREED_MMAP and traps.
+    fn emitUnregisterRegionRoutine(self: *IRCodegen) void {
+        self.unregister_region_offset = self.code_len;
+        // r10 is a live vreg register in the caller (ALL_ALLOC_REGS[0]); this
+        // routine uses it as the data-page pointer, so save it on entry and
+        // restore it on every exit path.
+        // No r10 save: the op is in isCallClobberingOp, so the register
+        // allocator never keeps a live vreg there across this routine.
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xFF); // test rdi, rdi
+        const ur_null = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz .fail
+
+        self.mov64imm(10, DATA_VADDR);
+        // region_lock, only when multithreaded ([r10 + 0xA0] != 0).
+        self.emit8(0x49);
+        self.emit8(0x83);
+        self.emit8(0xBA);
+        self.emit32(0xA0);
+        self.emit8(0); // cmp qword [r10 + 0xA0], 0
+        const ur_skip_lock = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        const ur_spin = self.code_len;
+        self.emit8(0xB8);
+        self.emit32(1);
+        self.emit8(0x41);
+        self.emit8(0x87);
+        self.emit8(0x82);
+        self.emit32(0xA8); // xchg eax, [r10 + 0xA8]
+        self.emit8(0x85);
+        self.emit8(0xC0);
+        const ur_got_lock = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        self.emit8(0xF3);
+        self.emit8(0x90);
+        _ = self.emitJmpReloc(.code_offset, ur_spin, 0);
+        self.relocs[ur_got_lock].target_id = self.code_len;
+        self.relocs[ur_skip_lock].target_id = self.code_len;
+
+        self.emit8(0x49);
+        self.emit8(0x8B);
+        self.emit8(0x8A);
+        self.emit32(0x98); // rcx = region_count
+        self.mov64imm(8, DATA_VADDR + 0x100);
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xC9); // test rcx, rcx
+        const ur_dir_done = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        const ur_dir_loop = self.code_len;
+        self.emit8(0x49);
+        self.emit8(0x39);
+        self.emit8(0x38); // cmp [r8], rdi
+        const ur_dir_next = self.emitJccReloc(0x5, .code_offset, 0, 0);
+        // Only transition a LIVE_MMAP (kind == 1) entry.
+        self.emit8(0x49);
+        self.emit8(0x8B);
+        self.emit8(0x40);
+        self.emit8(0x08); // mov rax, [r8 + 8]
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE8);
+        self.emit8(62); // shr rax, 62
+        self.emitCmpRegImm32(0, 1);
+        const ur_dir_next2 = self.emitJccReloc(0x5, .code_offset, 0, 0);
+        // word1 = (FREED_MMAP << 62) | end
+        self.emit8(0x48);
+        self.emit8(0x8D);
+        self.emit8(0x04);
+        self.emit8(0x37); // lea rax, [rdi + rsi]
+        self.mov64imm(11, @as(u64, 2) << 62);
+        self.emit8(0x4C);
+        self.emit8(0x09);
+        self.emit8(0xD8); // or rax, r11
+        self.emit8(0x49);
+        self.emit8(0x89);
+        self.emit8(0x40);
+        self.emit8(0x08); // mov [r8 + 8], rax
+        const ur_found = self.emitJmpReloc(.code_offset, 0, 0);
+        self.relocs[ur_dir_next].target_id = self.code_len;
+        self.relocs[ur_dir_next2].target_id = self.code_len;
+        // (the not-found path continues here; `ur_found` jumps past it)
+        self.emitAluRegImm32(0, 8, 16);
+        self.emit8(0x48);
+        self.emit8(0xFF);
+        self.emit8(0xC9); // dec rcx
+        _ = self.emitJccReloc(0x5, .code_offset, ur_dir_loop, 0); // jnz
+
+        // Not found: unlock and report 0.
+        self.relocs[ur_dir_done].target_id = self.code_len;
+        self.emit8(0x49);
+        self.emit8(0xC7);
+        self.emit8(0x82);
+        self.emit32(0xA8);
+        self.emit32(0); // release region_lock
+        self.xorReg(0, 0);
+        self.emit8(0xC3);
+
+        self.relocs[ur_found].target_id = self.code_len;
+        self.emit8(0x49);
+        self.emit8(0xC7);
+        self.emit8(0x82);
+        self.emit32(0xA8);
+        self.emit32(0); // release region_lock
+        // Invalidate all four inline chunk-cache entries: low bound = -1.
+        self.mov64imm(10, DATA_VADDR);
+        inline for ([_]u32{ 0xC0, 0xD0, 0xE0, 0xF0 }) |off| {
+            // `49 C7 82 <disp32> <imm32>` = `mov qword [r10+disp32], imm32`.
+            //
+            // The ModRM must be 0x82, not 0x81: rm=010 is r10 (with REX.B),
+            // while rm=001 is r9. This was 0x81 and wrote the four cache slots
+            // to `[r9+disp]` - a garbage pointer, so unregistering a region
+            // segfaulted instead of returning. Same four slots the program
+            // entry initialises to -1.
+            self.emit8(0x49);
+            self.emit8(0xC7);
+            self.emit8(0x82);
+            self.emit32(off);
+            self.emit32(0xFFFFFFFF);
+        }
+        self.mov64imm(0, 1);
+        self.emit8(0xC3);
+
+        const ur_fail_pos = self.code_len;
+        self.relocs[ur_null].target_id = ur_fail_pos;
+        self.xorReg(10, 10);
+        self.xorReg(0, 0);
+        self.emit8(0xC3);
     }
 
     fn emitArrayRoutines(self: *IRCodegen) void {
@@ -14017,6 +14273,8 @@ pub const IRCodegen = struct {
             .chk_ptr_n_fn => self.chk_ptr_n_offset,
             .chk_cfi_fn => self.chk_cfi_offset,
             .add_region_fn => self.add_region_offset,
+            .register_region_fn => self.register_region_offset,
+            .unregister_region_fn => self.unregister_region_offset,
             .split_fn => self.split_offset,
             .array_new_fn => self.array_new_offset,
             .array_push_fn => self.array_push_offset,
@@ -14144,6 +14402,8 @@ pub const IRCodegen = struct {
             self.chk_ptr_n_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.chk_ptr_n_offset);
             self.chk_cfi_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.chk_cfi_offset);
             self.add_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.add_region_offset);
+            self.register_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.register_region_offset);
+            self.unregister_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.unregister_region_offset);
             self.split_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.split_offset);
             self.array_new_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_new_offset);
             self.array_push_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_push_offset);

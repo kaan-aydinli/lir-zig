@@ -3544,6 +3544,10 @@ pub const IRGen = struct {
                 .call_random_bytes
             else if (eql(name, "@secure_zero"))
                 .call_secure_zero
+            else if (eql(name, "@register_region"))
+                .register_region
+            else if (eql(name, "@unregister_region"))
+                .unregister_region
             else if (eql(name, "@const_time_eq"))
                 .call_const_time_eq
             else if (eql(name, "@checked_add"))

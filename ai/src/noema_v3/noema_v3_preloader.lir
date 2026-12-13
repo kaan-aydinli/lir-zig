@@ -126,7 +126,12 @@ const PRELOAD_ERR_SIZE: i64 = 2
 const PRELOAD_ERR_MMAP: i64 = 3
 const PRELOAD_ERR_RING: i64 = 4
 const PRELOAD_ERR_BUDGET: i64 = 5
-const PRELOAD_ERR_WINDOW: i64 = 6   // kernel placed a mapping inside the heap window
+// PRELOAD_ERR_WINDOW (6) is retired. It existed because a mapping whose
+// placement the kernel chose could land inside the runtime's heap window, and
+// nothing could move it. @register_region removes the premise: a mapping is
+// described in the region directory now, so placement does not matter. The
+// number is not reused, so an old caller that still compares against 6 fails
+// visibly instead of matching a different error.
 
 struct Nv3PreloadMap {
     ok: i64
@@ -207,6 +212,13 @@ fn nv3_preload_mmap_at(fd: i64, offset: i64, len: i64) -> i64 {
     // offset and stays page-aligned here by construction
     let p = @syscall(SYS_MMAP, at, want, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset)
     if p < 0 { return 0 - 1 }
+    // Register the mapping with the runtime region directory. Until this
+    // existed, a mapping was usable only if it happened to land outside the
+    // heap window, because the pointer verifier knew nothing about it: the
+    // directory was written by the allocator alone. Registration makes the
+    // range first-class, so the checked accessors accept it.
+    let _r = @register_region(p as *u8, want)
+    if _r == 0 { return 0 - 1 }
     if delta == 0 { return p }
     return p + delta
 }
@@ -227,14 +239,20 @@ fn nv3_ring_mmap_at(fd: i64, len: i64, offset: i64, slot: i64) -> i64 {
     let _s = slot
     let p = @syscall(SYS_MMAP, 0, want, PROT_READ_WRITE, MAP_SHARED, fd, offset)
     if p < 0 { return 0 - 1 }
-    if hr_in_window(p) == 0 and hr_in_window(p + want - 1) == 0 { return p }
-    // It landed inside the window and there is no way to move the window: fail
-    // closed, and return a *distinct* sentinel (`0 - PRELOAD_ERR_WINDOW`) so the
-    // caller reports a capacity limit rather than a phantom ring fault. A
-    // caller seeing err=4 would go looking for a broken io_uring setup; the
-    // truth is "this process's heap arena happens to own that address range".
-    let _u = @syscall(SYS_MUNMAP, p, want, 0, 0, 0, 0)
-    return 0 - PRELOAD_ERR_WINDOW
+    // Register the ring mapping and return it wherever the kernel put it.
+    //
+    // This is what removes the `PRELOAD_ERR_WINDOW` workaround. That workaround
+    // existed only because the pointer verifier accepted addresses it knew from
+    // the allocator: a mapping inside the heap window was indistinguishable from
+    // a chunk, and a mapping outside it was invisible. Registering the range
+    // states what it is, so placement stops mattering - and the kernel never
+    // controlled placement for a shared ring mapping anyway.
+    let _r = @register_region(p as *u8, want)
+    if _r == 0 {
+        let _u = @syscall(SYS_MUNMAP, p, want, 0, 0, 0, 0)
+        return 0 - PRELOAD_ERR_RING
+    }
+    return p
 }
 
 // The window cannot be extended. `heap_min`/`heap_max` describe the runtime's
@@ -527,7 +545,7 @@ fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
         let _c = @close(ring_fd)
         let _c2 = @close(fd)
         let _f = @free(params)
-        let code = if sq_ring == 0 - PRELOAD_ERR_WINDOW { PRELOAD_ERR_WINDOW } else { PRELOAD_ERR_RING }
+        let code = PRELOAD_ERR_RING
         return nv3_preload_empty(code)
     }
     var cq_ring = sq_ring
@@ -538,7 +556,7 @@ fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
             let _c = @close(ring_fd)
             let _c2 = @close(fd)
             let _f = @free(params)
-            let code = if cq_ring == 0 - PRELOAD_ERR_WINDOW { PRELOAD_ERR_WINDOW } else { PRELOAD_ERR_RING }
+            let code = PRELOAD_ERR_RING
             return nv3_preload_empty(code)
         }
     }
@@ -549,7 +567,7 @@ fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
         let _c = @close(ring_fd)
         let _c2 = @close(fd)
         let _f = @free(params)
-        let code = if sqes == 0 - PRELOAD_ERR_WINDOW { PRELOAD_ERR_WINDOW } else { PRELOAD_ERR_RING }
+        let code = PRELOAD_ERR_RING
         return nv3_preload_empty(code)
     }
     let _f = @free(params)

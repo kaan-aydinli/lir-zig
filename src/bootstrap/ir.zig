@@ -247,6 +247,21 @@ pub const IROp = enum {
     // native lowering, which is how the fixed-array guard silently became a
     // no-op. This op has a lowering from the start.
     bounds_check,
+    // Runtime region directory registration, for buffers the process mapped
+    // itself rather than got from `@malloc`: `io_uring` SQ/CQ rings, shared
+    // memory, a preloaded shard mapped straight off the file.
+    //
+    // `register_region  base, len` -> `1` on success, `0` if the directory is
+    // full or the range is invalid. `unregister_region base, len` -> `1` / `0`,
+    // and it invalidates the hot chunk cache so a pointer into the unmapped
+    // range traps on its next use instead of reading an unmapped page.
+    //
+    // Before this, a region could only enter the directory through the
+    // allocator, so a hand-mapped buffer was invisible to every pointer check
+    // and either had to bypass checking entirely or be over-allocated through
+    // `@malloc` to be safe.
+    register_region,
+    unregister_region,
     // Nop
     nop,
 
@@ -289,6 +304,8 @@ pub const IROp = enum {
             .call_assert_eq,
             .check_ptr,
             .bounds_check,
+            .register_region,
+            .unregister_region,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,

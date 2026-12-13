@@ -1748,6 +1748,56 @@ test "ELF execution: a fixed-size local array is bounds-checked at every -O leve
     }
 }
 
+test "ELF execution: @unregister_region makes a stale pointer trap" {
+    // The point of `@unregister_region` is that the region directory stops
+    // vouching for the range. If the hot chunk cache is not invalidated, a
+    // stale cache hit still answers "inside a live chunk" for a pointer the
+    // caller has already handed back, and the check silently passes.
+    //
+    // mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0) is
+    // syscall 9. The test skips itself when the sandbox has no mmap.
+    const probe_src =
+        \\fn main() -> i64 {
+        \\    let p = @syscall(9, 0, 4096, 3, 34, -1, 0)
+        \\    if p < 0 { return 1 }
+        \\    let ptr = p as *u8
+        \\    @register_region(ptr, 4096)
+        \\    if @read_u64(ptr) != 0 { return 2 }
+        \\    return 0
+        \\}
+    ;
+    const probe = try compileSourceWithOpt(probe_src, .O2);
+    defer std.testing.allocator.free(probe);
+    const probe_res = try runElfCapture(std.testing.allocator, probe, "reg_probe");
+    defer std.testing.allocator.free(probe_res.stdout);
+    if (probe_res.exit_code != 0) {
+        std.debug.print("skipping @unregister_region trap test: mmap unavailable (exit {d})\n", .{probe_res.exit_code});
+        return;
+    }
+
+    const trap_src =
+        \\fn main() -> i64 {
+        \\    let p = @syscall(9, 0, 4096, 3, 34, -1, 0)
+        \\    if p < 0 { return 1 }
+        \\    let ptr = p as *u8
+        \\    @register_region(ptr, 4096)
+        \\    @unregister_region(ptr, 4096)
+        \\    return @read_u64(ptr)
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |lv| {
+        const elf = compileSourceWithOpt(trap_src, lv) catch |err| {
+            std.debug.print("compile failed at {s}: {any}\n", .{ @tagName(lv), err });
+            return err;
+        };
+        defer std.testing.allocator.free(elf);
+        runElfExpectSigIll(std.testing.allocator, elf, "unregister_trap") catch |err| {
+            std.debug.print("no trap after unregister at {s}\n", .{@tagName(lv)});
+            return err;
+        };
+    }
+}
+
 test "security: heap bounds checks cannot be disabled via environment (LIR_TRAP_CEIL removed)" {
     // Regression for docs/CRITICAL_ISSUES_6.md issue #1. An out-of-bounds heap
     // read (4096 bytes past a 16-byte chunk, still inside the heap arena) must

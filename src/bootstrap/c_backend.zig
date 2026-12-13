@@ -1361,6 +1361,11 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     // Branchless fixed-array bounds check: identical semantics
                     // to the native `cmp; jae .trap` + out-of-line `ud2`.
                     .bounds_check => try w.print("    if ((uint64_t)v{d} >= (uint64_t)v{d}) lir_trap();\n", .{ inst.src1, inst.src2 }),
+                    // Region registration: the C runtime's record table is
+                    // driven by malloc/free, and there is no `mmap` path here,
+                    // so a hand-registered range is reported as accepted. The
+                    // real directory protocol lives in the native runtime.
+                    .register_region, .unregister_region => try w.print("    v{d} = (uint64_t)(v{d} != 0 && v{d} > 0);\n", .{ inst.dest, inst.args[0], inst.args[1] }),
                     .deref_load, .load_mem => if (inst.unchecked_access)
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
                     else

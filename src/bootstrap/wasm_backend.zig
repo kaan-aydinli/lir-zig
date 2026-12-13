@@ -1596,6 +1596,13 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                     try b.b(OP_UNREACHABLE);
                     try b.b(OP_END);
                 },
+                // Region registration: the Wasm runtime has no region
+                // directory, so this reports success. It must be listed
+                // explicitly - the `else` arm would trap.
+                .register_region, .unregister_region => {
+                    try b.i64c(1);
+                    try b.lset(vreg_base + inst.dest);
+                },
                 else => try b.b(OP_UNREACHABLE),
             }
         }
