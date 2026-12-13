@@ -430,21 +430,27 @@ fn nslab_convert(dir_path: string, out_nslab: string, out_ncold: string) -> i64 
         var meta: i64 = 0
         if reset_word != 0 { meta = meta | NSLAB_META_HAS_RESET }
         if has_ext == 1 { meta = meta | NSLAB_META_EXT_WEIGHT }
-        // density bucket = quantized fraction of distinct bytes in the slab
-        var seen: i64 = 0
-        var b1: i64 = 0
-        while b1 < 256 {
-            var present: i64 = 0
-            var b2: i64 = 0
-            while b2 < NSLAB_SLAB_TOKENS {
-                let t2 = tok0 + b2
-                if t2 < n {
-                    if ((sh.stream[t2] & 255) as i64) == b1 { present = 1 b2 = NSLAB_SLAB_TOKENS } else { b2 = b2 + 1 }
-                } else { b2 = NSLAB_SLAB_TOKENS }
+        // density bucket = quantized count of distinct bytes in the slab.
+        // A 256-bit bitmap in four words: one pass over the slab, then a
+        // popcount. The obvious "for each of 256 byte values, scan the slab"
+        // form is O(slabs * 256 * 32) and took 25 s on a 16 MiB shard (measured);
+        // this is O(slabs * 32) plus 4 popcounts.
+        var bm0: i64 = 0
+        var bm1: i64 = 0
+        var bm2: i64 = 0
+        var bm3: i64 = 0
+        var b2: i64 = 0
+        while b2 < NSLAB_SLAB_TOKENS {
+            let t2 = tok0 + b2
+            if t2 < n {
+                let byte = (sh.stream[t2] & 255) as i64
+                let wsel = byte >> 6
+                let bit = nslab_bit(byte & 63)
+                if wsel == 0 { bm0 = bm0 | bit } else if wsel == 1 { bm1 = bm1 | bit } else if wsel == 2 { bm2 = bm2 | bit } else { bm3 = bm3 | bit }
             }
-            seen = seen + present
-            b1 = b1 + 1
+            b2 = b2 + 1
         }
+        let seen = nslab_popcount(bm0) + nslab_popcount(bm1) + nslab_popcount(bm2) + nslab_popcount(bm3)
         let bucket = seen / 16 // 0..16 -> 0..15
         meta = meta | ((bucket & NSLAB_META_BUCKET_MASK) << NSLAB_META_BUCKET_SHIFT)
         // doc_base_idx: index of the first document starting in this slab
@@ -539,6 +545,16 @@ fn and_bool(b: bool) -> bool { return b }
 
 fn nslab_bit(j: i64) -> i64 {
     return 1 << j
+}
+
+// SWAR popcount: 64-bit Hacker's Delight. No @popcount builtin in LIR, and a
+// table would cost a cache line per slab for no reason.
+fn nslab_popcount(x_in: i64) -> i64 {
+    var x = x_in
+    x = x - ((x >> 1) & 0x5555555555555555)
+    x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333)
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0F
+    return (x * 0x0101010101010101) >> 56
 }
 
 // ── load ─────────────────────────────────────────────────────────────────
