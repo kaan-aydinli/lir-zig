@@ -1587,6 +1587,13 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                 // unrecognised op to Wasm `unreachable`, which would trap on
                 // *every* access, in bounds or not. The check is real here:
                 // `if idx >= len { unreachable }`.
+                // Bit reinterpretation is the identity on i64 locals: the
+                // Wasm backend keeps an f64 as its bit pattern in an i64
+                // local, exactly like the VM.
+                .f64_to_bits, .f64_from_bits => {
+                    try b.lget(vreg_base + inst.args[0]);
+                    try b.lset(vreg_base + inst.dest);
+                },
                 .bounds_check => {
                     try b.lget(vreg_base + inst.src1);
                     try b.lget(vreg_base + inst.src2);

@@ -439,6 +439,8 @@ pub const builtins = [_]BuiltinSpec{
     .{ .name = "@random_u64", .min_args = 0, .max_args = 0, .ret = .{ .int = .{ .bits = 64, .unsigned = true } } },
     .{ .name = "@random_bytes", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@secure_zero", .min_args = 2, .max_args = 2, .ret = .void },
+    .{ .name = "@f64_to_bits", .min_args = 1, .max_args = 1, .ret = SemaType.i64_t },
+    .{ .name = "@f64_from_bits", .min_args = 1, .max_args = 1, .ret = SemaType.f64_t },
     .{ .name = "@register_region", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@unregister_region", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@const_time_eq", .min_args = 3, .max_args = 3, .ret = .bool },

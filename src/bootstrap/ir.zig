@@ -48,6 +48,16 @@ pub const IROp = enum {
     itof,
     uitof,
     ftoi,
+    // Bit reinterpretation, not conversion: the 64 bits of an f64 read as an
+    // i64 and back. Both are a single `movq` between an XMM register and a
+    // GPR - no arithmetic, no memory traffic, no guard, no allocation.
+    //
+    // They exist because the alternative the model code was using is
+    // `@malloc(8)` + `*p = x` + `@read_u64(p)` + `@free(p)`, i.e. a heap
+    // allocation and a free per bitcast. Measured cost of that shape on the
+    // pretrain barometer: see ai/noema_v3/reports/phase2_step2_alloc.md.
+    f64_to_bits,
+    f64_from_bits,
     ftou,
     f32_to_f64,
     f64_to_f32,
@@ -704,6 +714,7 @@ fn formatInst(inst: IRInst, module: *const IRModule, source: []const u8, writer:
         .field_store => try writer.print("*(v{d} + {d}) = v{d}\n", .{ inst.src1, inst.field_offset, inst.src2 }),
         .add, .sub, .mul, .div, .udiv, .@"mod", .umod, .shl, .shr, .ushr, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
+        .f64_to_bits, .f64_from_bits => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.args[0] }),
         .neg, .fneg, .itof, .uitof, .ftoi, .ftou, .f32_to_f64, .f64_to_f32, .bit_not, .logic_not, .sext8, .sext16, .sext32, .zext8, .zext16, .zext32 => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1 }),
         .select => try writer.print("v{d} = select v{d} ? v{d} : v{d}\n", .{ inst.dest, inst.src1, inst.src2, if (inst.arg_count > 0) inst.args[0] else 0 }),
         .fn_addr => try writer.print("v{d} = fn_addr #{d}\n", .{ inst.dest, inst.callee_fn_idx }),

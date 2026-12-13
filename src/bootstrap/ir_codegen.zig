@@ -6789,6 +6789,40 @@ pub const IRCodegen = struct {
                     self.storeRegToVreg(0, inst.dest);
                 }
             },
+            // Bit reinterpretation. In this backend an f64 value already *is*
+            // its IEEE bits in a 64-bit vreg - the SSE cache only keeps recent
+            // arithmetic results under that representation - so both directions
+            // are a copy, not a `movq` between register files.
+            //
+            // Writing `movq rax, xmm(src)` here read whatever the register
+            // happened to contain: `@f64_to_bits(1.0)` returned 0, 4, or 7
+            // depending on what the allocator had left behind. The value is
+            // already the answer; forcing it home is the whole operation.
+            //
+            // This still removes the allocation: the model code did
+            // `@malloc(8)`/`store`/`@read_u64`/`@free` to do exactly this copy
+            // through memory, once per bitcast.
+            .f64_to_bits => {
+                self.fpHomeRepair(inst.args[0]);
+                self.loadVregToReg(inst.args[0], 0);
+                self.storeRegToVreg(0, inst.dest);
+            },
+            .f64_from_bits => {
+                self.loadVregToReg(inst.args[0], 0);
+                var cached = false;
+                if (self.fp_xmm_cache_on and inst.dest != 0 and inst.dest < MAX_VREGS and self.fp_vreg[inst.dest]) {
+                    if (self.fpCacheAcquire(inst.dest, 0)) |xr| {
+                        self.emit8(0x66);
+                        self.emitRexSse(true, xr, 0);
+                        self.emit8(0x0F);
+                        self.emit8(0x6E);
+                        self.emitModRM(3, xr, 0); // movq xmm(dst), rax
+                        self.fpPublish(inst.dest, xr);
+                        cached = true;
+                    }
+                }
+                if (!cached) self.storeRegToVreg(0, inst.dest);
+            },
             .uitof => {
                 self.loadVregToReg(inst.src1, 0);
                 // For values below 2^63 the signed conversion is already exact.

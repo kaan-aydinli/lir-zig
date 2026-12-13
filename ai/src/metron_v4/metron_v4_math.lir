@@ -70,24 +70,29 @@ fn mt_pow2_int(k: i64) -> f64 {
     if k >= 1024 { return 1.7976931348623157e308 }
     if k < -1074 { return 0.0 }
     if k == -1074 { return 4.9406564584124654e-324 } // the smallest subnormal: 1 ulp
-    let sp = @malloc(8)
-    if k <= -1022 { @write_u64(sp, 1 << (k + 1074)) } else { @write_u64(sp, (k + 1023) << 52) }
-    let p = sp as *f64
-    let v = p[0]
-    @free(sp)
-    return v
+    // Was: @malloc(8) + @write_u64 + read back through a `*f64` + @free, i.e.
+    // an allocation and a free per call. The bits are the value in this
+    // backend, so the conversion is a no-op with no memory traffic at all.
+    if k <= -1022 { return @f64_from_bits(1 << (k + 1074)) }
+    return @f64_from_bits((k + 1023) << 52)
 }
 
+// Both directions used to be a scratch-buffer round trip: the caller passed a
+// `*u8` (usually from `@malloc(8)`) and the value went through memory. The
+// bits *are* the value in this backend, so the conversion is a register copy
+// with no memory traffic.
+//
+// The `sp` parameter is kept so the ~30 call sites across metron_v4_math,
+// metron_v4_decoder and metron_v4_layer12 keep compiling; a caller that no
+// longer needs its scratch buffer can stop allocating it (see mt_log2_f).
 fn mt_f64_bits(sp: *u8, x: f64) -> i64 {
-    let p = sp as *f64
-    p[0] = x
-    return @read_u64(sp)
+    let _s = sp
+    return @f64_to_bits(x)
 }
 
 fn mt_bits_f64(sp: *u8, v: i64) -> f64 {
-    @write_u64(sp, v)
-    let p = sp as *f64
-    return p[0]
+    let _s = sp
+    return @f64_from_bits(v)
 }
 
 fn mt_f64_is_nan(x: f64) -> i64 {

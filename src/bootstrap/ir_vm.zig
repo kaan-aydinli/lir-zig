@@ -761,6 +761,10 @@ pub const VMState = struct {
                     .fcmp_ge => vregs[inst.dest] = @intFromBool(@as(f64, @bitCast(vregs[inst.src1])) >= @as(f64, @bitCast(vregs[inst.src2]))),
                     .itof => vregs[inst.dest] = @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(vregs[inst.src1]))))),
                     .uitof => vregs[inst.dest] = @bitCast(@as(f64, @floatFromInt(vregs[inst.src1]))),
+                    // Bit reinterpretation: the VM keeps an f64 as its IEEE
+                    // bits in a u64 vreg already, so both directions are the
+                    // identity.
+                    .f64_to_bits, .f64_from_bits => vregs[inst.dest] = vregs[inst.args[0]],
                     .ftoi => {
                         const fv: f64 = @bitCast(vregs[inst.src1]);
                         if (std.math.isNan(fv) or fv < -9223372036854775808.0 or fv >= 9223372036854775808.0) return error.Trap;

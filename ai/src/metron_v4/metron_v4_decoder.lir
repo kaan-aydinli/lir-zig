@@ -364,8 +364,7 @@ fn mt4_head_forward(head: *f64, hrow: *f64, logits: *f64, sym: i64, backward: i6
 /// mantissa, so the loss never depends on a libm.
 fn mt_log2_f(x: f64) -> f64 {
     if x <= 0.0 { return 0.0 }
-    let sp = @malloc(8)
-    let b = mt_f64_bits(sp, x)
+    let b = @f64_to_bits(x)
     var e = ((b >> 52) & 2047) - 1023
     // mantissa in [1,2): m = x / 2^e
     var m = x * mt_pow2_int(0 - e)
@@ -374,7 +373,6 @@ fn mt_log2_f(x: f64) -> f64 {
     let z = (m - 1.0) / (m + 1.0)
     let z2 = z * z
     let l = 2.0 * z * (1.0 + z2 / 3.0 + z2 * z2 / 5.0 + z2 * z2 * z2 / 7.0) * 1.4426950408889634
-    @free(sp)
     return (e as f64) + l
 }
 
@@ -507,18 +505,46 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     let wk = mt4_w(p, MT4_SL_WK)
     let wv = mt4_w(p, MT4_SL_WV)
     let wo = mt4_w(p, MT4_SL_WO)
+    // Q/K and V are two different projections and must not share a loop.
+    //
+    // `aq`/`ak` are only stored for `i < MT4_DQK` (32), but this loop ran to
+    // `MT4_D` (256) and computed both dot products for all 256 outputs, then
+    // threw 224 of them away: 224 * 2 * 32 = 14 336 multiply-adds per position
+    // of pure waste, against 256 * 256 = 65 536 for V in the same loop. The two
+    // loops below are the same arithmetic with the waste removed - `MT4_DQK`
+    // divides neither dimension of the other loop, so they cannot simply share
+    // one bound.
+    t = 0
+    while t < t_len {
+        var i: i64 = 0
+        while i < MT4_DQK {
+            var aq: f64 = 0.0
+            var ak: f64 = 0.0
+            var d2: i64 = 0
+            while d2 < MT4_DQK {
+                let x = h1p[t * MT4_D + d2]
+                aq = aq + x * wq[d2 * MT4_DQK + i]
+                ak = ak + x * wk[d2 * MT4_DQK + i]
+                d2 = d2 + 1
+            }
+            w.q[t * MT4_DQK + i] = aq
+            w.k[t * MT4_DQK + i] = ak
+            i = i + 1
+        }
+        t = t + 1
+    }
+    // V projection: full MT4_D rows of h1 (the Q/K loop above only needs the
+    // first MT4_DQK of them), MT4_D outputs.
     t = 0
     while t < t_len {
         var i: i64 = 0
         while i < MT4_D {
-            var aq: f64 = 0.0
-            var ak: f64 = 0.0
             var av: f64 = 0.0
             var d2: i64 = 0
-            while d2 < MT4_DQK { aq = aq + h1p[t * MT4_D + d2] * wq[d2 * MT4_DQK + i] ak = ak + h1p[t * MT4_D + d2] * wk[d2 * MT4_DQK + i] d2 = d2 + 1 }
-            d2 = 0
-            while d2 < MT4_D { av = av + h1p[t * MT4_D + d2] * wv[d2 * MT4_D + i] d2 = d2 + 1 }
-            if i < MT4_DQK { w.q[t * MT4_DQK + i] = aq w.k[t * MT4_DQK + i] = ak }
+            while d2 < MT4_D {
+                av = av + h1p[t * MT4_D + d2] * wv[d2 * MT4_D + i]
+                d2 = d2 + 1
+            }
             w.v[t * MT4_D + i] = av
             i = i + 1
         }
@@ -703,6 +729,24 @@ fn mt4_head_backward(mut p: Mt4Params, hrow: *f64, drow: *f64, head_idx: i64, dh
 /// and the attention block. Split from the rest because LIR caps a function at
 /// 192 basic blocks, and this pass is long by nature.
 fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
+    // Struct fields reached as `w.x`/`g.x` inside a loop make the backend
+    // reload the field on every iteration (measured on the gate GEMM: 260 ms
+    // through `w.wg[]` vs 143 ms through a local), so every field this
+    // function touches is bound once, here.
+    let att_p = w.att
+    let h1_p = w.h1
+    let k_p = w.k
+    let prob_p = w.prob
+    let q_p = w.q
+    let score_p = w.score
+    let v_p = w.v
+    let datt_g = g.datt
+    let dh1_g = g.dh1
+    let dh2_g = g.dh2
+    let dk_g = g.dk
+    let dq_g = g.dq
+    let dv_g = g.dv
+
     let t_len = w.t
     let wo = mt4_w(p, MT4_SL_WO)
     let dwo = mt4_g(p, MT4_SL_WO)
@@ -717,9 +761,9 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
     while t < t_len {
         var d: i64 = 0
         while d < MT4_D {
-            let dh = g.dh2[t * MT4_D + d]
-            g.datt[t * MT4_D + d] = g.datt[t * MT4_D + d] + dh
-            g.dh1[t * MT4_D + d] = g.dh1[t * MT4_D + d] + dh
+            let dh = dh2_g[t * MT4_D + d]
+            datt_g[t * MT4_D + d] = datt_g[t * MT4_D + d] + dh
+            dh1_g[t * MT4_D + d] = dh1_g[t * MT4_D + d] + dh
             d = d + 1
         }
         t = t + 1
@@ -729,10 +773,10 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
     while t < t_len {
         var i: i64 = 0
         while i < MT4_D {
-            let a = w.att[t * MT4_D + i]
+            let a = att_p[t * MT4_D + i]
             var d2: i64 = 0
             while d2 < MT4_D {
-                dwo[i * MT4_D + d2] = dwo[i * MT4_D + d2] + a * g.dh2[t * MT4_D + d2]
+                dwo[i * MT4_D + d2] = dwo[i * MT4_D + d2] + a * dh2_g[t * MT4_D + d2]
                 d2 = d2 + 1
             }
             i = i + 1
@@ -745,8 +789,8 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
         while i2 < MT4_D {
             var a: f64 = 0.0
             var d3: i64 = 0
-            while d3 < MT4_D { a = a + g.dh2[t * MT4_D + d3] * wo[i2 * MT4_D + d3] d3 = d3 + 1 }
-            g.datt[t * MT4_D + i2] = a
+            while d3 < MT4_D { a = a + dh2_g[t * MT4_D + d3] * wo[i2 * MT4_D + d3] d3 = d3 + 1 }
+            datt_g[t * MT4_D + i2] = a
             i2 = i2 + 1
         }
         t = t + 1
@@ -763,9 +807,9 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
         while j <= t {
             var s: f64 = 0.0
             var i3: i64 = 0
-            while i3 < MT4_DQK { s = s + w.q[t * MT4_DQK + i3] * w.k[j * MT4_DQK + i3] i3 = i3 + 1 }
+            while i3 < MT4_DQK { s = s + q_p[t * MT4_DQK + i3] * k_p[j * MT4_DQK + i3] i3 = i3 + 1 }
             s = s * scale
-            w.score[n + c] = s
+            score_p[n + c] = s
             if s > mx { mx = s }
             j = j + 1
             c = c + 1
@@ -774,15 +818,15 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
         // and `prob`, so the forward's scratch is never trusted after the fact
         var den: f64 = 0.0
         c = 0
-        while c < n { let e = mt4_exp(w.score[n + c] - mx) w.prob[c] = e den = den + e c = c + 1 }
+        while c < n { let e = mt4_exp(score_p[n + c] - mx) prob_p[c] = e den = den + e c = c + 1 }
         if den <= 0.0 { den = 1.0 }
         c = 0
         j = from
         while c < n {
-            let pr = w.prob[c] / den
+            let pr = prob_p[c] / den
             var d4: i64 = 0
             while d4 < MT4_D {
-                g.dv[j * MT4_D + d4] = g.dv[j * MT4_D + d4] + pr * g.datt[t * MT4_D + d4]
+                dv_g[j * MT4_D + d4] = dv_g[j * MT4_D + d4] + pr * datt_g[t * MT4_D + d4]
                 d4 = d4 + 1
             }
             c = c + 1
@@ -794,19 +838,19 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
             var dp: f64 = 0.0
             var d5: i64 = 0
             let jj = from + c
-            while d5 < MT4_D { dp = dp + g.datt[t * MT4_D + d5] * w.v[jj * MT4_D + d5] d5 = d5 + 1 }
-            w.score[c] = dp
-            wsum = wsum + (w.prob[c] / den) * dp
+            while d5 < MT4_D { dp = dp + datt_g[t * MT4_D + d5] * v_p[jj * MT4_D + d5] d5 = d5 + 1 }
+            score_p[c] = dp
+            wsum = wsum + (prob_p[c] / den) * dp
             c = c + 1
         }
         c = 0
         while c < n {
-            let ds = (w.prob[c] / den) * (w.score[c] - wsum)
+            let ds = (prob_p[c] / den) * (score_p[c] - wsum)
             let jj = from + c
             var i4: i64 = 0
             while i4 < MT4_DQK {
-                g.dq[t * MT4_DQK + i4] = g.dq[t * MT4_DQK + i4] + ds * scale * w.k[jj * MT4_DQK + i4]
-                g.dk[jj * MT4_DQK + i4] = g.dk[jj * MT4_DQK + i4] + ds * scale * w.q[t * MT4_DQK + i4]
+                dq_g[t * MT4_DQK + i4] = dq_g[t * MT4_DQK + i4] + ds * scale * k_p[jj * MT4_DQK + i4]
+                dk_g[jj * MT4_DQK + i4] = dk_g[jj * MT4_DQK + i4] + ds * scale * q_p[t * MT4_DQK + i4]
                 i4 = i4 + 1
             }
             c = c + 1
@@ -818,16 +862,16 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
     while t < t_len {
         var i5: i64 = 0
         while i5 < MT4_D {
-            let h = w.h1[t * MT4_D + i5]
+            let h = h1_p[t * MT4_D + i5]
             var d6: i64 = 0
             while d6 < MT4_DQK {
-                dwq[i5 * MT4_DQK + d6] = dwq[i5 * MT4_DQK + d6] + h * g.dq[t * MT4_DQK + d6]
-                dwk[i5 * MT4_DQK + d6] = dwk[i5 * MT4_DQK + d6] + h * g.dk[t * MT4_DQK + d6]
+                dwq[i5 * MT4_DQK + d6] = dwq[i5 * MT4_DQK + d6] + h * dq_g[t * MT4_DQK + d6]
+                dwk[i5 * MT4_DQK + d6] = dwk[i5 * MT4_DQK + d6] + h * dk_g[t * MT4_DQK + d6]
                 d6 = d6 + 1
             }
             var d7: i64 = 0
             while d7 < MT4_D {
-                dwv[i5 * MT4_D + d7] = dwv[i5 * MT4_D + d7] + h * g.dv[t * MT4_D + d7]
+                dwv[i5 * MT4_D + d7] = dwv[i5 * MT4_D + d7] + h * dv_g[t * MT4_D + d7]
                 d7 = d7 + 1
             }
             i5 = i5 + 1
@@ -838,10 +882,10 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
             var ak: f64 = 0.0
             var av: f64 = 0.0
             var i6: i64 = 0
-            while i6 < MT4_DQK { aq = aq + g.dq[t * MT4_DQK + i6] * wq[d8 * MT4_DQK + i6] ak = ak + g.dk[t * MT4_DQK + i6] * wk[d8 * MT4_DQK + i6] i6 = i6 + 1 }
+            while i6 < MT4_DQK { aq = aq + dq_g[t * MT4_DQK + i6] * wq[d8 * MT4_DQK + i6] ak = ak + dk_g[t * MT4_DQK + i6] * wk[d8 * MT4_DQK + i6] i6 = i6 + 1 }
             i6 = 0
-            while i6 < MT4_D { av = av + g.dv[t * MT4_D + i6] * wv[d8 * MT4_D + i6] i6 = i6 + 1 }
-            g.dh1[t * MT4_D + d8] = g.dh1[t * MT4_D + d8] + aq + ak + av
+            while i6 < MT4_D { av = av + dv_g[t * MT4_D + i6] * wv[d8 * MT4_D + i6] i6 = i6 + 1 }
+            dh1_g[t * MT4_D + d8] = dh1_g[t * MT4_D + d8] + aq + ak + av
             d8 = d8 + 1
         }
         t = t + 1
@@ -850,6 +894,25 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
 
 /// Part 2: SwiGLU, the depthwise conv and the input projection.
 fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g: Mt4Grad) {
+    // Struct fields reached as `w.x`/`g.x` inside a loop make the backend
+    // reload the field on every iteration (measured on the gate GEMM: 260 ms
+    // through `w.wg[]` vs 143 ms through a local), so every field this
+    // function touches is bound once, here.
+    let a1_p = w.a1
+    let cat_p = w.cat
+    let conv_p = w.conv
+    let ein_p = w.ein
+    let g1_p = w.g1
+    let u1_p = w.u1
+    let da1_g = g.da1
+    let dcat_g = g.dcat
+    let dconv_g = g.dconv
+    let dein_g = g.dein
+    let dg1_g = g.dg1
+    let dh1_g = g.dh1
+    let dhprev_g = g.dhprev
+    let du1_g = g.du1
+
     let t_len = w.t
     let wg = mt4_w(p, MT4_SL_WG)
     let dwg = mt4_g(p, MT4_SL_WG)
@@ -861,30 +924,34 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
     while t < t_len {
         var f: i64 = 0
         while f < MT4_DFF {
-            let a = w.a1[t * MT4_DFF + f]
+            let a = a1_p[t * MT4_DFF + f]
             var dd: f64 = 0.0
             var d9: i64 = 0
-            while d9 < MT4_D { dd = dd + g.dh1[t * MT4_D + d9] * wd[f * MT4_D + d9] d9 = d9 + 1 }
+            while d9 < MT4_D { dd = dd + dh1_g[t * MT4_D + d9] * wd[f * MT4_D + d9] d9 = d9 + 1 }
             d9 = 0
             while d9 < MT4_D {
-                dwd[f * MT4_D + d9] = dwd[f * MT4_D + d9] + a * g.dh1[t * MT4_D + d9]
+                dwd[f * MT4_D + d9] = dwd[f * MT4_D + d9] + a * dh1_g[t * MT4_D + d9]
                 d9 = d9 + 1
             }
-            g.da1[t * MT4_DFF + f] = dd
-            let ag = w.g1[t * MT4_DFF + f]
-            let au = w.u1[t * MT4_DFF + f]
+            da1_g[t * MT4_DFF + f] = dd
+            let ag = g1_p[t * MT4_DFF + f]
+            let au = u1_p[t * MT4_DFF + f]
             let sg = mt4_sigmoid(ag)
-            g.dg1[t * MT4_DFF + f] = dd * au * (sg * (1.0 + ag * (1.0 - sg)))
-            g.du1[t * MT4_DFF + f] = dd * mt4_silu(ag)
+            dg1_g[t * MT4_DFF + f] = dd * au * (sg * (1.0 + ag * (1.0 - sg)))
+            // `mt4_silu(ag)` is `ag * mt4_sigmoid(ag)`, i.e. `ag * sg` - the
+            // sigmoid on the line above. Calling it recomputed the same exp,
+            // bit for bit, once per MT4_DFF element per position. Multiplying
+            // here is the identical value: same inputs, same single `exp`.
+            du1_g[t * MT4_DFF + f] = dd * (ag * sg)
             f = f + 1
         }
         var d10: i64 = 0
         while d10 < MT4_D {
-            let c = w.conv[t * MT4_D + d10]
+            let c = conv_p[t * MT4_D + d10]
             var f2: i64 = 0
             while f2 < MT4_DFF {
-                dwg[d10 * MT4_DFF + f2] = dwg[d10 * MT4_DFF + f2] + c * g.dg1[t * MT4_DFF + f2]
-                dwu[d10 * MT4_DFF + f2] = dwu[d10 * MT4_DFF + f2] + c * g.du1[t * MT4_DFF + f2]
+                dwg[d10 * MT4_DFF + f2] = dwg[d10 * MT4_DFF + f2] + c * dg1_g[t * MT4_DFF + f2]
+                dwu[d10 * MT4_DFF + f2] = dwu[d10 * MT4_DFF + f2] + c * du1_g[t * MT4_DFF + f2]
                 f2 = f2 + 1
             }
             // Two chains, not one: `dg1 * wg` and `du1 * wu` are summed into
@@ -897,12 +964,12 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
             var b2: f64 = 0.0
             var f3: i64 = 0
             while f3 < MT4_DFF {
-                a2 = a2 + g.dg1[t * MT4_DFF + f3] * wg[d10 * MT4_DFF + f3]
-                b2 = b2 + g.du1[t * MT4_DFF + f3] * wu[d10 * MT4_DFF + f3]
+                a2 = a2 + dg1_g[t * MT4_DFF + f3] * wg[d10 * MT4_DFF + f3]
+                b2 = b2 + du1_g[t * MT4_DFF + f3] * wu[d10 * MT4_DFF + f3]
                 f3 = f3 + 1
             }
             a2 = a2 + b2
-            g.dconv[t * MT4_D + d10] = g.dconv[t * MT4_D + d10] + a2
+            dconv_g[t * MT4_D + d10] = dconv_g[t * MT4_D + d10] + a2
             d10 = d10 + 1
         }
         t = t + 1
@@ -915,14 +982,14 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
     while t < t_len {
         var d11: i64 = 0
         while d11 < MT4_D {
-            let gc = g.dconv[t * MT4_D + d11]
+            let gc = dconv_g[t * MT4_D + d11]
             var j2: i64 = 0
             while j2 < MT4_WIN {
                 let back = t - MT4_WIN + 1 + j2
                 var v: f64 = 0.0
-                if back >= 0 { v = w.ein[back * MT4_D + d11] }
+                if back >= 0 { v = ein_p[back * MT4_D + d11] }
                 dconvw[d11 * MT4_WIN + j2] = dconvw[d11 * MT4_WIN + j2] + v * gc
-                if back >= 0 { g.dein[back * MT4_D + d11] = g.dein[back * MT4_D + d11] + conv[d11 * MT4_WIN + j2] * gc }
+                if back >= 0 { dein_g[back * MT4_D + d11] = dein_g[back * MT4_D + d11] + conv[d11 * MT4_WIN + j2] * gc }
                 j2 = j2 + 1
             }
             d11 = d11 + 1
@@ -932,26 +999,26 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
     t = 0
     while t < t_len {
         var c2: i64 = 0
-        while c2 < MT4_D { w.cat[c2] = hprev[t * MT4_D + c2] c2 = c2 + 1 }
+        while c2 < MT4_D { cat_p[c2] = hprev[t * MT4_D + c2] c2 = c2 + 1 }
         c2 = 0
         while c2 < MT4_CTX {
             let back = t - MT4_CTX + c2
             var s: i64 = 0
             if back >= 0 { s = raw[back] }
-            w.cat[MT4_D + c2] = (s as f64) / 272.0
+            cat_p[MT4_D + c2] = (s as f64) / 272.0
             c2 = c2 + 1
         }
         // dcat is per position here, not a sum over the batch: the decoder's
         // input is `hprev[t]`, so its gradient has to come back per position.
         var i7: i64 = 0
-        while i7 < MT4_DIN { g.dcat[i7] = 0.0 i7 = i7 + 1 }
+        while i7 < MT4_DIN { dcat_g[i7] = 0.0 i7 = i7 + 1 }
         i7 = 0
         while i7 < MT4_DIN {
-            let cv = w.cat[i7]
+            let cv = cat_p[i7]
             var d13: i64 = 0
             while d13 < MT4_D {
-                dwin[i7 * MT4_D + d13] = dwin[i7 * MT4_D + d13] + cv * g.dein[t * MT4_D + d13]
-                g.dcat[i7] = g.dcat[i7] + win[i7 * MT4_D + d13] * g.dein[t * MT4_D + d13]
+                dwin[i7 * MT4_D + d13] = dwin[i7 * MT4_D + d13] + cv * dein_g[t * MT4_D + d13]
+                dcat_g[i7] = dcat_g[i7] + win[i7 * MT4_D + d13] * dein_g[t * MT4_D + d13]
                 d13 = d13 + 1
             }
             i7 = i7 + 1
@@ -960,7 +1027,7 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
         // the gradient the decoder sends back up the stack.
         i7 = 0
         while i7 < MT4_D {
-            g.dhprev[t * MT4_D + i7] = g.dhprev[t * MT4_D + i7] + g.dcat[i7]
+            dhprev_g[t * MT4_D + i7] = dhprev_g[t * MT4_D + i7] + dcat_g[i7]
             i7 = i7 + 1
         }
         t = t + 1
@@ -977,6 +1044,10 @@ fn mt4_step(mut p: Mt4Params, hprev: *f64, raw: *i64, w: Mt4Work, g: Mt4Grad, lr
     // The per-position loss gradient is one row reused across all four heads
     // and all positions, allocated once per step: no allocation inside the loop.
     let drow = @malloc(MT4_V * 8) as *f64
+    // Low-rank head scratch, 2 * MT4_MEDUSA_R doubles. Was allocated inside
+    // mt4_head_backward_lowrank_each once per (head, position).
+    let lrz = @malloc(MT4_MEDUSA_R * 8) as *f64
+    let lrdz = @malloc(MT4_MEDUSA_R * 8) as *f64
     mt4_forward(p, hprev, raw, w)
     let low_rank = if (step * 10) < (n_steps * 9) { 1 } else { 0 }
     var total_bits: f64 = 0.0
@@ -1000,7 +1071,7 @@ fn mt4_step(mut p: Mt4Params, hprev: *f64, raw: *i64, w: Mt4Work, g: Mt4Grad, lr
                 // derivative, so the low-rank phase applies while the future
                 // heads are still the shared pair.
                 if h > 0 and low_rank == 1 {
-                    mt4_head_backward_lowrank_each(p, hrow, drow, dhrow)
+                    mt4_head_backward_lowrank_each(p, hrow, drow, dhrow, lrz, lrdz)
                 } else {
                     mt4_head_backward(p, hrow, drow, h, dhrow)
                 }
@@ -1027,17 +1098,23 @@ fn mt4_step(mut p: Mt4Params, hprev: *f64, raw: *i64, w: Mt4Work, g: Mt4Grad, lr
         i = i + 1
     }
     @free(drow as *u8)
+    @free(lrz as *u8)
+    @free(lrdz as *u8)
     return total_bits / (w.t as f64)
 }
 
 /// Low-rank head gradient: p_future = Wm (Wm_up h) means the future head's
 /// parameter update is confined to the 256x64 and 64x272 pair, beta-scaled.
-fn mt4_head_backward_lowrank_each(mut p: Mt4Params, hrow: *f64, drow: *f64, dhrow: *f64) {
+// `lrz` / `lrdz` are caller-owned scratch, MT4_MEDUSA_R doubles each. This
+// function is called once per (head, position), i.e. 2*T = 4096 times per step
+// at T = 2048, and it used to `@malloc` both buffers on entry and `@free` them
+// on exit - 8192 allocator round trips per step to obtain 512 bytes.
+fn mt4_head_backward_lowrank_each(mut p: Mt4Params, hrow: *f64, drow: *f64, dhrow: *f64, lrz: *f64, lrdz: *f64) {
     let wd = mt4_w(p, MT4_SL_MD) // 256 x 64
     let wu = mt4_w(p, MT4_SL_MU) // 64 x 272
     let dmd = mt4_g(p, MT4_SL_MD)
     let dmu = mt4_g(p, MT4_SL_MU)
-    let z = @malloc(MT4_MEDUSA_R * 8) as *f64
+    let z = lrz
     var r: i64 = 0
     while r < MT4_MEDUSA_R {
         var a: f64 = 0.0
@@ -1047,7 +1124,7 @@ fn mt4_head_backward_lowrank_each(mut p: Mt4Params, hrow: *f64, drow: *f64, dhro
         r = r + 1
     }
     // dWu += z drow^T * beta, dz = Wu^T drow
-    let dz = @malloc(MT4_MEDUSA_R * 8) as *f64
+    let dz = lrdz
     r = 0
     while r < MT4_MEDUSA_R { dz[r] = 0.0 r = r + 1 }
     var v: i64 = 0
@@ -1076,6 +1153,4 @@ fn mt4_head_backward_lowrank_each(mut p: Mt4Params, hrow: *f64, drow: *f64, dhro
         dhrow[i2] = dhrow[i2] + a2 * MT4_BETA
         i2 = i2 + 1
     }
-    @free(z as *u8)
-    @free(dz as *u8)
 }

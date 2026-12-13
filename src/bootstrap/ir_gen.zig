@@ -3544,6 +3544,10 @@ pub const IRGen = struct {
                 .call_random_bytes
             else if (eql(name, "@secure_zero"))
                 .call_secure_zero
+            else if (eql(name, "@f64_to_bits"))
+                .f64_to_bits
+            else if (eql(name, "@f64_from_bits"))
+                .f64_from_bits
             else if (eql(name, "@register_region"))
                 .register_region
             else if (eql(name, "@unregister_region"))
