@@ -1,0 +1,28 @@
+{
+  "version": "3.0.0",
+  "shard_id": "soa_shard_edge",
+  "num_docs": 5,
+  "num_bytes": 107,
+  "files": {
+    "stream.bin": {
+      "byte_length": 107,
+      "sha256": "98be30fba005debb991b2191cf09c1f33900282d91c33cb20ae2cdb3dea2c7ba"
+    },
+    "prov.bin": {
+      "byte_length": 107,
+      "sha256": "947f5df19b9496ee487da23a1d6756e8c7621dd96564c3f5695948f738829757"
+    },
+    "reset.bit": {
+      "byte_length": 14,
+      "sha256": "4f90a0560d6a12a5afbdb1ff3ea2a35941120edc3546f70e71957e258766df42"
+    },
+    "weight.bin": {
+      "byte_length": 428,
+      "sha256": "dc835e453455a8780d135c8e33b3b5a558face1149c5b351156673018f1be211"
+    },
+    "docs.idx": {
+      "byte_length": 176,
+      "sha256": "1244edc69b23b58c3ba09ac13212f25a526b74f9e6645e4a81f7b6d92f0feb51"
+    }
+  }
+}
