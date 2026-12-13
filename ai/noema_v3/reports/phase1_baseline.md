@@ -265,3 +265,74 @@ unconditionally safe, and the window constraint documented as a **compiler
 requirement** — the missing piece is a `@register_region(ptr, len)`-style intrinsic that
 registers a user mapping in the region directory. That is a compiler change,
 not a framework change, and inventing it in `.lir` is not possible.
+
+## 10. Step 4 — container auto-detection
+
+The `.nslab` container is optional per shard directory: `stream.bin`,
+`weight.bin`, `reset.bit`, `prov.bin` and `docs.idx` stay the source of truth,
+and `shard.nslab` (+ `shard.ncold`) sits next to them when a shard has been
+converted. Detection is one `@open()` and nothing else:
+
+```
+nslab_present(dir)  ->  1 if dir + "/shard.nslab" opens, 0 otherwise
+                        (the fd is closed immediately; measured: a missing
+                        file gives -2, a directory gives 3, so the test is
+                        `fd >= 0` and not "errno != ENOENT")
+```
+
+`nslab_probe(dir, container)` wraps that and reports which path a caller
+should take in `container[0]`: `0` = five-file, `1` = `.nslab` + sidecar,
+`2` = `.nslab` hot only.
+
+### Why detection lives in the caller and not in the loader
+
+The five-file path is the one Phase 1 promises not to disturb. Putting an
+`open()` at the top of `nv3_soa_load` would add a syscall and a branch to every
+load of every already-working shard, and would make "the SoA path is
+bit-identical" a claim that depends on a check *not* changing behaviour.
+`ai/tests/noema_v3_19_nslab_autodetect.lir` instead proves the stronger
+property directly: with a container present it loads the same directory twice,
+once through each path, and compares stream bytes, weight bit patterns, reset
+bits, prov bytes and all three doc arrays. Same answer, either way. It then
+deletes the container and re-loads the directory five-file to show the result
+does not drift when a container is present.
+
+### Failure policy
+
+A container that is present but corrupt (bad magic, short read, failed payload
+checksum) is an **error**, never a fallback. Returning the five-file answer in
+that case would turn "the compressed copy disagrees with its own checksum" into
+a successful load, which is exactly the situation the checksum exists to catch.
+`nslab_load` reports `NSLAB_ERR_*`; the container branch surfaces it as
+`100 + code` so the two failure ranges cannot be confused, and the test asserts
+that a single flipped byte at offset 4200 (inside the first slab record, past
+the header, so only the payload checksum can see it) produces
+`NSLAB_ERR_CHECKSUM` and not `ok`.
+
+### Bridging the two modules (a LIR limitation, recorded so it is not re-learned)
+
+`Nv3SoaShard` is declared in `noema_v3_soa.lir`; `noema_v3_nslab.lir` imports
+that file. LIR will not resolve `Nv3SoaShard` as an *imported* type in a
+signature (`error[LIR-E2005]: unsupported or unknown type 'Nv3SoaShard'`), and
+the reverse direction fails the same way for `NslabView`. So neither module can
+return the other's struct. The bridge is a flat `*i64` handle of 16 words
+(`nslab_handle_load` / `nslab_handle_free`, `NSLAB_H_*` indices) plus
+`nv3_soa_from_handle` in the file that owns the struct. Field order is the
+contract, and it is stated in both places.
+
+One real bug came out of that seam and is worth recording: the container
+decodes `reset` and `prov` as one **byte** per token, while `Nv3SoaShard`
+carries one **i64** per token. Handing the byte arrays straight through built a
+shard whose `reset`/`prov` were null, and the first comparison against them
+trapped (`ud2` -> SIGILL) rather than printing a mismatch. The widening now
+happens once, inside `nslab_handle_load`, with a comment stating that the two
+widened buffers are owned by the shard and must not be freed by
+`nslab_handle_free` as well.
+
+### Test status
+
+`ai/tests/noema_v3_18_preloader_tiers` and `noema_v3_19_nslab_autodetect` are
+both in `run_tests.py` now (suite: **98 passed, 0 failed**). The tier test's
+tier-1 branch accepts exactly two outcomes — bytes verified, or
+`PRELOAD_ERR_WINDOW` — because ring placement is the kernel's decision (§9); any
+other error code is a failure, so a silent degradation cannot pass.

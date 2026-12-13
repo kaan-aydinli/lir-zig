@@ -13,6 +13,17 @@
 // above the 64 KiB budget the test passes in, so `nv3_preload_open` must choose
 // the asynchronous tier, and the fallback path is proven by an explicit call
 // that cannot succeed (a directory passed as a file).
+//
+// Tier 1 (IO_URING_DIRECT) is the one tier whose *success* is not guaranteed by
+// anything under the preloader's control: the kernel picks the address for the
+// io_uring ring mappings and refuses a hint (`mmap` with an address and no
+// MAP_FIXED returns EINVAL on this kernel), and a ring mapping that lands inside
+// the runtime's heap window traps on the first `@free` (see
+// reports/phase1_baseline.md §9). The preloader therefore fails closed with
+// PRELOAD_ERR_WINDOW, and this test accepts exactly two outcomes: bytes
+// verified, or a clean window refusal. A crash, or any other error code, is a
+// failure — a tier that silently degrades to something else would hide the
+// defect instead of reporting it.
 import "../src/noema_v3/noema_v3_preloader.lir"
 
 
@@ -96,8 +107,14 @@ fn main() -> i64 {
     // ── tier 1: IO_URING_DIRECT, explicitly ───────────────────────────────
     let m1 = nv3_preload_uring("/tmp/nv3_preload_test_scratch.bin", 0)
     if m1.ok != 1 {
-        print("  FAIL_TIER1_OPEN err=") printInt(m1.error_code) println("")
-        ok = 0
+        // Placement-dependent, by kernel choice. The only acceptable refusal is
+        // the one that names the reason.
+        if m1.error_code == PRELOAD_ERR_WINDOW {
+            print("  OK tier=IO_URING_DIRECT refused err=6 (ring placement)") println("")
+        } else {
+            print("  FAIL_TIER1_OPEN err=") printInt(m1.error_code) println("")
+            ok = 0
+        }
     } else {
         if m1.tier_used != PRELOAD_TIER_IO_URING_DIRECT { print("  FAIL_TIER1_ID") println("") ok = 0 }
         if m1.length != n { print("  FAIL_TIER1_LEN") println("") ok = 0 }
@@ -169,13 +186,9 @@ fn main() -> i64 {
     }
 
     // ── prefetch_slab: touch accounting, not a no-op ──────────────────────
-    print("  ..scratch present? ") printInt(@open("/tmp/nv3_preload_test_scratch.bin", 0, 0)) println("")
     let m3 = nv3_preload_mmap("/tmp/nv3_preload_test_scratch.bin")
-    print("  ..m3 ok=") printInt(m3.ok) print(" err=") printInt(m3.error_code) print(" len=") printInt(m3.length) println("")
     if m3.ok == 1 {
-        print("  ..calling prefetch_slab n=") printInt(n) println("")
         let lines = prefetch_slab(m3.base, n)
-        print("  ..returned ") printInt(lines) println("")
         let expect = (n + 63) / 64
         if lines != expect {
             print("  FAIL_PREFETCH_COUNT got=") printInt(lines) print(" want=") printInt(expect) println("")
@@ -183,9 +196,7 @@ fn main() -> i64 {
         } else {
             print("  OK prefetch_slab lines=") printInt(lines) println("")
         }
-        print("  ..calling prefetch_slab_limited") println("")
         let clamped = prefetch_slab_limited(m3.base, n * 4, n)
-        print("  ..clamped=") printInt(clamped) println("")
         if clamped != expect {
             print("  FAIL_PREFETCH_CLAMP got=") printInt(clamped) println("")
             ok = 0
@@ -193,9 +204,7 @@ fn main() -> i64 {
         nv3_preload_close(m3)
     } else { ok = 0 }
 
-    print("  ..before unlink") println("")
-    let rmrc = @unlink("/tmp/nv3_preload_test_scratch.bin")
-    print("  ..unlink rc=") printInt(rmrc) println("")
+    let _rmrc = @unlink("/tmp/nv3_preload_test_scratch.bin")
     print("PRELOADER_TIERS_OK=") printInt(ok) println("")
     return 0
 }

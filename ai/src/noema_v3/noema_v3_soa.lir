@@ -141,6 +141,34 @@ fn nv3_soa_free(shard: Nv3SoaShard) {
     @free(shard.doc_manifest_hashes as *u8)
 }
 
+// ── container bridge: `.nslab` handle -> Nv3SoaShard ──────────────────────
+// `noema_v3_nslab.lir` cannot name this struct in a signature and this file
+// cannot name `NslabView`, so the container hands over a flat 16-word i64
+// handle (see `nslab_handle_load`) and the shard is built here, where the
+// struct is declared. Field order must match `NSLAB_H_*`.
+fn nv3_soa_from_handle(h: *i64) -> Nv3SoaShard {
+    if h == (0 as *i64) or h[0] != 1 {
+        let err = if h == (0 as *i64) { 1 } else { h[1] }
+        return nv3_soa_empty_fail(100 + err, 0, 0, 0)
+    }
+    return Nv3SoaShard {
+        ok: 1,
+        error_code: 0,
+        num_bytes: h[2],
+        num_docs: h[3],
+        read_docs: h[3],
+        accepted_docs: h[3],
+        rejected_docs: 0,
+        stream: h[4] as *u8,
+        prov: h[7] as *i64,
+        reset: h[5] as *i64,
+        weights: h[6] as *f64,
+        doc_offsets: h[8] as *i64,
+        doc_lengths: h[9] as *i64,
+        doc_manifest_hashes: h[10] as *i64
+    }
+}
+
 // Load and fail-closed validate a SoA shard directory in pure LIR.
 fn nv3_soa_load(dir_path: string, max_bytes: i64) -> Nv3SoaShard {
     let len_box = @malloc(8) as *i64

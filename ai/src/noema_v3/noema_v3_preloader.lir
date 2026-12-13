@@ -229,10 +229,12 @@ fn nv3_ring_mmap_at(fd: i64, len: i64, offset: i64, slot: i64) -> i64 {
     if p < 0 { return 0 - 1 }
     if hr_in_window(p) == 0 and hr_in_window(p + want - 1) == 0 { return p }
     // It landed inside the window and there is no way to move the window: fail
-    // closed, and report it through `PRELOAD_ERR_WINDOW` so a caller sees a
-    // capacity limit rather than a phantom read error.
+    // closed, and return a *distinct* sentinel (`0 - PRELOAD_ERR_WINDOW`) so the
+    // caller reports a capacity limit rather than a phantom ring fault. A
+    // caller seeing err=4 would go looking for a broken io_uring setup; the
+    // truth is "this process's heap arena happens to own that address range".
     let _u = @syscall(SYS_MUNMAP, p, want, 0, 0, 0, 0)
-    return 0 - 1
+    return 0 - PRELOAD_ERR_WINDOW
 }
 
 // The window cannot be extended. `heap_min`/`heap_max` describe the runtime's
@@ -525,7 +527,8 @@ fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
         let _c = @close(ring_fd)
         let _c2 = @close(fd)
         let _f = @free(params)
-        return nv3_preload_empty(PRELOAD_ERR_RING)
+        let code = if sq_ring == 0 - PRELOAD_ERR_WINDOW { PRELOAD_ERR_WINDOW } else { PRELOAD_ERR_RING }
+        return nv3_preload_empty(code)
     }
     var cq_ring = sq_ring
     if (feat & IORING_FEAT_SINGLE_MMAP) == 0 {
@@ -535,7 +538,8 @@ fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
             let _c = @close(ring_fd)
             let _c2 = @close(fd)
             let _f = @free(params)
-            return nv3_preload_empty(PRELOAD_ERR_RING)
+            let code = if cq_ring == 0 - PRELOAD_ERR_WINDOW { PRELOAD_ERR_WINDOW } else { PRELOAD_ERR_RING }
+            return nv3_preload_empty(code)
         }
     }
     let sqes = nv3_ring_mmap_at(ring_fd, 64 * depth, IORING_OFF_SQES, 2)
@@ -545,7 +549,8 @@ fn nv3_preload_uring(path: string, ram_budget: i64) -> Nv3PreloadMap {
         let _c = @close(ring_fd)
         let _c2 = @close(fd)
         let _f = @free(params)
-        return nv3_preload_empty(PRELOAD_ERR_RING)
+        let code = if sqes == 0 - PRELOAD_ERR_WINDOW { PRELOAD_ERR_WINDOW } else { PRELOAD_ERR_RING }
+        return nv3_preload_empty(code)
     }
     let _f = @free(params)
 

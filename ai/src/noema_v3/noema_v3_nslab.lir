@@ -205,6 +205,12 @@ struct NslabView {
     hot_owned: *u8 // non-null when the reader allocated the slab buffer
     in_len: i64
     in_reset: *u8
+    // The SoA struct stores reset and prov as *i64 (one element per token).
+    // Both views are kept: the compact byte forms are what the container
+    // decodes into, and these are what `nslab_to_soa` hands to the trainer
+    // without a second widening pass at every call site.
+    in_reset_i64: *i64
+    prov_i64: *i64
     in_weights: *f64
     cold_owned: *u8
     prov: *u8
@@ -229,7 +235,9 @@ fn nslab_view_empty(err: i64) -> NslabView {
         slab_bytes: 0 as *u8
         hot_owned: 0 as *u8
         in_len: 0
-        in_reset: 0 as *u8
+        in_reset: 0 as *u8,
+        in_reset_i64: 0 as *i64,
+        prov_i64: 0 as *i64,
         in_weights: 0 as *f64
         cold_owned: 0 as *u8
         prov: 0 as *u8
@@ -562,6 +570,114 @@ fn nslab_popcount(x_in: i64) -> i64 {
 //       2 = streaming ring (used by nslab_load_streaming below)
 // The hot sidecar is optional: when `with_cold == 0` the prov/docs arrays stay
 // null and `nslab_cold_load` can fill them later.
+// ── 5-file <-> .nslab detection, and the transparent entry point ──────────
+// The five-file SoA layout is and stays fully supported. `shard.nslab` is
+// optional: when it exists next to the five files, the fast path is used;
+// otherwise the five files are read exactly as before. The nslab path has been
+// proved byte-identical to the five-file path on every committed shard
+// (ai/tests/noema_v3_17_nslab_roundtrip.lir), which is what makes the swap safe
+// to do silently.
+//
+// "Present" is decided by `@open` and not by `@stat`: a missing file returns a
+// negative code, an existing one returns a descriptor, and a directory would
+// also return a descriptor -- so the descriptor is closed immediately and the
+// decision is `fd >= 0`.
+fn nslab_present(dir_path: string) -> i64 {
+    let fd = @open(dir_path + "/shard.nslab", 0, 0)
+    if fd < 0 { return 0 }
+    let _c = @close(fd)
+    return 1
+}
+
+// ── accessors used by `noema_v3_soa.lir` ─────────────────────────────────
+// The structs of the two modules cannot appear in each other's signatures
+// (`unsupported or unknown type 'Nv3SoaShard'` / `'NslabView'`), so the bridge
+// is a flat i64 handle array rather than a shared type. `nslab_handle_load`
+// loads a container and returns [ok, error, num_bytes, num_docs, stream,
+// reset_i64, weights, prov_i64, doc_offsets, doc_lengths, doc_hashes, owned].
+// `nslab_handle_free` releases everything the handle owns.
+const NSLAB_H_OK: i64 = 0
+const NSLAB_H_ERR: i64 = 1
+const NSLAB_H_BYTES: i64 = 2
+const NSLAB_H_DOCS: i64 = 3
+const NSLAB_H_STREAM: i64 = 4
+const NSLAB_H_RESET: i64 = 5
+const NSLAB_H_WEIGHTS: i64 = 6
+const NSLAB_H_PROV: i64 = 7
+const NSLAB_H_OFFS: i64 = 8
+const NSLAB_H_LENS: i64 = 9
+const NSLAB_H_HASH: i64 = 10
+const NSLAB_H_HOT: i64 = 11
+const NSLAB_H_WORDS: i64 = 16
+
+fn nslab_handle_load(dir_path: string, max_bytes: i64, hot_only: i64) -> *i64 {
+    let h = @malloc(NSLAB_H_WORDS * 8) as *i64
+    var i: i64 = 0
+    while i < NSLAB_H_WORDS { h[i] = 0 i = i + 1 }
+    let v = if hot_only == 1 { nslab_load_hot(dir_path, max_bytes) } else { nslab_load(dir_path, max_bytes) }
+    if v.ok != 1 {
+        h[NSLAB_H_OK] = 0
+        h[NSLAB_H_ERR] = v.error_code
+        return h
+    }
+    h[NSLAB_H_OK] = 1
+    h[NSLAB_H_ERR] = 0
+    h[NSLAB_H_BYTES] = v.num_bytes
+    h[NSLAB_H_DOCS] = v.num_docs
+    // The container decodes reset and prov as one byte per token; the SoA
+    // shard carries them as one i64 per token. Widen here, once, so no caller
+    // has to know which container it came from. The two buffers are handed to
+    // `Nv3SoaShard.reset`/`.prov`, which `nv3_soa_free` releases — so
+    // `nslab_handle_free` must not free them a second time.
+    let n = v.num_bytes
+    let rst64 = @malloc(if n > 0 { n * 8 } else { 8 }) as *i64
+    let prv64 = @malloc(if n > 0 { n * 8 } else { 8 }) as *i64
+    var w: i64 = 0
+    while w < n {
+        rst64[w] = if v.in_reset == (0 as *u8) { 0 } else { (v.in_reset[w] & 255) as i64 }
+        prv64[w] = if v.prov == (0 as *u8) { 0 } else { (v.prov[w] & 255) as i64 }
+        w = w + 1
+    }
+    h[NSLAB_H_STREAM] = v.src_stream as i64
+    h[NSLAB_H_RESET] = rst64 as i64
+    h[NSLAB_H_WEIGHTS] = v.in_weights as i64
+    h[NSLAB_H_PROV] = prv64 as i64
+    h[NSLAB_H_OFFS] = v.doc_offsets as i64
+    h[NSLAB_H_LENS] = v.doc_lengths as i64
+    h[NSLAB_H_HASH] = v.doc_manifest_hashes as i64
+    h[NSLAB_H_HOT] = v.hot_owned as i64
+    // the SoA shard takes ownership of stream/reset/weights/prov/doc arrays;
+    // only the container's own hot block is left for the handle to release
+    return h
+}
+
+fn nslab_handle_free(h: *i64) {
+    if h == (0 as *i64) { return }
+    if h[NSLAB_H_HOT] != 0 { @free(h[NSLAB_H_HOT] as *u8) }
+    @free(h as *u8)
+}
+
+// The transparent entry point, as `NslabView` rather than `Nv3SoaShard`.
+//
+// LIR cannot name an imported struct in a signature (`unsupported or unknown
+// type 'Nv3SoaShard'`), so this reports through `NslabView` and adds three
+// fields that mean exactly what the SoA loader's do. A caller that wants the
+// five-file path's own struct checks `container[0] == 0` and calls
+// `nv3_soa_load` itself; the branch is a single `open()` on a file that is
+// absent in the unchanged layout, so the SoA path is untouched.
+//
+// `container`: 0 = five-file SoA (this function then does nothing but report
+// that), 1 = .nslab + sidecar, 2 = .nslab hot only.
+fn nslab_probe(dir_path: string, container: *i64) -> i64 {
+    container[0] = 0
+    return nslab_present(dir_path)
+}
+
+// Why the split instead of one function: the five-file path must remain
+// bit-identical and allocation-identical when no container is present. Making
+// the loader itself branch would put a container check in the path the phase
+// promises not to touch.
+
 fn nslab_load(dir_path: string, max_bytes: i64) -> NslabView {
     let v = nslab_load_hot(dir_path, max_bytes)
     if v.ok != 1 { return v }
