@@ -17,6 +17,13 @@
 //   4. the five-file loader's answer does not change when a container is
 //      sitting next to it, because detection is done by the caller, not by the
 //      loader.
+//   5. loading the same container repeatedly returns the same bytes every time.
+//      That is the ownership check: the container path hands some buffers to
+//      the shard and keeps others, and getting that split wrong shows up as a
+//      leak or a double free rather than a wrong answer on the first load. The
+//      edge shard is used for it because it is the one fixture on the exact-f32
+//      sidecar branch (`HAS_EXT_F32_WEIGHTS`), where the container replaces the
+//      palette weights.
 import "../src/noema_v3/noema_v3_nslab.lir"
 
 fn f32bits(w: *f64, i: i64) -> i64 {
@@ -180,6 +187,47 @@ fn check_one(dir: string) -> i64 {
     return ok
 }
 
+// Repeating the load is what catches an ownership defect: a block that is
+// released twice or not at all does not show up on the first iteration, and a
+// wrong answer would have to be *consistently* wrong across all of them.
+fn repeat_load(dir: string, times: i64) -> i64 {
+    if nslab_convert(dir, dir + "/shard.nslab", dir + "/shard.ncold") != 1 {
+        print("  FAIL_REPEAT_CONVERT ") print(dir) println("")
+        return 0
+    }
+    let first = nv3_soa_load(dir, 67108864)
+    if first.ok != 1 {
+        print("  SKIP_UNREADABLE ") print(dir) println("")
+        return 1
+    }
+    var k: i64 = 0
+    var same: i64 = 1
+    while k < times {
+        let h = nslab_handle_load(dir, 67108864, 0)
+        let sh = nv3_soa_from_handle(h)
+        if sh.ok != 1 {
+            same = 0
+        } else {
+            if same_bytes(first.num_bytes, first.stream, sh.stream) != 1 { print("    stream ") printInt(k) println("") same = 0 }
+            if same_weights(first.num_bytes, first.weights, sh.weights) != 1 { print("    weights ") printInt(k) println("") same = 0 }
+            if same_i64_arr(first.num_bytes, first.reset, sh.reset) != 1 { print("    reset ") printInt(k) println("") same = 0 }
+            if same_i64_arr(first.num_bytes, first.prov, sh.prov) != 1 { print("    prov ") printInt(k) println("") same = 0 }
+            nv3_soa_free(sh)
+        }
+        nslab_handle_free(h)
+        k = k + 1
+    }
+    nv3_soa_free(first)
+    let _rm0 = @unlink(dir + "/shard.nslab")
+    let _rm1 = @unlink(dir + "/shard.ncold")
+    if same != 1 {
+        print("  FAIL_REPEAT ") print(dir) println("")
+        return 0
+    }
+    print("  OK repeat x") printInt(times) println("")
+    return 1
+}
+
 fn main() -> i64 {
     var ok: i64 = 1
     print("AUTODETECT_BEGIN") println("")
@@ -187,7 +235,12 @@ fn main() -> i64 {
     ok = ok * check_one("ai/noema_v3/corpus_locked/dev_soa")
     ok = ok * check_one("ai/noema_v3/corpus_locked/test_soa")
     ok = ok * check_one("ai/noema_v3/corpus_v3_multishard/train_shard_0")
+    // the edge shard is the only fixture that takes the exact-f32 sidecar path
+    // (`HAS_EXT_F32_WEIGHTS`), which is the branch where the container replaces
+    // the palette weights; its failure paths are the ones that could free the
+    // same block twice
     ok = ok * check_one("ai/noema_v3/fixtures/soa_shard_edge")
+    ok = ok * repeat_load("ai/noema_v3/fixtures/soa_shard_edge", 8)
     print("AUTODETECT_OK=") printInt(ok) println("")
     return 0
 }

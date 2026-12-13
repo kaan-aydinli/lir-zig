@@ -608,6 +608,10 @@ const NSLAB_H_OFFS: i64 = 8
 const NSLAB_H_LENS: i64 = 9
 const NSLAB_H_HASH: i64 = 10
 const NSLAB_H_HOT: i64 = 11
+const NSLAB_H_RESET_OWNED: i64 = 12
+const NSLAB_H_COLD_OWNED: i64 = 13
+const NSLAB_H_PROV_OWNED: i64 = 14
+const NSLAB_H_FNV_OWNED: i64 = 15
 const NSLAB_H_WORDS: i64 = 16
 
 fn nslab_handle_load(dir_path: string, max_bytes: i64, hot_only: i64) -> *i64 {
@@ -645,15 +649,33 @@ fn nslab_handle_load(dir_path: string, max_bytes: i64, hot_only: i64) -> *i64 {
     h[NSLAB_H_OFFS] = v.doc_offsets as i64
     h[NSLAB_H_LENS] = v.doc_lengths as i64
     h[NSLAB_H_HASH] = v.doc_manifest_hashes as i64
+    // Ownership inventory. The shard gets: `src_stream` (stream),
+    // `in_weights`, `doc_offsets/lengths/manifest_hashes`, and the two widened
+    // copies made above (reset, prov). Everything else the view owns is *not*
+    // transferred and has to be released here when the shard is done:
+    //   hot_owned   the container slab buffer
+    //   in_reset    the block allocated beside the hot container
+    //   cold_owned  the whole sidecar file
+    //   prov        the byte-per-token prov copy read out of the sidecar
+    //   doc_fnv     the fourth doc array (offset/length/hash are transferred,
+    //               doc_fnv is container-internal and is not)
+    // Leaving any of these out leaks the whole sidecar on every load; measured
+    // before the fix: ~8.5 KB per iteration on a 24-token shard.
     h[NSLAB_H_HOT] = v.hot_owned as i64
-    // the SoA shard takes ownership of stream/reset/weights/prov/doc arrays;
-    // only the container's own hot block is left for the handle to release
+    h[NSLAB_H_RESET_OWNED] = v.in_reset as i64
+    h[NSLAB_H_COLD_OWNED] = v.cold_owned as i64
+    h[NSLAB_H_PROV_OWNED] = v.prov as i64
+    h[NSLAB_H_FNV_OWNED] = v.doc_fnv as i64
     return h
 }
 
 fn nslab_handle_free(h: *i64) {
     if h == (0 as *i64) { return }
     if h[NSLAB_H_HOT] != 0 { @free(h[NSLAB_H_HOT] as *u8) }
+    if h[NSLAB_H_RESET_OWNED] != 0 { @free(h[NSLAB_H_RESET_OWNED] as *u8) }
+    if h[NSLAB_H_COLD_OWNED] != 0 { @free(h[NSLAB_H_COLD_OWNED] as *u8) }
+    if h[NSLAB_H_PROV_OWNED] != 0 { @free(h[NSLAB_H_PROV_OWNED] as *u8) }
+    if h[NSLAB_H_FNV_OWNED] != 0 { @free(h[NSLAB_H_FNV_OWNED] as *u8) }
     @free(h as *u8)
 }
 
@@ -869,9 +891,16 @@ fn nslab_cold_load(dir_path: string, v_in: NslabView) -> NslabView {
     }
     var weights = v.in_weights
     if has_ext == 1 {
-        if weights != (0 as *f64) { @free(weights as *u8) }
         weights = @malloc(if n > 0 { n * 8 } else { 8 }) as *f64
         nv3_f32_to_f64_buf(weights, @ptr_add(buf, ext_off), n)
+        // Adoption order matters. `nslab_view_free(v)` frees `v.in_weights`, so
+        // this used to free the *old* palette block here and then free the same
+        // pointer a second time through the view on every error path below —
+        // a double free of a block the allocator had already returned. The view
+        // must point at the block that is now live before the old one goes.
+        let old_w = v.in_weights
+        v.in_weights = weights
+        if old_w != (0 as *f64) { @free(old_w as *u8) }
     }
     let offs = @malloc(ndocs * 8) as *i64
     let lens = @malloc(ndocs * 8) as *i64
@@ -885,7 +914,7 @@ fn nslab_cold_load(dir_path: string, v_in: NslabView) -> NslabView {
         hs[d] = @read_u64(@ptr_add(buf, ro + 16))
         fv[d] = @read_u64(@ptr_add(buf, ro + 24))
         // a document must start on a reset bit, exactly like the 5-file loader
-        if offs[d] >= 0 and offs[d] < n {
+        if offs[d] >= 0 and offs[d] < n and v.in_reset != (0 as *u8) {
             if v.in_reset[offs[d]] != 1 {
                 @free(prov)
                 @free(offs as *u8)

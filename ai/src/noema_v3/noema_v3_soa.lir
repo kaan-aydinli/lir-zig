@@ -105,14 +105,17 @@ fn nv3_read_entire_file(path: string, max_bytes: i64, out_len: *i64) -> *u8 {
     return exact
 }
 
+// The failure shape. Every field is null: a failure shard owns nothing, so
+// `nv3_soa_free` on it is a no-op, and any caller that uses a field without
+// checking `ok` traps instead of reading stale bytes.
+//
+// This used to `@malloc(8)` seven times per call and never free any of them.
+// `nv3_soa_empty_fail` is only reached on a rejected load, so the leak was
+// invisible in tests that load good shards and obvious in anything that walks a
+// directory of shards or retries after an error: 56 bytes and seven allocator
+// slots per failed load, forever. Null allocates nothing, so the failure path
+// cannot fail and cannot accumulate.
 fn nv3_soa_empty_fail(err_code: i64, r_docs: i64, acc_docs: i64, rej_docs: i64) -> Nv3SoaShard {
-    let dummy1 = @malloc(8)
-    let dummy2 = @malloc(8) as *i64
-    let dummy3 = @malloc(8) as *i64
-    let dummy4 = @malloc(8) as *f64
-    let dummy5 = @malloc(8) as *i64
-    let dummy6 = @malloc(8) as *i64
-    let dummy7 = @malloc(8) as *i64
     return Nv3SoaShard {
         ok: 0,
         error_code: err_code,
@@ -121,16 +124,18 @@ fn nv3_soa_empty_fail(err_code: i64, r_docs: i64, acc_docs: i64, rej_docs: i64) 
         read_docs: r_docs,
         accepted_docs: acc_docs,
         rejected_docs: rej_docs,
-        stream: dummy1,
-        prov: dummy2,
-        reset: dummy3,
-        weights: dummy4,
-        doc_offsets: dummy5,
-        doc_lengths: dummy6,
-        doc_manifest_hashes: dummy7
+        stream: 0 as *u8,
+        prov: 0 as *i64,
+        reset: 0 as *i64,
+        weights: 0 as *f64,
+        doc_offsets: 0 as *i64,
+        doc_lengths: 0 as *i64,
+        doc_manifest_hashes: 0 as *i64
     }
 }
 
+// Safe on a failure shard too: every field of one is null, and `@free` is a
+// documented no-op on null (verified: `@free(0 as *u8)` exits 0).
 fn nv3_soa_free(shard: Nv3SoaShard) {
     @free(shard.stream)
     @free(shard.prov as *u8)
@@ -263,6 +268,8 @@ fn nv3_soa_load(dir_path: string, max_bytes: i64) -> Nv3SoaShard {
     @free(prov_raw)
     @free(reset_raw)
     @free(weight_raw)
+    // `docs_raw` stays live past this point: the reject path below and the doc
+    // loop after it both read it, so it is freed once, after the loop.
 
     if byte_ok == 0 {
         @free(docs_raw) @free(stream_buf)

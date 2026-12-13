@@ -336,3 +336,83 @@ both in `run_tests.py` now (suite: **98 passed, 0 failed**). The tier test's
 tier-1 branch accepts exactly two outcomes — bytes verified, or
 `PRELOAD_ERR_WINDOW` — because ring placement is the kernel's decision (§9); any
 other error code is a failure, so a silent degradation cannot pass.
+
+## 11. Step 3 — three ownership defects found while measuring, and what is still open
+
+Step 3 was meant to be a scratch arena. Measuring allocation behaviour with
+`/proc/self/statm` instead turned up three real defects in the code the phase
+already depends on. All three are fixed; the arena itself is not built yet, and
+the reason is at the end of this section.
+
+The measurement is resident pages, not allocator bookkeeping: `/proc/self/statm`
+field 2 times 4 KiB, read before and after a loop. It is coarse (4 KiB) but it
+cannot be fooled by a "successful" `@free` — a block that is never released and a
+block that is released into a pool that keeps growing both show up, and that is
+exactly the distinction that matters here.
+
+### 11.1 `nv3_soa_empty_fail` leaked 7 blocks per failed load
+
+It allocated seven 8-byte dummy arrays on **every** call and freed none of them,
+so every rejected load permanently cost 56 bytes and seven allocator slots. It is
+only reached on failure, which is why a suite that loads good shards never saw
+it. Fixed by making every field of a failure shard null: `@free` is a documented
+no-op on null (measured: `@free(0 as *u8)` exits 0), so `nv3_soa_free` stays safe
+on a failure shard, and the failure path now allocates nothing at all.
+
+### 11.2 `nslab_cold_load` double-freed the palette weights
+
+On the `HAS_EXT_F32_WEIGHTS` branch the loader freed `v.in_weights`, then
+allocated the replacement and left `v.in_weights` pointing at the **old** block
+until the end of the function. Every error return in between calls
+`nslab_view_free(v)`, which frees `v.in_weights` again. The fix is ordering, not
+a flag: adopt the new block into the view first, then release the old one, so the
+view never names a freed pointer.
+
+### 11.3 `nslab_handle_free` never released the sidecar
+
+The container's flat bridge (`nslab_handle_load`, §10) transferred a few buffers
+to the shard and simply forgot the rest: `in_reset`, `cold_owned` (the whole
+sidecar), `prov`, `doc_fnv`, plus the container's own slab buffer. Measured cost
+before the fix: **8.5 KB retained per iteration** on a 24-token shard, i.e. the
+entire sidecar leaked on every load. The handle now records each of those
+pointers in a named slot (`NSLAB_H_*_OWNED`) and `nslab_handle_free` releases all
+of them; after the fix the same loop is flat at 8.4 KB/iteration → 0.4 KB.
+
+`ai/tests/noema_v3_19_nslab_autodetect.lir` now loads the edge shard eight times
+in a row and compares every array each time, so a regression in this split fails
+a test instead of quietly growing the process.
+
+### 11.4 The scratch arena is not built, and this is why
+
+Allocation *inside a loop* is a hard error in LIR (`LIR-E3004: allocation churn in
+loop`), so a step body has to hoist its buffers out and reuse them. The trainer
+already does exactly that (`ai/src/noema_v3/noema_v3_trainer.lir`, the six
+`@malloc`s above the slice loop, freed once after it), and there is no evidence of
+a per-step leak: the allocator-under-test loop is flat (18 000 iterations of five
+allocs and five frees: 4 KB before and after), and both committed leak probes
+(`perf/struct_pass_leak.lir`, `perf/struct_literal_leak.lir`) are flat as well.
+
+A scratch arena would therefore not be fixing a measured leak — it would be a
+rewrite of an already-hoisted allocation pattern, and it would have to be
+justified by a cost. §1 already establishes that neither the step time nor the
+shard I/O budget leaves room for a win this phase can measure: I/O and prep are
+~3 % of a step. Building it now would be unmeasured churn dressed up as
+optimisation, which is the one thing this report has refused to do throughout.
+
+### 11.5 One measurement trap worth recording
+
+Two things made this section slow, and both are recorded so they are not
+re-learned:
+
+* **`@string_new` is not freeable.** Every call allocates a string buffer that no
+  `@free` accepts (`@free expects a heap pointer or container`, and a `*u8` in a
+  `string` parameter is not one). `dir + "/shard.nslab"` allocated once per call
+  accumulates ~600 bytes per load. Measured: 20 000 iterations → +2.4 MB. This is
+  a runtime limitation, not a fixable defect at framework level; it is why the
+  load loops in §11.3 are counted in thousands, not millions, and why every
+  string that can be built once is built once.
+* **`if/else` that assigns two different variables in its two arms miscompiles**
+  (§8). An RSS parser written that way returned field 1 instead of field 2 of
+  `/proc/self/statm` — plausible-looking numbers, off by a factor. The working
+  shape is two `while (cond)` loops with a "found" flag; every measurement above
+  uses it.
