@@ -376,7 +376,11 @@ sidecar), `prov`, `doc_fnv`, plus the container's own slab buffer. Measured cost
 before the fix: **8.5 KB retained per iteration** on a 24-token shard, i.e. the
 entire sidecar leaked on every load. The handle now records each of those
 pointers in a named slot (`NSLAB_H_*_OWNED`) and `nslab_handle_free` releases all
-of them; after the fix the same loop is flat at 8.4 KB/iteration → 0.4 KB.
+of them. After the fix the same handle loop retains **0.38 KB per iteration**
+(6 000 iterations: 5 384 → 6 888 KB), against 8.5 KB per iteration before. That
+residue is not the loader: it is the unfreeable `@string_new` in §11.5, one
+`dir + "/shard.nslab"`-style join per iteration, and a join built from a string
+*variable* is exactly the ~0.6 KB/iteration shape measured there.
 
 `ai/tests/noema_v3_19_nslab_autodetect.lir` now loads the edge shard eight times
 in a row and compares every array each time, so a regression in this split fails
