@@ -1663,6 +1663,91 @@ test "ELF execution: runtime safety traps on OOB, div0, MIN_INT/-1, double-free,
     }
 }
 
+test "ELF execution: a fixed-size local array is bounds-checked at every -O level" {
+    // `[N]T` locals lower to `alloca`, and the index guard for them used to be
+    // emitted as `check_ptr` - an op the native backend dropped into its
+    // `else => {}` arm. `a[3]` on a `[3]i64` therefore read the neighbouring
+    // stack word and returned 0 at -O2, while -O0 (a different lowering)
+    // trapped. This is memory unsafety, not a wrong answer, so all three
+    // access shapes are checked at all three levels, and the in-bounds case is
+    // checked too: the guard must not reject the valid access.
+    const traps = [_]struct { name: []const u8, src: []const u8 }{
+        .{
+            .name = "stack_oob_read",
+            .src =
+            \\fn f(i: i64) -> i64 { let a: [3]i64 = [10, 20, 30] return a[i] }
+            \\fn main() -> i64 { return f(3) }
+            ,
+        },
+        .{
+            .name = "stack_negative_index",
+            .src =
+            \\fn f(i: i64) -> i64 { let a: [3]i64 = [10, 20, 30] return a[i] }
+            \\fn main() -> i64 { return f(-1) }
+            ,
+        },
+        .{
+            .name = "stack_oob_write",
+            .src =
+            \\fn f(i: i64) -> i64 { var a: [3]i64 = [10, 20, 30] a[i] = 99 return a[0] }
+            \\fn main() -> i64 { return f(3) }
+            ,
+        },
+        .{
+            .name = "stack_oob_in_loop",
+            .src =
+            \\fn f(n: i64) -> i64 {
+            \\    let a: [3]i64 = [10, 20, 30]
+            \\    var s: i64 = 0
+            \\    var i: i64 = 0
+            \\    while i < n { s = s + a[i] i = i + 1 }
+            \\    return s
+            \\}
+            \\fn main() -> i64 { return f(5) }
+            ,
+        },
+    };
+    const levels = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (traps) |tc| {
+        for (levels) |lv| {
+            const elf = compileSourceWithOpt(tc.src, lv) catch |err| {
+                std.debug.print("compile failed for '{s}' at {s}: {any}\n", .{ tc.name, @tagName(lv), err });
+                return err;
+            };
+            defer std.testing.allocator.free(elf);
+            runElfExpectSigIll(std.testing.allocator, elf, tc.name) catch |err| {
+                std.debug.print("no trap for '{s}' at {s}\n", .{ tc.name, @tagName(lv) });
+                return err;
+            };
+        }
+    }
+
+    // The same array, in bounds: exact values, no trap, at every level.
+    const in_bounds_src =
+        \\fn elem(i: i64) -> i64 { let a: [3]i64 = [10, 20, 30] return a[i] }
+        \\fn sum5() -> i64 {
+        \\    let a: [5]i64 = [1, 2, 3, 4, 5]
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 5 { s = s + a[i] i = i + 1 }
+        \\    return s
+        \\}
+        \\fn main() -> i64 {
+        \\    print("e=") printInt(elem(0)) print(",") printInt(elem(1)) print(",") printInt(elem(2)) println("")
+        \\    print("s=") printInt(sum5()) println("")
+        \\    return 0
+        \\}
+    ;
+    for (levels) |lv| {
+        const elf = try compileSourceWithOpt(in_bounds_src, lv);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "stack_in_bounds");
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("e=10\n,20\n,30\n\ns=15\n\n", res.stdout);
+    }
+}
+
 test "security: heap bounds checks cannot be disabled via environment (LIR_TRAP_CEIL removed)" {
     // Regression for docs/CRITICAL_ISSUES_6.md issue #1. An out-of-bounds heap
     // read (4096 bytes past a 16-byte chunk, still inside the heap arena) must
@@ -5979,7 +6064,10 @@ test "freeProvenLocalStructs keeps a block used outside its own block" {
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
     // The literal is built in B0 and consumed in B1, so no point in B0 runs
-    // exactly once after the last use.
+    // exactly once after the last use. The insertion must therefore NOT go in
+    // B0 at all; the block is released by the free-at-exit fallback instead,
+    // immediately before the `ret` in B1 - i.e. after its last use, on a
+    // point that the definition block dominates.
     const caller_b0 = [_]ir_mod.IRInst{
         slConst(20, 24),
         slMalloc(21, 20, true),
@@ -5994,8 +6082,16 @@ test "freeProvenLocalStructs keeps a block used outside its own block" {
 
     _ = ir_opt.freeProvenLocalStructs(module);
 
+    // Never in the definition block: an insertion there would run before the
+    // consumer in B1 and free a live block.
     try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
-    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 1, .call_free));
+
+    // Exactly one free, in the returning block, guarding the exit.
+    try std.testing.expectEqual(@as(usize, 1), slCountOp(&module.fns[1], 1, .call_free));
+    const b1 = &module.fns[1].blocks[1];
+    try std.testing.expectEqual(ir_mod.IROp.call_free, b1.insts[1].op);
+    try std.testing.expectEqual(@as(u16, 21), b1.insts[1].args[0]);
+    try std.testing.expectEqual(ir_mod.IROp.ret, b1.insts[2].op);
 }
 
 test "freeProvenLocalStructs leaves a plain @malloc alone" {
@@ -6372,4 +6468,78 @@ test "a runtime modulo's divisor survives an inlined zero-fill" {
     try std.testing.expect(!vm_res.trapped);
     try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+test "if-conversion never speculates a shift (guarded shift, all opt levels)" {
+    // `phase1_baseline.md` §8: this shape died with SIGILL at -O2 because the
+    // `else` arm's `e << (j - 16)` was hoisted above the guard into a `select`,
+    // and the native backend emits `cmp count, 64` + `ud2` + `shl` for a
+    // non-constant shift. Every level must now agree on the value.
+    const source =
+        \\fn main() -> i64 {
+        \\    var a: i64 = 0
+        \\    var b: i64 = 0
+        \\    var j: i64 = 0
+        \\    while j < 32 {
+        \\        let e: i64 = 4
+        \\        if j < 16 { a = a + 1 } else { b = b | (e << (j - 16)) }
+        \\        j = j + 1
+        \\    }
+        \\    printInt(a) print(" ") printInt(b) println("")
+        \\    return 0
+        \\}
+    ;
+    const levels = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (levels) |lvl| {
+        const elf = try compileSourceWithOpt(source, lvl);
+        defer std.testing.allocator.free(elf);
+        const run = try runElfCapture(std.testing.allocator, elf, "guarded_shift");
+        defer std.testing.allocator.free(run.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+        // `print` appends a newline in LIR, so the space is on its own line.
+        try std.testing.expectEqualStrings("16\n 262140\n\n", run.stdout);
+    }
+}
+
+test "if/else arms writing different variables keep both values (all opt levels)" {
+    // Multi-variable arm wiring: get this wrong and the answer is plausible but
+    // wrong rather than a crash. One-arm, two-arm, three-variable and nested
+    // diamonds, plus a scan loop whose two variables both live past the loop.
+    const source =
+        \\fn one_arm(x: i64) -> i64 {
+        \\    var p: i64 = 0
+        \\    var q: i64 = 0
+        \\    if x < 5 { p = x } else { q = x * 2 }
+        \\    return p * 1000 + q
+        \\}
+        \\fn two_arms(x: i64) -> i64 {
+        \\    var p: i64 = 1
+        \\    var q: i64 = 1
+        \\    if x < 5 { p = p + x } else { q = q * 3 }
+        \\    return p * 1000 + q
+        \\}
+        \\fn three_vars(x: i64) -> i64 {
+        \\    var p: i64 = 0
+        \\    var q: i64 = 0
+        \\    var r: i64 = 0
+        \\    if x < 5 { p = x r = 2 } else { r = 3 }
+        \\    return p * 1000000 + q * 1000 + r
+        \\}
+        \\fn main() -> i64 {
+        \\    printInt(one_arm(3)) print(" ") printInt(one_arm(7)) print(" ")
+        \\    printInt(two_arms(3)) print(" ") printInt(two_arms(7)) print(" ")
+        \\    printInt(three_vars(3)) print(" ") printInt(three_vars(7)) println("")
+        \\    return 0
+        \\}
+    ;
+    const levels = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (levels) |lvl| {
+        const elf = try compileSourceWithOpt(source, lvl);
+        defer std.testing.allocator.free(elf);
+        const run = try runElfCapture(std.testing.allocator, elf, "two_var_arms");
+        defer std.testing.allocator.free(run.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+        // three_vars(3): p=3, q stays 0 (the then-arm never assigns it), r=2.
+        try std.testing.expectEqualStrings("3000\n 14\n 4001\n 1003\n 3000002\n 3\n\n", run.stdout);
+    }
 }

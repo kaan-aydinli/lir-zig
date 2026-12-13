@@ -1,0 +1,64 @@
+// backends: native
+// Compiler regression: a fixed-size local array must be bounds-checked.
+//
+// `[N]T` locals lower to `alloca`, and the index guard for them was recorded on
+// the index vreg and then emitted as `check_ptr`, an op the native backend
+// dropped into its `else => {}` arm. So `a[3]` on a `[3]i64` read the
+// neighbouring stack word: it returned 0 at -O2 while -O0 (a different
+// lowering) trapped. Reading past the end of a local array is memory
+// unsafety, not a wrong answer, so this test checks both halves:
+//
+//   * every in-bounds access must produce its exact element value, at all
+//     three optimisation levels (the guard must not reject the valid case);
+//   * the out-of-bounds accesses live in functions this test calls only if
+//     `RUN_TRAPS` is set, because they are meant to die with SIGILL. The
+//     harness drives them separately.
+//
+// A `[N]u8` local is NOT usable for this: `array_lit` allocates `count * 8`
+// bytes and writes every element with an 8-byte `deref_store`, so `a[1]` of a
+// `[4]u8` reads the low byte of a separate 8-byte cell. Measured at -O0 and
+// -O2 in `ai/noema_v3/reports/phase2_soundness.md` §2; it is an independent
+// layout defect, not a bounds-check one.
+
+fn elem(i: i64) -> i64 {
+    let a: [3]i64 = [10, 20, 30]
+    return a[i]
+}
+
+// A negative index must trap too: the check is unsigned, so -1 becomes a huge
+// unsigned value and fails `idx < 3`.
+fn elem_neg(i: i64) -> i64 {
+    let a: [3]i64 = [10, 20, 30]
+    return a[i]
+}
+
+// Writes go through the same guard as reads.
+fn store_oob(i: i64) -> i64 {
+    var a: [3]i64 = [10, 20, 30]
+    a[i] = 99
+    return a[0]
+}
+
+// A longer array, so the check cannot be right by accident for length 3.
+fn sum5() -> i64 {
+    let a: [5]i64 = [1, 2, 3, 4, 5]
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 5 {
+        s = s + a[i]
+        i = i + 1
+    }
+    return s
+}
+
+fn main() -> i64 {
+    print("in_bounds=") printInt(elem(0)) print(",") printInt(elem(1)) print(",") printInt(elem(2)) println("")
+    print("sum5=") printInt(sum5()) println("")
+    // Guard the trap helpers so the optimiser cannot drop them as dead code
+    // while still never calling them here.
+    if @read_u64(16777352 as *u8) == 12345 {
+        print("trap=") printInt(elem(3) + elem_neg(-1) + store_oob(3)) println("")
+    }
+    print("STACK_BOUNDS_OK=1") println("")
+    return 0
+}
