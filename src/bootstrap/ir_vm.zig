@@ -431,6 +431,85 @@ pub const VMState = struct {
         const s = try self.resolveSlice(ptr, 4, true);
         std.mem.writeInt(u32, s[0..4], val, .little);
     }
+    /// Container for the f64 view of a byte buffer: an f64 is stored as its
+    /// IEEE-754 bits, which is what readU64/writeU64 already move.
+    inline fn loadF64(self: *VMState, base: u64, index: usize) VMError!f64 {
+        return @bitCast(try self.readU64(base + index * 8));
+    }
+
+    inline fn storeF64(self: *VMState, base: u64, index: usize, v: f64) VMError!void {
+        try self.writeU64(base + index * 8, @bitCast(v));
+    }
+
+    /// @gemm_f64 reference: C[m,n] = beta*C + op(A)@op(B).
+    ///
+    /// Mirrors the native kernel's validation exactly: unknown flag bits,
+    /// negative dimensions, an overflowing byte span and an aliased C all
+    /// trap; m or n zero returns 0 without touching memory; k zero reduces to
+    /// the beta scaling of C.
+    fn gemmF64(
+        self: *VMState,
+        a: u64,
+        b: u64,
+        c: u64,
+        m_in: i64,
+        k_in: i64,
+        n_in: i64,
+        flags: u64,
+    ) VMError!u64 {
+        if ((flags & ~@as(u64, 7)) != 0) return error.Trap;
+        if (m_in < 0 or k_in < 0 or n_in < 0) return error.Trap;
+        const m: usize = @intCast(m_in);
+        const k: usize = @intCast(k_in);
+        const n: usize = @intCast(n_in);
+        const trans_a = (flags & 2) != 0;
+        const trans_b = (flags & 4) != 0;
+        const accum = (flags & 1) != 0;
+
+        const a_elems = if (trans_a) std.math.mul(usize, k, m) catch return error.Trap else std.math.mul(usize, m, k) catch return error.Trap;
+        const b_elems = if (trans_b) std.math.mul(usize, n, k) catch return error.Trap else std.math.mul(usize, k, n) catch return error.Trap;
+        const c_elems = std.math.mul(usize, m, n) catch return error.Trap;
+        const a_bytes = std.math.mul(usize, a_elems, 8) catch return error.Trap;
+        const b_bytes = std.math.mul(usize, b_elems, 8) catch return error.Trap;
+        const c_bytes = std.math.mul(usize, c_elems, 8) catch return error.Trap;
+
+        if (c_bytes != 0) {
+            if (a_bytes != 0 and rangesOverlap(c, c_bytes, a, a_bytes)) return error.Trap;
+            if (b_bytes != 0 and rangesOverlap(c, c_bytes, b, b_bytes)) return error.Trap;
+        }
+        if (m == 0 or n == 0) return 0;
+        if (k == 0) {
+            if (!accum) {
+                var e: usize = 0;
+                while (e < c_elems) : (e += 1) try self.storeF64(c, e, 0.0);
+            }
+            return 0;
+        }
+        var r: usize = 0;
+        while (r < m) : (r += 1) {
+            var j: usize = 0;
+            while (j < n) : (j += 1) {
+                var acc: f64 = 0.0;
+                var p: usize = 0;
+                while (p < k) : (p += 1) {
+                    const av = if (trans_a) try self.loadF64(a, p * m + r) else try self.loadF64(a, r * k + p);
+                    const bv = if (trans_b) try self.loadF64(b, j * k + p) else try self.loadF64(b, p * n + j);
+                    acc += av * bv;
+                }
+                const idx = r * n + j;
+                const out = if (accum) acc + try self.loadF64(c, idx) else acc;
+                try self.storeF64(c, idx, out);
+            }
+        }
+        return 0;
+    }
+
+    fn rangesOverlap(x: u64, x_len: usize, y: u64, y_len: usize) bool {
+        const x_hi = x +% @as(u64, @intCast(x_len));
+        const y_hi = y +% @as(u64, @intCast(y_len));
+        return x < y_hi and y < x_hi;
+    }
+
     fn readU64(self: *VMState, ptr: u64) VMError!u64 {
         const s = try self.resolveSlice(ptr, 8, false);
         return std.mem.readInt(u64, s[0..8], .little);
@@ -651,6 +730,20 @@ pub const VMState = struct {
                     // byte-addressed frame/heap model already, so registering
                     // is a no-op and the return value reports success.
                     .register_region, .unregister_region => vregs[inst.dest] = 1,
+                    // @gemm_f64: reference implementation. Deliberately the
+                    // plain triple loop - the VM exists to define semantics,
+                    // not to be fast - and every access goes through
+                    // readU64/writeU64, so an out-of-range buffer traps in the
+                    // VM exactly where the native kernel's span check traps.
+                    .gemm_f64 => vregs[inst.dest] = try self.gemmF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        @bitCast(vregs[inst.args[3]]),
+                        @bitCast(vregs[inst.args[4]]),
+                        @bitCast(vregs[inst.args[5]]),
+                        vregs[inst.args[6]],
+                    ),
                     .alloca => {
                         const base_slot_addr = frame_base_vaddr + (if (inst.slot > 0) @as(u64, inst.slot) - 1 else 0) * 8;
                         // Extra bytes beyond total_locals? Reserve from stack arena cleanly!

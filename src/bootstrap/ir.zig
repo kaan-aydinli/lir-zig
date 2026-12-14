@@ -272,6 +272,23 @@ pub const IROp = enum {
     // `@malloc` to be safe.
     register_region,
     unregister_region,
+    // `gemm_f64 a, b, c, m, k, n, flags` -> `0`. Computes
+    // C[m,n] = beta*C[m,n] + op(A) @ op(B) in f64 over row-major buffers.
+    //
+    // This is a memory-writing op (through `c`) that takes seven operands, so
+    // it is registered as side-effecting and as a memory clobber: the
+    // optimizer may not delete it, reorder a load across it, or forward a
+    // value loaded before it to a load after it.
+    //
+    // flags bit 0 (GEMM_ACCUM): beta = 1.0, accumulate into C. Bit 1
+    // (GEMM_TRANS_A): A is [k, m] row-major and is transposed. Bit 2
+    // (GEMM_TRANS_B): B is [n, k] row-major and is transposed. Any other bit
+    // traps. Negative m/k/n trap; m or n zero returns 0 without touching
+    // memory; k zero degenerates to the beta scaling of C.
+    //
+    // It exists because the decoder's projections are 63 % of a training step
+    // measured in scalar f64 GEMV form and the AVX2+FMA shape is ~10x faster.
+    gemm_f64,
     // Nop
     nop,
 
@@ -316,6 +333,7 @@ pub const IROp = enum {
             .bounds_check,
             .register_region,
             .unregister_region,
+            .gemm_f64,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,
@@ -715,6 +733,7 @@ fn formatInst(inst: IRInst, module: *const IRModule, source: []const u8, writer:
         .add, .sub, .mul, .div, .udiv, .@"mod", .umod, .shl, .shr, .ushr, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
         .f64_to_bits, .f64_from_bits => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.args[0] }),
+        .gemm_f64 => try writer.print("v{d} = gemm_f64 a=v{d} b=v{d} c=v{d} m=v{d} k=v{d} n=v{d} flags=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
         .neg, .fneg, .itof, .uitof, .ftoi, .ftou, .f32_to_f64, .f64_to_f32, .bit_not, .logic_not, .sext8, .sext16, .sext32, .zext8, .zext16, .zext32 => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1 }),
         .select => try writer.print("v{d} = select v{d} ? v{d} : v{d}\n", .{ inst.dest, inst.src1, inst.src2, if (inst.arg_count > 0) inst.args[0] else 0 }),
         .fn_addr => try writer.print("v{d} = fn_addr #{d}\n", .{ inst.dest, inst.callee_fn_idx }),

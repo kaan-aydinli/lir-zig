@@ -1,0 +1,59 @@
+// @gemm_f64 microbenchmark, pure LIR, native -O2.
+//
+// 2048 x 256 x 256 in the three flag combinations the decoder actually uses:
+// NN (projection), TN (dW += X^T dY), NT (dX += dY W^T). Each is run five
+// times and the best is reported, because the first pass also warms the
+// buffers into cache and this is a measure of the kernel, not of the first
+// touch.
+const M: i64 = 2048
+const K: i64 = 256
+const N: i64 = 256
+const REP: i64 = 5
+
+fn fill(p: *f64, count: i64, mul: f64) {
+    var i: i64 = 0
+    while i < count { p[i] = ((i % 17) as f64) * mul i = i + 1 }
+}
+
+fn run(tag: i64, a: *f64, b: *f64, c: *f64, flags: i64) -> i64 {
+    var best: i64 = 0
+    var r: i64 = 0
+    while r < REP {
+        let t0 = @time_ns() as i64
+        @gemm_f64(a, b, c, M, K, N, flags)
+        let dt = (@time_ns() as i64) - t0
+        if r == 0 or dt < best { best = dt }
+        r = r + 1
+    }
+    // 2*M*K*N flops, reported as ns so the caller can print GFLOP/s.
+    printInt(tag) print(",") printInt(best) println("")
+    return best
+}
+
+fn main() -> i64 {
+    let a = @malloc(M * K * 8) as *f64
+    let b = @malloc(K * N * 8) as *f64
+    let c = @malloc(M * N * 8) as *f64
+    fill(a, M * K, 0.001)
+    fill(b, K * N, 0.002)
+    var i: i64 = 0
+    while i < M * N { c[i] = 0.0 i = i + 1 }
+
+    let nn = run(0, a, b, c, 0)
+    let tn = run(1, a, b, c, 2)
+    let nt = run(2, a, b, c, 4)
+    let tt = run(3, a, b, c, 6)
+
+    let flop = 2.0 * (M as f64) * (K as f64) * (N as f64)
+    print("NN_ms=") printFloat((nn as f64) / 1000000.0) println("")
+    print("NN_gflops=") printFloat(flop / (nn as f64)) println("")
+    print("TN_ms=") printFloat((tn as f64) / 1000000.0) println("")
+    print("TN_gflops=") printFloat(flop / (tn as f64)) println("")
+    print("NT_ms=") printFloat((nt as f64) / 1000000.0) println("")
+    print("NT_gflops=") printFloat(flop / (nt as f64)) println("")
+    print("TT_ms=") printFloat((tt as f64) / 1000000.0) println("")
+    print("TT_gflops=") printFloat(flop / (tt as f64)) println("")
+
+    @free(a as *u8) @free(b as *u8) @free(c as *u8)
+    return 0
+}

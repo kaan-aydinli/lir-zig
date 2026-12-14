@@ -500,6 +500,49 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    lir_heap_unlock();
         \\    if (to_release) free(to_release);
         \\}
+        \\// @gemm_f64: C[m,n] = beta*C + op(A)@op(B). The reference the other
+        \\// backends are checked against, with the same traps the native kernel
+        \\// raises: unknown flag bits, negative or overflowing dimensions,
+        \\// aliased C, and a null buffer.
+        \\static void lir_gemm_trap(void) { fflush(stdout); abort(); }
+        \\static uint64_t lir_gemm_f64_checked(const double *a, const double *b, double *c,
+        \\                                    int64_t m_in, int64_t k_in, int64_t n_in, uint64_t flags) {
+        \\    if ((flags & ~(uint64_t)7) != 0) lir_gemm_trap();
+        \\    if (m_in < 0 || k_in < 0 || n_in < 0) lir_gemm_trap();
+        \\    int64_t m = m_in, k = k_in, n = n_in;
+        \\    if (m != 0 && n != 0 && k > INT64_MAX / m) lir_gemm_trap();
+        \\    if (m != 0 && n != 0 && k > INT64_MAX / n) lir_gemm_trap();
+        \\    const int ta = (flags & 2) != 0, tb = (flags & 4) != 0, acc = (flags & 1) != 0;
+        \\    if (m > INT64_MAX / 8 || n > INT64_MAX / 8) lir_gemm_trap();
+        \\    int64_t a_elems = ta ? k * m : m * k;
+        \\    int64_t b_elems = tb ? n * k : k * n;
+        \\    int64_t c_elems = m * n;
+        \\    if (c_elems != 0) {
+        \\        const char *c_lo = (const char *)c, *c_hi = c_lo + c_elems * 8;
+        \\        if (a_elems != 0) { const char *lo = (const char *)a, *hi = lo + a_elems * 8; if (c_lo < hi && lo < c_hi) lir_gemm_trap(); }
+        \\        if (b_elems != 0) { const char *lo = (const char *)b, *hi = lo + b_elems * 8; if (c_lo < hi && lo < c_hi) lir_gemm_trap(); }
+        \\    }
+        \\    if (m == 0 || n == 0) return 0;
+        \\    if (k == 0) {
+        \\        if (!acc) for (int64_t e = 0; e < c_elems; e++) c[e] = 0.0;
+        \\        return 0;
+        \\    }
+        \\    if (!a || !b || !c) lir_gemm_trap();
+        \\    for (int64_t r = 0; r < m; r++) {
+        \\        for (int64_t j = 0; j < n; j++) {
+        \\            double s = 0.0;
+        \\            for (int64_t p = 0; p < k; p++) {
+        \\                const double av = ta ? a[p * m + r] : a[r * k + p];
+        \\                const double bv = tb ? b[j * k + p] : b[p * n + j];
+        \\                s += av * bv;
+        \\            }
+        \\            const int64_t idx = r * n + j;
+        \\            c[idx] = acc ? s + c[idx] : s;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\
         \\static uint64_t lir_malloc(int64_t sz) {
         \\    if (sz <= 0 || sz > (256LL * 1024LL * 1024LL)) lir_trap();
         \\    return lir_alloc_raw((size_t)sz, (size_t)sz, 0u);
@@ -1366,6 +1409,14 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     // so a hand-registered range is reported as accepted. The
                     // real directory protocol lives in the native runtime.
                     .register_region, .unregister_region => try w.print("    v{d} = (uint64_t)(v{d} != 0 && v{d} > 0);\n", .{ inst.dest, inst.args[0], inst.args[1] }),
+                    // @gemm_f64 reference loop. `lir_gemm_f64_checked` is
+                    // emitted once at the top of the translation unit and does
+                    // the same validation the native kernel does, so all four
+                    // backends agree on what traps.
+                    .gemm_f64 => try w.print(
+                        "    v{d} = lir_gemm_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
                     .deref_load, .load_mem => if (inst.unchecked_access)
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
                     else

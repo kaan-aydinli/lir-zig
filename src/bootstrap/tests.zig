@@ -6593,3 +6593,331 @@ test "if/else arms writing different variables keep both values (all opt levels)
         try std.testing.expectEqualStrings("3000\n 14\n 4001\n 1003\n 3000002\n 3\n\n", run.stdout);
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// VEX-encoded AVX2/FMA emitter byte sequences (@gemm_f64 runtime kernel)
+// ═══════════════════════════════════════════════════════════════════
+//
+// The reference bytes below were produced by GNU as 2.42 from the Intel
+// syntax source of the same instructions, then compared with these helpers.
+// The three defects this caught on bring-up are worth naming, because each
+// one assembles into a well-formed instruction that does the wrong thing:
+//
+//  1. VEX.W lives in bit 7 of the *second* byte of a three-byte prefix. It
+//     was omitted entirely, so `vfmadd231pd` (VEX.W1) encoded as `vfmadd132ps`.
+//  2. R/X/B in VEX are inverted relative to REX: a cleared bit means the
+//     register is r8..r15. The first version set the bit for high registers,
+//     which addressed the low register in the same position.
+//  3. `vvvv` for a form with no second source must be 0 in *logical* terms,
+//     which is 0b1111 after the prefix's inversion.
+
+const ir_codegen_mod = @import("ir_codegen.zig");
+
+const VexProbe = struct {
+    cg: *ir_codegen_mod.IRCodegen,
+
+    fn init() !VexProbe {
+        const cg = try std.testing.allocator.create(ir_codegen_mod.IRCodegen);
+        cg.* = .{};
+        return .{ .cg = cg };
+    }
+
+    fn deinit(self: VexProbe) void {
+        std.testing.allocator.destroy(self.cg);
+    }
+
+    fn expect(self: VexProbe, expected: []const u8) !void {
+        try std.testing.expectEqualSlices(u8, expected, self.cg.code[0..self.cg.code_len]);
+    }
+
+    fn reset(self: VexProbe) void {
+        self.cg.code_len = 0;
+    }
+};
+
+test "VEX: vmovupd ymm load/store with disp0, disp8 and disp32" {
+    var p = try VexProbe.init();
+    defer p.deinit();
+
+    // vmovupd ymm0, [rdi]
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(0, 7, 0);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x10, 0x07 });
+
+    // vmovupd ymm3, [r8+16] — r8 forces VEX.B, disp8 forces mod=01
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(3, 8, 16);
+    try p.expect(&.{ 0xc4, 0xc1, 0x7d, 0x10, 0x58, 0x10 });
+
+    // vmovupd [rsi], ymm1
+    p.reset();
+    p.cg.emitVmovupdStoreYmm(6, 0, 1);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x11, 0x0e });
+
+    // vmovupd [r9+64], ymm15 — extended reg on both sides
+    p.reset();
+    p.cg.emitVmovupdStoreYmm(9, 64, 15);
+    try p.expect(&.{ 0xc4, 0x41, 0x7d, 0x11, 0x79, 0x40 });
+
+    // vmovupd ymm2, [rbx+4096] — disp32, not rbp/r13 so mod=10 is a choice
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(2, 3, 4096);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x10, 0x93, 0x00, 0x10, 0x00, 0x00 });
+
+    // vmovupd ymm2, [rbp] — mod=00 with base rbp means RIP-relative, so the
+    // encoder must fall through to a zero disp8.
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(2, 5, 0);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x10, 0x55, 0x00 });
+}
+
+test "VEX: vbroadcastsd from memory" {
+    var p = try VexProbe.init();
+    defer p.deinit();
+
+    // vbroadcastsd ymm15, [rdi+8] — 0F38 map (mmmmm=2)
+    p.reset();
+    p.cg.emitVbroadcastsdYmm(15, 7, 8);
+    try p.expect(&.{ 0xc4, 0x62, 0x7d, 0x19, 0x7f, 0x08 });
+
+    // vbroadcastsd ymm0, [r12+16] — r12 needs SIB (base&7 == 4)
+    p.reset();
+    p.cg.emitVbroadcastsdYmm(0, 12, 16);
+    try p.expect(&.{ 0xc4, 0xc2, 0x7d, 0x19, 0x44, 0x24, 0x10 });
+}
+
+test "VEX: vfmadd231pd, vxorpd, vzeroupper, cpuid, xgetbv" {
+    var p = try VexProbe.init();
+    defer p.deinit();
+
+    // vfmadd231pd ymm0, ymm12, ymm15 — VEX.W1 is 0x80 in byte 2
+    p.reset();
+    p.cg.emitVfmadd231pdYmm(0, 12, 15);
+    try p.expect(&.{ 0xc4, 0xc2, 0x9d, 0xb8, 0xc7 });
+
+    // vfmadd231pd ymm11, ymm13, ymm14
+    p.reset();
+    p.cg.emitVfmadd231pdYmm(11, 13, 14);
+    try p.expect(&.{ 0xc4, 0x42, 0x95, 0xb8, 0xde });
+
+    // vxorpd ymm12, ymm12, ymm12 — W0
+    p.reset();
+    p.cg.emitVxorpdYmm(12, 12, 12);
+    try p.expect(&.{ 0xc4, 0x41, 0x1d, 0x57, 0xe4 });
+
+    p.reset();
+    p.cg.emitVzeroupper();
+    try p.expect(&.{ 0xc5, 0xf8, 0x77 });
+
+    p.reset();
+    p.cg.emitCpuid();
+    try p.expect(&.{ 0x0f, 0xa2 });
+
+    p.reset();
+    p.cg.emitXgetbv();
+    try p.expect(&.{ 0x0f, 0x01, 0xd0 });
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// @gemm_f64 — the AVX2+FMA kernel blob and its four backends
+// ═══════════════════════════════════════════════════════════════════
+//
+// The native path is a position-independent machine-code blob
+// (tools/gemm_native.zig -> gemm_text.bin). A test that only checked "the
+// program ran" would not notice a kernel computing the transposed answer, so
+// every case below prints the top-left 2x2 of C and compares it against values
+// computed independently.
+
+test "@gemm_f64 native: NN, TN, NT, TT and accumulate match the reference" {
+    const src =
+        \\fn fill(p: *f64, base: f64, mul: f64, count: i64) {
+        \\    var i: i64 = 0
+        \\    while i < count { p[i] = base + (i % 7) as f64 * mul i = i + 1 }
+        \\}
+        \\fn show(tag: i64, c: *f64, n: i64) {
+        \\    printInt(tag) print(":")
+        \\    printFloat(c[0]) print(",")
+        \\    printFloat(c[1]) print(",")
+        \\    printFloat(c[n]) print(",")
+        \\    printFloat(c[n + 1]) println("")
+        \\}
+        \\fn main() -> i64 {
+        \\    let a = @malloc(16 * 16 * 8) as *f64
+        \\    let b = @malloc(16 * 16 * 8) as *f64
+        \\    let c = @malloc(16 * 16 * 8) as *f64
+        \\    fill(a, 1.0, 0.5, 256)
+        \\    fill(b, 2.0, 0.25, 256)
+        \\    var mode: i64 = 0
+        \\    while mode < 8 {
+        \\        var i: i64 = 0
+        \\        while i < 256 { c[i] = 1.0 i = i + 1 }
+        \\        @gemm_f64(a, b, c, 16, 16, 16, mode)
+        \\        show(mode, c, 16)
+        \\        mode = mode + 1
+        \\    }
+        \\    @free(a as *u8) @free(b as *u8) @free(c as *u8)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "gemm_flags");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // The expected numbers were produced by an independent Python reference
+    // implementing the same four flag combinations, not by this kernel, and the
+    // order of the columns is [0][0], [0][1], [1][0], [1][1]. A kernel that
+    // transposed when it should not, or read the wrong row stride, cannot
+    // produce these.
+    try std.testing.expectEqualStrings(
+        \\0
+        \\:105.5,106.125,106.5,104.125
+        \\1
+        \\:106.5,107.125,107.5,105.125
+        \\2
+        \\:110.25,105.75,107.25,113.5
+        \\3
+        \\:111.25,106.75,108.25,114.5
+        \\4
+        \\:108.625,101.125,104.125,115.125
+        \\5
+        \\:109.625,102.125,105.125,116.125
+        \\6
+        \\:106.25,104.25,108.375,103.375
+        \\7
+        \\:107.25,105.25,109.375,104.375
+        \\
+    , run.stdout);
+}
+
+test "@gemm_f64 native: every invalid argument dies with SIGILL" {
+    // One program per case, because the process is expected to die.
+    const cases = [_]struct { src: []const u8, name: []const u8 }{
+        .{
+            .name = "neg_dim",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 0 - 1, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "bad_flags",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 8, 8, 8, 8)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "alias_c_a",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 i = i + 1 }
+            \\    @gemm_f64(a, b, a, 8, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "span_c_past_end",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 8, 8, 100, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "span_a_past_end",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 100, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "freed_buffer",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @free(a as *u8)
+            \\    @gemm_f64(a, b, c, 8, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+    };
+
+    for (cases) |case| {
+        const elf = try compileSource(case.src);
+        defer std.testing.allocator.free(elf);
+        // The shared helper asserts SIGILL(4) and prints the case name if a
+        // kernel change ever turns one of these traps into a silent success.
+        try runElfExpectSigIll(std.testing.allocator, elf, case.name);
+    }
+}
+
+test "@gemm_f64 native: zero and degenerate dimensions" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64 * 8) as *f64
+        \\    let b = @malloc(64 * 8) as *f64
+        \\    let c = @malloc(64 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 7.0 i = i + 1 }
+        \\    // m == 0: returns 0 and leaves C untouched.
+        \\    printInt(@gemm_f64(a, b, c, 0, 8, 8, 0)) print(",")
+        \\    printFloat(c[0]) print(";")
+        \\    // n == 0: same.
+        \\    printInt(@gemm_f64(a, b, c, 8, 8, 0, 0)) print(",")
+        \\    printFloat(c[0]) print(";")
+        \\    // k == 0 without accum: zeros C, returns 0.
+        \\    printInt(@gemm_f64(a, b, c, 8, 0, 8, 0)) print(",")
+        \\    printFloat(c[0]) print(";")
+        \\    // k == 0 with accum: C is left alone.
+        \\    i = 0
+        \\    while i < 64 { c[i] = 7.0 i = i + 1 }
+        \\    printInt(@gemm_f64(a, b, c, 8, 0, 8, 1)) print(",")
+        \\    printFloat(c[0]) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "gemm_degenerate");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // printInt emits its own newline, so the separator lines are as shown.
+    try std.testing.expectEqualStrings("0\n,7.0;0\n,7.0;0\n,0.0;0\n,7.0\n", run.stdout);
+}

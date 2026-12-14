@@ -47,6 +47,7 @@ fn hostHasPopcnt() bool {
 const util = @import("util.zig");
 const ir_mod = @import("ir.zig");
 const sha256_blob = @import("sha256_blob.zig");
+const gemm_blob = @import("gemm_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -150,6 +151,7 @@ const TargetKind = enum(u8) {
     add_region_fn,
     register_region_fn,
     unregister_region_fn,
+    gemm_f64_fn,
     split_fn,
     array_new_fn,
     array_push_fn,
@@ -285,6 +287,8 @@ pub const IRCodegen = struct {
     chk_heap4_offset: u32 = 0,
     chk_heap8_offset: u32 = 0,
     chk_ptr_n_offset: u32 = 0,
+    gemm_f64_offset: u32 = 0,
+    uses_gemm_f64: bool = false,
     chk_cfi_offset: u32 = 0,
     cfi_table_rodata_off: u32 = 0,
     cfi_targets: [ir_mod.MAX_FNS]u32 = .{0} ** ir_mod.MAX_FNS,
@@ -571,6 +575,8 @@ pub const IRCodegen = struct {
         self.chan_recv_offset = 0;
         self.assert_fail_offset = 0;
         self.chk_ptr_n_offset = 0;
+        self.gemm_f64_offset = 0;
+        self.uses_gemm_f64 = false;
         self.register_region_offset = 0;
         self.unregister_region_offset = 0;
         self.chk_cfi_offset = 0;
@@ -1043,6 +1049,10 @@ pub const IRCodegen = struct {
             // is silently destroyed across the call.
             .register_region,
             .unregister_region,
+            // `gemm_f64` calls the out-of-line AVX2/scalar kernel, which uses
+            // the caller-saved GPRs, the whole YMM/XMM file, and loads the
+            // data-page pointer into r10 (ALL_ALLOC_REGS[0]).
+            .gemm_f64,
             .call_map_new,
             .call_map_set,
             .call_map_get,
@@ -3236,6 +3246,227 @@ pub const IRCodegen = struct {
         if (rex != 0x40) self.emit8(rex);
     }
 
+    // ═══════════════════════════════════════════════════════════
+    // VEX-encoded AVX2/FMA helpers (used by the @gemm_f64 runtime kernel)
+    // ═══════════════════════════════════════════════════════════
+    //
+    // Every one of these is unit-tested byte for byte in tests.zig. The VEX
+    // prefix is assembled from its three bytes rather than hand-typed as a
+    // literal, because the R/X/B inversion is the single most common way to
+    // get an encoding silently wrong: with REX, bit 3 set means "use the high
+    // register"; in VEX, the same logical meaning is encoded as a *cleared*
+    // bit. Writing `0x65`/`0x45` by hand encodes the opposite of what it
+    // reads like.
+
+    /// Two-byte VEX prefix (C5) for a form whose operands are all in
+    /// ymm0..ymm7 and whose memory base is in rax..rdi, L=1. `vvvv` is the
+    /// *logical* second source register (0 when the form has none).
+    pub fn emitVex2(self: *IRCodegen, r: u8, vvvv: u8, l: bool, pp: u8) void {
+        std.debug.assert(r < 16 and vvvv < 16);
+        self.emit8(0xC5);
+        // R is inverted in VEX: a cleared bit means the register is extended.
+        var b: u8 = if (r >= 8) 0x00 else 0x80;
+        b |= (~vvvv & 0x0F) << 3;
+        if (l) b |= 0x04;
+        b |= pp;
+        self.emit8(b);
+    }
+
+    /// Three-byte VEX prefix (C4). Needed whenever B or X must be encoded, or
+    /// the opcode map is not 0F. R/X/B are inverted exactly as described
+    /// above; `w` is the VEX.W bit, which lives in bit 7 of the second byte.
+    pub fn emitVex3(self: *IRCodegen, r: u8, x: u8, b_reg: u8, vvvv: u8, w: bool, l: bool, pp: u8, mmmmm: u8) void {
+        std.debug.assert(r < 16 and x < 16 and b_reg < 16 and vvvv < 16);
+        self.emit8(0xC4);
+        var b1: u8 = if (r >= 8) 0x00 else 0x80;
+        if (x < 8) b1 |= 0x40;
+        if (b_reg < 8) b1 |= 0x20;
+        b1 |= (mmmmm & 0x1F);
+        self.emit8(b1);
+        var b2: u8 = 0;
+        if (w) b2 |= 0x80;
+        b2 |= (~vvvv & 0x0F) << 3;
+        if (l) b2 |= 0x04;
+        b2 |= pp;
+        self.emit8(b2);
+    }
+
+    /// Emit `[base + disp]` with the narrowest legal ModRM form. `base & 7 == 4`
+    /// (rsp/r12) needs a SIB byte with index=none; `base & 7 == 5` (rbp/r13)
+    /// cannot use mod=00 at all, because that encoding means RIP-relative.
+    fn emitVexMemOperand(self: *IRCodegen, reg: u8, base: u8, disp: i32) void {
+        const needs_disp = disp != 0 or (base & 7) == 5;
+        if (!needs_disp) {
+            self.emitModRM(0, reg, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+        } else if (disp >= -128 and disp <= 127) {
+            self.emitModRM(1, reg, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emitModRM(2, reg, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// vmovupd ymm<dst>, [base + disp] — VEX.256.66.0F.WIG 10 /r
+    /// Unaligned on purpose: buffers come from `@malloc`, which only
+    /// guarantees 8-byte alignment.
+    pub fn emitVmovupdLoadYmm(self: *IRCodegen, ymm_dst: u8, base: u8, disp: i32) void {
+        self.emitVex3(ymm_dst, 0, base, 0, false, true, 1, 1);
+        self.emit8(0x10);
+        self.emitVexMemOperand(ymm_dst, base, disp);
+    }
+
+    /// vmovupd [base + disp], ymm<src> — VEX.256.66.0F.WIG 11 /r
+    pub fn emitVmovupdStoreYmm(self: *IRCodegen, base: u8, disp: i32, ymm_src: u8) void {
+        self.emitVex3(ymm_src, 0, base, 0, false, true, 1, 1);
+        self.emit8(0x11);
+        self.emitVexMemOperand(ymm_src, base, disp);
+    }
+
+    /// vbroadcastsd ymm<dst>, [base + disp] — VEX.256.66.0F38.W0 19 /r
+    pub fn emitVbroadcastsdYmm(self: *IRCodegen, ymm_dst: u8, base: u8, disp: i32) void {
+        self.emitVex3(ymm_dst, 0, base, 0, false, true, 1, 2);
+        self.emit8(0x19);
+        self.emitVexMemOperand(ymm_dst, base, disp);
+    }
+
+    /// vfmadd231pd ymm<dst>, ymm<src1>, ymm<src2> — VEX.256.66.0F38.W1 B8 /r
+    /// dst = src1 * src2 + dst. The 231 form keeps the accumulator in place,
+    /// so the inner loop issues no moves at all.
+    pub fn emitVfmadd231pdYmm(self: *IRCodegen, ymm_dst: u8, ymm_src1: u8, ymm_src2: u8) void {
+        self.emitVex3(ymm_dst, 0, ymm_src2, ymm_src1, true, true, 1, 2);
+        self.emit8(0xB8);
+        self.emitModRM(3, ymm_dst, ymm_src2);
+    }
+
+    /// vxorpd ymm<dst>, ymm<src1>, ymm<src2> — VEX.256.66.0F.WIG 57 /r
+    pub fn emitVxorpdYmm(self: *IRCodegen, ymm_dst: u8, ymm_src1: u8, ymm_src2: u8) void {
+        self.emitVex3(ymm_dst, 0, ymm_src2, ymm_src1, false, true, 1, 1);
+        self.emit8(0x57);
+        self.emitModRM(3, ymm_dst, ymm_src2);
+    }
+
+    /// vzeroupper — C5 F8 77. Mandatory before returning from any AVX path:
+    /// the rest of this codegen emits legacy SSE2, and a dirty upper YMM state
+    /// costs a transition penalty on every SSE instruction that follows.
+    pub fn emitVzeroupper(self: *IRCodegen) void {
+        self.emit8(0xC5);
+        self.emit8(0xF8);
+        self.emit8(0x77);
+    }
+
+    /// cpuid — 0F A2. Clobbers eax, ebx, ecx, edx.
+    pub fn emitCpuid(self: *IRCodegen) void {
+        self.emit8(0x0F);
+        self.emit8(0xA2);
+    }
+
+    /// xgetbv — 0F 01 D0. Reads the XCR named by ecx into edx:eax.
+    pub fn emitXgetbv(self: *IRCodegen) void {
+        self.emit8(0x0F);
+        self.emit8(0x01);
+        self.emit8(0xD0);
+    }
+
+    // ── rbp-relative frame access (used by the @gemm_f64 routine) ──────
+    /// mov r64<dst>, [rbp + disp]
+    fn loadFrameToReg(self: *IRCodegen, dst: u8, disp: i32) void {
+        std.debug.assert(disp < 0 and disp >= -4096);
+        self.emit8(if (dst >= 8) 0x4C else 0x48);
+        self.emit8(0x8B);
+        if (disp >= -128) {
+            self.emitModRM(1, dst, 5);
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emitModRM(2, dst, 5);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// mov [rbp + disp], r64<src>
+    fn storeFrameFromReg(self: *IRCodegen, src: u8, disp: i32) void {
+        std.debug.assert(disp < 0 and disp >= -4096);
+        self.emit8(if (src >= 8) 0x4C else 0x48);
+        self.emit8(0x89);
+        if (disp >= -128) {
+            self.emitModRM(1, src, 5);
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emitModRM(2, src, 5);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// movsd xmm<dst>, [base + disp] — F2 0F 10 /r
+    fn emitMovsdLoad(self: *IRCodegen, xmm_dst: u8, base: u8, disp: i32) void {
+        std.debug.assert(xmm_dst < 16);
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, base);
+        self.emit8(0x0F);
+        self.emit8(0x10);
+        self.emitVexMemOperand(xmm_dst, base, disp);
+    }
+
+    /// movsd [base + disp], xmm<src> — F2 0F 11 /r
+    fn emitMovsdStore(self: *IRCodegen, base: u8, disp: i32, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_src, base);
+        self.emit8(0x0F);
+        self.emit8(0x11);
+        self.emitVexMemOperand(xmm_src, base, disp);
+    }
+
+    /// mulsd xmm<dst>, [base + disp] — F2 0F 59 /r
+    fn emitMulsdMem(self: *IRCodegen, xmm_dst: u8, base: u8, disp: i32) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, base);
+        self.emit8(0x0F);
+        self.emit8(0x59);
+        self.emitVexMemOperand(xmm_dst, base, disp);
+    }
+
+    /// addsd xmm<dst>, xmm<src> — F2 0F 58 /r
+    fn emitAddsdXmm(self: *IRCodegen, xmm_dst: u8, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, xmm_src);
+        self.emit8(0x0F);
+        self.emit8(0x58);
+        self.emitModRM(3, xmm_dst, xmm_src);
+    }
+
+    /// imul r64<dst>, r64<src> — REX.W 0F AF /r
+    fn emitImulRegReg(self: *IRCodegen, dst: u8, src: u8) void {
+        self.emitRex(dst, src);
+        self.emit8(0x0F);
+        self.emit8(0xAF);
+        self.emitModRM(3, dst, src);
+    }
+
+    /// cmp r64<reg>, imm32 (sign-extended) — REX.W 81 /7
+    fn emitCmpRegImm(self: *IRCodegen, reg: u8, imm: i32) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0x81);
+        self.emit8(0xF8 | (reg & 7));
+        self.emit32(@bitCast(imm));
+    }
+
+    /// add r64<dst>, r64<src> — REX.W 01 /r
+    fn emitAddRegReg(self: *IRCodegen, dst: u8, src: u8) void {
+        self.emitRex(src, dst);
+        self.emit8(0x01);
+        self.emitModRM(3, src, dst);
+    }
+
+    /// lfence — 0F AE E8
+    fn emitLfence(self: *IRCodegen) void {
+        self.emit8(0x0F);
+        self.emit8(0xAE);
+        self.emit8(0xE8);
+    }
+
     /// movq xmm<dst>, r64<src> — 66 REX.W 0F 6E /r
     fn movqGprToXmm(self: *IRCodegen, xmm_dst: u8, gpr_src: u8) void {
         self.emit8(0x66);
@@ -4389,6 +4620,9 @@ pub const IRCodegen = struct {
                         self.uses_popcount = true;
                         break;
                     }
+                    if (scan_b.insts[scan_ii].op == .gemm_f64) {
+                        self.uses_gemm_f64 = true;
+                    }
                 }
                 if (self.uses_popcount) break;
             }
@@ -4423,6 +4657,7 @@ pub const IRCodegen = struct {
         self.emitMapRoutines();
         self.emitChanRoutines();
         self.emitAssertFailRoutine();
+        if (self.uses_gemm_f64) self.emitGemmBlobRoutine();
         self.reserveCfiTable();
         self.emitCfiRoutine();
 
@@ -9301,6 +9536,36 @@ pub const IRCodegen = struct {
             // Runtime region registration. The helper is a plain C-ABI routine;
             // arguments go through the normal two-register path and the result
             // is the helper's return value.
+            .gemm_f64 => {
+                // Argument registers: rdi=a rsi=b rdx=c rcx=m r8=k r9=n, with
+                // `flags` as the one stack argument (plus its 8-byte pad).
+                //
+                // The kernel validates flags, dimensions, overflow and
+                // aliasing itself, but it cannot check that A, B and C are
+                // *live memory*: the region directory is in this binary's
+                // data page, not in the blob. So the three full byte spans are
+                // verified here, once, before the kernel runs a single
+                // unchecked load. __lir_chk_ptr_n proves the whole
+                // [ptr, ptr+len) range lies inside one live chunk or region -
+                // the slab path walks the bitmap for the containing chunk and
+                // compares against its exact payload end - so this is a
+                // span check, not a first-8-bytes check.
+                // Each span check reloads its own operands from the vregs, so
+                // no check can observe a register another one clobbered. Both
+                // halves of each product are dimensions, never strides, so the
+                // transposed forms need the same length.
+                self.emitGemmSpanCheck(inst.args[0], inst.args[3], inst.args[4]); // A: m*k
+                self.emitGemmSpanCheck(inst.args[1], inst.args[4], inst.args[5]); // B: k*n
+                self.emitGemmSpanCheck(inst.args[2], inst.args[3], inst.args[5]); // C: m*n
+
+                self.subRspImm(8);
+                self.loadVregToReg(inst.args[6], 0);
+                self.pushReg(0);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.gemm_f64_fn, 0);
+                self.addRspImm(16);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
             .register_region, .unregister_region => {
                 self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
                 self.emitCallReloc(if (inst.op == .register_region) .register_region_fn else .unregister_region_fn, 0);
@@ -10136,6 +10401,36 @@ pub const IRCodegen = struct {
         self.code[jb_ok1] = @intCast(ok_pos - (jb_ok1 + 1));
         self.code[jae_ok2] = @intCast(ok_pos - (jae_ok2 + 1));
         self.code[jmp_ok] = @intCast(ok_pos - (jmp_ok + 1));
+    }
+
+    /// Prove that the full span [ptr, ptr + d1*d2*8) lies inside one live
+    /// chunk or region, before the @gemm_f64 kernel touches it unchecked.
+    ///
+    /// `emitCheckPtrLenRegs` is `__lir_chk_ptr_n(ptr, len)`, which for a slab
+    /// pointer locates the containing chunk through the bitmap and then
+    /// compares against that chunk's exact payload end, so passing an element
+    /// count times 8 does check every byte and not just the first one.
+    ///
+    /// A zero or negative product is left to the kernel: `__lir_chk_ptr_n`
+    /// returns immediately for a zero length, and traps for a negative one,
+    /// which is the same verdict the kernel would reach.
+    fn emitGemmSpanCheck(self: *IRCodegen, ptr_v: u16, d1_v: u16, d2_v: u16) void {
+        self.loadVregToReg(ptr_v, 7); // rdi = ptr
+        self.loadVregToReg(d1_v, 0);
+        self.loadVregToReg(d2_v, 1);
+        self.emitImulRegReg(0, 1);
+        // jo -> the wrapped product is not a length, so check the full address
+        // range instead by trapping. A wrapped span is always a bug.
+        const span_ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.relocs[span_ok].target_id = self.code_len;
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3); // shl rax, 3
+        self.movRegReg(6, 0); // rsi = len
+        self.emitCheckPtrLenRegs(7, 6);
     }
 
     fn emitCheckPtrLenRegs(self: *IRCodegen, ptr_reg: u8, len_reg: u8) void {
@@ -14207,6 +14502,20 @@ pub const IRCodegen = struct {
         self.emit8(0xC3);
     }
 
+    /// __lir_gemm_f64 — copies the precompiled AT&T-free AVX2/scalar kernel
+    /// blob (see `gemm_blob.zig`) into the runtime section and fixes its
+    /// address for the `.gemm_f64_fn` relocations.
+    ///
+    /// The blob is position-independent and has zero `.text` relocations, so
+    /// copying it verbatim is the whole job. The kernel does its own argument,
+    /// overflow, aliasing and CPUID checks internally; the call site does only
+    /// the three span verifications, because those need the region directory,
+    /// which lives in this binary's data page rather than in the blob.
+    fn emitGemmBlobRoutine(self: *IRCodegen) void {
+        self.gemm_f64_offset = self.code_len;
+        for (gemm_blob.gemm_code) |b| self.emit8(b);
+    }
+
     fn emitAssertFailRoutine(self: *IRCodegen) void {
         self.assert_fail_offset = self.code_len;
         const msg_idx = self.addString("Assertion failed\n");
@@ -14309,6 +14618,7 @@ pub const IRCodegen = struct {
             .add_region_fn => self.add_region_offset,
             .register_region_fn => self.register_region_offset,
             .unregister_region_fn => self.unregister_region_offset,
+            .gemm_f64_fn => self.gemm_f64_offset,
             .split_fn => self.split_offset,
             .array_new_fn => self.array_new_offset,
             .array_push_fn => self.array_push_offset,
@@ -14438,6 +14748,7 @@ pub const IRCodegen = struct {
             self.add_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.add_region_offset);
             self.register_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.register_region_offset);
             self.unregister_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.unregister_region_offset);
+            self.gemm_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.gemm_f64_offset);
             self.split_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.split_offset);
             self.array_new_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_new_offset);
             self.array_push_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_push_offset);

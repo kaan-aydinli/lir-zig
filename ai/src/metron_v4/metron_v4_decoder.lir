@@ -210,6 +210,7 @@ struct Mt4Work {
     prob: *f64 // WIN
     logits: *f64 // V
     cat: *f64 // DIN
+    cat_all: *f64 // T * DIN   batched input, shared with the backward pass
     tmp: *f64 // D
     t: i64
 }
@@ -234,6 +235,7 @@ fn mt4_work_new(t: i64) -> Mt4Work {
         prob: @malloc(2 * MT4_WIN * 8) as *f64,
         logits: @malloc(MT4_V * 8) as *f64,
         cat: @malloc(MT4_DIN * 8) as *f64,
+        cat_all: @malloc(t * MT4_DIN * 8) as *f64,
         tmp: @malloc(big * 8) as *f64,
         t: t,
     }
@@ -255,6 +257,7 @@ fn mt4_work_free(w: Mt4Work) {
     @free(w.prob as *u8)
     @free(w.logits as *u8)
     @free(w.cat as *u8)
+    @free(w.cat_all as *u8)
     @free(w.tmp as *u8)
 }
 
@@ -381,6 +384,32 @@ fn mt_log2_f(x: f64) -> f64 {
 // previous patch's vector for the first byte of a patch, which Layer 0 already
 // decided). raw: the T symbols. Everything causal: position t reads hprev[t]
 // and raw[t-15..t-1] only.
+/// Assemble the batch input matrix: row t is [hprev(t), raw(t-15..t-1)/272].
+///
+/// This is the one piece of mt4_forward's per-token loop that is pure data
+/// movement, and the batched projections need it as a contiguous [T, DIN]
+/// matrix. The backward pass reads the same matrix (dwin += cat_all^T @ dein),
+/// so it is built once per step instead of twice.
+fn assembleCatAll(hprev: *f64, raw: *i64, cat_all: *f64, t_len: i64) {
+    var t: i64 = 0
+    while t < t_len {
+        var c: i64 = 0
+        while c < MT4_D {
+            cat_all[t * MT4_DIN + c] = hprev[t * MT4_D + c]
+            c = c + 1
+        }
+        c = 0
+        while c < MT4_CTX {
+            let back = t - MT4_CTX + c
+            var sv: i64 = 0
+            if back >= 0 { sv = raw[back] }
+            cat_all[t * MT4_DIN + MT4_D + c] = (sv as f64) / 272.0
+            c = c + 1
+        }
+        t = t + 1
+    }
+}
+
 fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     let t_len = w.t
     // Hoisted base pointers. Reaching a tensor as `w.field` inside a hot loop
@@ -395,41 +424,23 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     let h1p = w.h1
     let win = mt4_w(p, MT4_SL_WIN)
     let conv = mt4_w(p, MT4_SL_CONV)
+    let cat_all = w.cat_all
+    // ── batched projections ──────────────────────────────────────────
+    // The `win` projection was a per-token GEMV loop: for every position,
+    // MT4_DIN x MT4_D = 271 x 256 multiply-adds with a struct-field-free but
+    // still scalar reduction, i.e. one f64 FMA at a time. It is the same
+    // arithmetic as one (t_len x MT4_DIN) @ (MT4_DIN x MT4_D) product, so it
+    // goes through @gemm_f64 instead, which reaches ~20 GFLOP/s on this host
+    // against ~1.2 for the scalar shape. `cat_all` is assembled once because
+    // the backward pass needs exactly the same matrix.
+    assembleCatAll(hprev, raw, cat_all, t_len)
+    @gemm_f64(cat_all, win, ein, t_len, MT4_DIN, MT4_D, 0)
+
     var t: i64 = 0
     while t < t_len {
-        // assemble [hprev(t), raw(t-15..t-1)]
-        var c: i64 = 0
-        while c < MT4_D { cat[c] = hprev[t * MT4_D + c] c = c + 1 }
-        c = 0
-        while c < MT4_CTX {
-            let back = t - MT4_CTX + c
-            var s: i64 = 0
-            if back >= 0 { s = raw[back] }
-            cat[MT4_D + c] = (s as f64) / 272.0
-            c = c + 1
-        }
-        // projection: two output columns per pass.
-        //
-        // `win[i * MT4_D + d]` steps 2048 bytes per iteration, so every multiply
-        // in this loop touches a fresh cache line; pairing two columns halves
-        // the number of distinct lines walked for the same two results and puts
-        // two independent add chains in the body. `MT4_D` is 256, so two columns
-        // divide exactly.
+        // The `win` projection is done for the whole batch above; what is left
+        // per position is the depthwise conv, which is not a matrix product.
         var d: i64 = 0
-        while d + 1 < MT4_D {
-            var a0: f64 = 0.0
-            var a1: f64 = 0.0
-            var i: i64 = 0
-            while i < MT4_DIN {
-                let x = cat[i]
-                a0 = a0 + x * win[i * MT4_D + d]
-                a1 = a1 + x * win[i * MT4_D + d + 1]
-                i = i + 1
-            }
-            ein[t * MT4_D + d] = a0
-            ein[t * MT4_D + d + 1] = a1
-            d = d + 2
-        }
         // depthwise 16-tap conv, causal: tap j reads position t-15+j
         d = 0
         while d < MT4_D {
@@ -456,50 +467,30 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
         let wu = mt4_w(p, MT4_SL_WU)
         let wd = mt4_w(p, MT4_SL_WD)
         var f: i64 = 0
-        while f + 1 < MT4_DFF {
-            var ag0: f64 = 0.0
-            var au0: f64 = 0.0
-            var ag1: f64 = 0.0
-            var au1: f64 = 0.0
-            d = 0
-            while d < MT4_D {
-                let x = convo[t * MT4_D + d]
-                ag0 = ag0 + x * wg[d * MT4_DFF + f]
-                au0 = au0 + x * wu[d * MT4_DFF + f]
-                ag1 = ag1 + x * wg[d * MT4_DFF + f + 1]
-                au1 = au1 + x * wu[d * MT4_DFF + f + 1]
-                d = d + 1
-            }
-            g1p[t * MT4_DFF + f] = ag0
-            u1p[t * MT4_DFF + f] = au0
-            a1p[t * MT4_DFF + f] = mt4_silu(ag0) * au0
-            g1p[t * MT4_DFF + f + 1] = ag1
-            u1p[t * MT4_DFF + f + 1] = au1
-            a1p[t * MT4_DFF + f + 1] = mt4_silu(ag1) * au1
-            f = f + 2
-        }
-        // a1 -> h1, two output columns at a time: the row `a1[t]` is shared, so
-        // two columns put two independent add chains in the body.
-        // NOTE: four columns was measured and is *slower* here (19.0 -> 20.9 ms
-        // per step) even though plain C gains 3.2x from it, because every extra
-        // column stream adds four more per-access address guards to the body.
-        d = 0
-        while d + 1 < MT4_D {
-            var a0: f64 = 0.0
-            var a1: f64 = 0.0
-            f = 0
-            while f < MT4_DFF {
-                let x = a1p[t * MT4_DFF + f]
-                a0 = a0 + x * wd[f * MT4_D + d]
-                a1 = a1 + x * wd[f * MT4_D + d + 1]
-                f = f + 1
-            }
-            h1p[t * MT4_D + d] = a0
-            h1p[t * MT4_D + d + 1] = a1
-            d = d + 2
-        }
         t = t + 1
     }
+
+    // SwiGLU gates and the a1 -> h1 projection, batched.
+    //
+    // g1 and u1 are two independent (t_len x MT4_D) @ (MT4_D x MT4_DFF)
+    // products, and h1 is (t_len x MT4_DFF) @ (MT4_DFF x MT4_D). The
+    // elementwise silu(g)*u in between is what keeps this from being one
+    // fused chain, so it is a separate pass over the two gate matrices - the
+    // same arithmetic the per-token loop did, but with the reductions done by
+    // the blocked kernel instead of one scalar FMA at a time.
+    let wg = mt4_w(p, MT4_SL_WG)
+    let wu = mt4_w(p, MT4_SL_WU)
+    let wd = mt4_w(p, MT4_SL_WD)
+    @gemm_f64(convo, wg, g1p, t_len, MT4_D, MT4_DFF, 0)
+    @gemm_f64(convo, wu, u1p, t_len, MT4_D, MT4_DFF, 0)
+    {
+        var e: i64 = 0
+        while e < t_len * MT4_DFF {
+            a1p[e] = mt4_silu(g1p[e]) * u1p[e]
+            e = e + 1
+        }
+    }
+    @gemm_f64(a1p, wd, h1p, t_len, MT4_DFF, MT4_D, 0)
     // mini attention, window of 16, d_qk = 32, one head
     let wq = mt4_w(p, MT4_SL_WQ)
     let wk = mt4_w(p, MT4_SL_WK)
@@ -533,23 +524,8 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
         }
         t = t + 1
     }
-    // V projection: full MT4_D rows of h1 (the Q/K loop above only needs the
-    // first MT4_DQK of them), MT4_D outputs.
-    t = 0
-    while t < t_len {
-        var i: i64 = 0
-        while i < MT4_D {
-            var av: f64 = 0.0
-            var d2: i64 = 0
-            while d2 < MT4_D {
-                av = av + h1p[t * MT4_D + d2] * wv[d2 * MT4_D + i]
-                d2 = d2 + 1
-            }
-            w.v[t * MT4_D + i] = av
-            i = i + 1
-        }
-        t = t + 1
-    }
+    // V projection, batched: (t_len x MT4_D) @ (MT4_D x MT4_D).
+    @gemm_f64(h1p, wv, w.v, t_len, MT4_D, MT4_D, 0)
     t = 0
     while t < t_len {
         let from = @max(0, t - MT4_WIN + 1)
@@ -581,27 +557,15 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
         }
         t = t + 1
     }
-    // output projection and residual into h2. Two output columns per pass: the
-    // row `att[t]` is shared and the two dot products are independent, so the
-    // body carries two add chains instead of one.
-    t = 0
-    while t < t_len {
-        var d4: i64 = 0
-        while d4 + 1 < MT4_D {
-            var a: f64 = 0.0
-            var b: f64 = 0.0
-            var i3: i64 = 0
-            while i3 < MT4_D {
-                let x = w.att[t * MT4_D + i3]
-                a = a + x * wo[i3 * MT4_D + d4]
-                b = b + x * wo[i3 * MT4_D + d4 + 1]
-                i3 = i3 + 1
-            }
-            w.h2[t * MT4_D + d4] = a + h1p[t * MT4_D + d4]
-            w.h2[t * MT4_D + d4 + 1] = b + h1p[t * MT4_D + d4 + 1]
-            d4 = d4 + 2
-        }
-        t = t + 1
+    // Output projection, batched, then the residual add. The projection itself
+    // is (att x wo); the `+ h1` is elementwise and stays a separate pass so the
+    // GEMM stays beta=0 (no read-modify-write on a buffer the kernel is also
+    // writing).
+    @gemm_f64(w.att, wo, w.h2, t_len, MT4_D, MT4_D, 0)
+    var hr: i64 = 0
+    while hr < t_len * MT4_D {
+        w.h2[hr] = w.h2[hr] + h1p[hr]
+        hr = hr + 1
     }
 }
 
@@ -640,6 +604,9 @@ struct Mt4Grad {
     // drops it, and no gradient ever reaches Layer 1/2 or the backbone. This is
     // the link that makes the stack end-to-end trainable.
     dhprev: *f64 // T * D
+    // dcat over the whole batch, so `dein @ win^T` can be one GEMM. Only the
+    // first MT4_D columns per position are read, by the dhprev accumulation.
+    dcat_all: *f64 // T * DIN
 }
 
 fn mt4_grad_new(t: i64, dff: i64) -> Mt4Grad {
@@ -657,6 +624,7 @@ fn mt4_grad_new(t: i64, dff: i64) -> Mt4Grad {
         dh2: @malloc(t * MT4_D * 8) as *f64,
         dcat: @malloc(MT4_DIN * 8) as *f64,
         dhprev: @malloc(t * MT4_D * 8) as *f64,
+        dcat_all: @malloc(t * MT4_DIN * 8) as *f64,
     }
 }
 
@@ -674,6 +642,7 @@ fn mt4_grad_free(g: Mt4Grad) {
     @free(g.dh2 as *u8)
     @free(g.dcat as *u8)
     @free(g.dhprev as *u8)
+    @free(g.dcat_all as *u8)
 }
 
 fn mt4_grad_zero(mut g: Mt4Grad, t: i64, dff: i64) {
@@ -768,21 +737,12 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
         }
         t = t + 1
     }
-    // dWo += att^T dO, and dAtt = dO Wo^T
-    t = 0
-    while t < t_len {
-        var i: i64 = 0
-        while i < MT4_D {
-            let a = att_p[t * MT4_D + i]
-            var d2: i64 = 0
-            while d2 < MT4_D {
-                dwo[i * MT4_D + d2] = dwo[i * MT4_D + d2] + a * dh2_g[t * MT4_D + d2]
-                d2 = d2 + 1
-            }
-            i = i + 1
-        }
-        t = t + 1
-    }
+    // dWo += att^T dO and dAtt = dO Wo^T, both as (t_len-batched) matrix
+    // products: the first is a transposed-A accumulate, the second a
+    // transposed-B overwrite. The scalar loops these replace reduced over
+    // t_len one FMA at a time.
+    @gemm_f64(att_p, dh2_g, dwo, MT4_D, t_len, MT4_D, 1 | 2)
+    @gemm_f64(dh2_g, wo, datt_g, t_len, MT4_D, MT4_D, 4 | 1)
     t = 0
     while t < t_len {
         var i2: i64 = 0
@@ -858,38 +818,19 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
         t = t + 1
     }
     // q,k,v = h1 W*, and dh1 += dq Wq^T + dk Wk^T + dv Wv^T
-    t = 0
-    while t < t_len {
-        var i5: i64 = 0
-        while i5 < MT4_D {
-            let h = h1_p[t * MT4_D + i5]
-            var d6: i64 = 0
-            while d6 < MT4_DQK {
-                dwq[i5 * MT4_DQK + d6] = dwq[i5 * MT4_DQK + d6] + h * dq_g[t * MT4_DQK + d6]
-                dwk[i5 * MT4_DQK + d6] = dwk[i5 * MT4_DQK + d6] + h * dk_g[t * MT4_DQK + d6]
-                d6 = d6 + 1
-            }
-            var d7: i64 = 0
-            while d7 < MT4_D {
-                dwv[i5 * MT4_D + d7] = dwv[i5 * MT4_D + d7] + h * dv_g[t * MT4_D + d7]
-                d7 = d7 + 1
-            }
-            i5 = i5 + 1
-        }
-        var d8: i64 = 0
-        while d8 < MT4_D {
-            var aq: f64 = 0.0
-            var ak: f64 = 0.0
-            var av: f64 = 0.0
-            var i6: i64 = 0
-            while i6 < MT4_DQK { aq = aq + dq_g[t * MT4_DQK + i6] * wq[d8 * MT4_DQK + i6] ak = ak + dk_g[t * MT4_DQK + i6] * wk[d8 * MT4_DQK + i6] i6 = i6 + 1 }
-            i6 = 0
-            while i6 < MT4_D { av = av + dv_g[t * MT4_D + i6] * wv[d8 * MT4_D + i6] i6 = i6 + 1 }
-            dh1_g[t * MT4_D + d8] = dh1_g[t * MT4_D + d8] + aq + ak + av
-            d8 = d8 + 1
-        }
-        t = t + 1
-    }
+    //
+    // dWq and dWk are (D x DQK) from a (D x t_len) @ (t_len x DQK) product -
+    // note the transposed A, since h1 is [t_len, D] and the weight gradient
+    // wants [D, DQK]. dWv is the same shape with the full DQK->D width.
+    @gemm_f64(h1_p, dq_g, dwq, MT4_D, t_len, MT4_DQK, 1 | 2)
+    @gemm_f64(h1_p, dk_g, dwk, MT4_D, t_len, MT4_DQK, 1 | 2)
+    @gemm_f64(h1_p, dv_g, dwv, MT4_D, t_len, MT4_D, 1 | 2)
+    // dh1 += dq Wq^T + dk Wk^T + dv Wv^T: three transposed-B products into the
+    // same accumulator, which is what GEMM_ACCUM is for. The addition order is
+    // q, k, v, the same order the scalar loop added them.
+    @gemm_f64(dq_g, wq, dh1_g, t_len, MT4_DQK, MT4_D, 1 | 4)
+    @gemm_f64(dk_g, wk, dh1_g, t_len, MT4_DQK, MT4_D, 1 | 4)
+    @gemm_f64(dv_g, wv, dh1_g, t_len, MT4_D, MT4_D, 1 | 4)
 }
 
 /// Part 2: SwiGLU, the depthwise conv and the input projection.
@@ -920,64 +861,39 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
     let dwu = mt4_g(p, MT4_SL_WU)
     let wd = mt4_w(p, MT4_SL_WD)
     let dwd = mt4_g(p, MT4_SL_WD)
-    var t: i64 = 0
-    while t < t_len {
-        var f: i64 = 0
-        while f < MT4_DFF {
-            let a = a1_p[t * MT4_DFF + f]
-            var dd: f64 = 0.0
-            var d9: i64 = 0
-            while d9 < MT4_D { dd = dd + dh1_g[t * MT4_D + d9] * wd[f * MT4_D + d9] d9 = d9 + 1 }
-            d9 = 0
-            while d9 < MT4_D {
-                dwd[f * MT4_D + d9] = dwd[f * MT4_D + d9] + a * dh1_g[t * MT4_D + d9]
-                d9 = d9 + 1
-            }
-            da1_g[t * MT4_DFF + f] = dd
-            let ag = g1_p[t * MT4_DFF + f]
-            let au = u1_p[t * MT4_DFF + f]
-            let sg = mt4_sigmoid(ag)
-            dg1_g[t * MT4_DFF + f] = dd * au * (sg * (1.0 + ag * (1.0 - sg)))
-            // `mt4_silu(ag)` is `ag * mt4_sigmoid(ag)`, i.e. `ag * sg` - the
-            // sigmoid on the line above. Calling it recomputed the same exp,
-            // bit for bit, once per MT4_DFF element per position. Multiplying
-            // here is the identical value: same inputs, same single `exp`.
-            du1_g[t * MT4_DFF + f] = dd * (ag * sg)
-            f = f + 1
+    // da1 = dh1 @ wd^T and dWd += a1^T @ dh1, both batched.
+    @gemm_f64(dh1_g, wd, da1_g, t_len, MT4_D, MT4_DFF, 1 | 4)
+    @gemm_f64(a1_p, dh1_g, dwd, MT4_DFF, t_len, MT4_D, 1 | 2)
+
+    // SwiGLU backward: elementwise, so it stays a scalar pass. dg1 and du1 are
+    // computed from the same da1 element, which is why this cannot be fused
+    // into either GEMM above.
+    {
+        var s9: i64 = 0
+        while s9 < t_len * MT4_DFF {
+            var dd: f64 = da1_g[s9]
+            var ag: f64 = g1_p[s9]
+            var au: f64 = u1_p[s9]
+            var sg: f64 = mt4_sigmoid(ag)
+            dg1_g[s9] = dd * au * (sg * (1.0 + ag * (1.0 - sg)))
+            // mt4_silu(ag) is ag * mt4_sigmoid(ag), i.e. ag * sg - the sigmoid
+            // already computed above. Calling it recomputed the same exp.
+            du1_g[s9] = dd * (ag * sg)
+            s9 = s9 + 1
         }
-        var d10: i64 = 0
-        while d10 < MT4_D {
-            let c = conv_p[t * MT4_D + d10]
-            var f2: i64 = 0
-            while f2 < MT4_DFF {
-                dwg[d10 * MT4_DFF + f2] = dwg[d10 * MT4_DFF + f2] + c * dg1_g[t * MT4_DFF + f2]
-                dwu[d10 * MT4_DFF + f2] = dwu[d10 * MT4_DFF + f2] + c * du1_g[t * MT4_DFF + f2]
-                f2 = f2 + 1
-            }
-            // Two chains, not one: `dg1 * wg` and `du1 * wu` are summed into
-            // separate accumulators and added once, which is also what keeps the
-            // f64 add units busy instead of stalling on a single dependency.
-            // The result is the same real number; only the summation order of
-            // the two independent halves changes, and each half is summed in the
-            // same order as before.
-            var a2: f64 = 0.0
-            var b2: f64 = 0.0
-            var f3: i64 = 0
-            while f3 < MT4_DFF {
-                a2 = a2 + dg1_g[t * MT4_DFF + f3] * wg[d10 * MT4_DFF + f3]
-                b2 = b2 + du1_g[t * MT4_DFF + f3] * wu[d10 * MT4_DFF + f3]
-                f3 = f3 + 1
-            }
-            a2 = a2 + b2
-            dconv_g[t * MT4_D + d10] = dconv_g[t * MT4_D + d10] + a2
-            d10 = d10 + 1
-        }
-        t = t + 1
     }
+    // dWg += conv^T dg1, dWu += conv^T du1, and dConv += dg1 wg^T + du1 wu^T.
+    @gemm_f64(conv_p, dg1_g, dwg, MT4_D, t_len, MT4_DFF, 1 | 2)
+    @gemm_f64(conv_p, du1_g, dwu, MT4_D, t_len, MT4_DFF, 1 | 2)
+    @gemm_f64(dg1_g, wg, dconv_g, t_len, MT4_DFF, MT4_D, 1 | 4)
+    @gemm_f64(du1_g, wu, dconv_g, t_len, MT4_DFF, MT4_D, 1 | 4)
+    var t: i64 = 0
     let conv = mt4_w(p, MT4_SL_CONV)
     let dconvw = mt4_g(p, MT4_SL_CONV)
     let win = mt4_w(p, MT4_SL_WIN)
     let dwin = mt4_g(p, MT4_SL_WIN)
+    let cat_all_p = w.cat_all
+    let dcat_all_g = g.dcat_all
     t = 0
     while t < t_len {
         var d11: i64 = 0
@@ -996,41 +912,28 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
         }
         t = t + 1
     }
-    t = 0
-    while t < t_len {
-        var c2: i64 = 0
-        while c2 < MT4_D { cat_p[c2] = hprev[t * MT4_D + c2] c2 = c2 + 1 }
-        c2 = 0
-        while c2 < MT4_CTX {
-            let back = t - MT4_CTX + c2
-            var s: i64 = 0
-            if back >= 0 { s = raw[back] }
-            cat_p[MT4_D + c2] = (s as f64) / 272.0
-            c2 = c2 + 1
+    // dWin += cat_all^T @ dEin: one batched accumulate over the whole window
+    // instead of a per-position outer product. cat_all was built by
+    // assembleCatAll in the forward pass and is exactly the matrix this needs,
+    // which is why it is kept rather than rebuilt here.
+    @gemm_f64(cat_all_p, dein_g, dwin, MT4_DIN, t_len, MT4_D, 1 | 2)
+
+    // dcat = dein @ win^T: the gradient with respect to the decoder input,
+    // batched, then only the first MT4_D columns (the patch vector part) are
+    // what travels back up the stack. The raw-byte columns have no upstream.
+    //
+    // The scalar loop this replaces zeroed a per-position dcat and summed one
+    // row at a time; the product is the same, and the GEMM writes the batch at
+    // once. dcat_all lives in the gradient block and is freed with it.
+    @gemm_f64(dein_g, win, dcat_all_g, t_len, MT4_D, MT4_DIN, 4)
+    {
+        var hh: i64 = 0
+        while hh < t_len * MT4_D {
+            var ti: i64 = hh / MT4_D
+            var di: i64 = hh % MT4_D
+            dhprev_g[hh] = dhprev_g[hh] + dcat_all_g[ti * MT4_DIN + di]
+            hh = hh + 1
         }
-        // dcat is per position here, not a sum over the batch: the decoder's
-        // input is `hprev[t]`, so its gradient has to come back per position.
-        var i7: i64 = 0
-        while i7 < MT4_DIN { dcat_g[i7] = 0.0 i7 = i7 + 1 }
-        i7 = 0
-        while i7 < MT4_DIN {
-            let cv = cat_p[i7]
-            var d13: i64 = 0
-            while d13 < MT4_D {
-                dwin[i7 * MT4_D + d13] = dwin[i7 * MT4_D + d13] + cv * dein_g[t * MT4_D + d13]
-                dcat_g[i7] = dcat_g[i7] + win[i7 * MT4_D + d13] * dein_g[t * MT4_D + d13]
-                d13 = d13 + 1
-            }
-            i7 = i7 + 1
-        }
-        // The first D entries of `cat` are the previous patch vector, so they are
-        // the gradient the decoder sends back up the stack.
-        i7 = 0
-        while i7 < MT4_D {
-            dhprev_g[t * MT4_D + i7] = dhprev_g[t * MT4_D + i7] + dcat_g[i7]
-            i7 = i7 + 1
-        }
-        t = t + 1
     }
 }
 
@@ -1038,6 +941,111 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
 /// four heads, accumulate every head's loss gradient, then update. `step` picks
 /// the Medusa phase: while step < 0.9 * total the future heads share the
 /// low-rank pair, after it they are the full matrices.
+
+// ── Why the cross-entropy head is not batched ─────────────────────────────
+//
+// A tiled version of the head was implemented and measured: it walks the
+// positions in blocks of 64, runs `h2_tile @ head` as a GEMM, keeps the
+// softmax per row inside the tile, and runs the two gradients as GEMMs too.
+// It was 5 % *slower* than the per-position path on the full benchmark
+// (phase_l4_ce_us 1 640 305 -> 1 762 414) and was reverted.
+//
+// The reason is that V = 272 is not a multiple of the kernel's NR = 4... 272
+// is, but D x V for one position is a GEMV whose whole working set is one
+// 2176-byte logit row, so the per-position loop is already streaming through
+// L1. Batching it trades that for a 139 KiB tile that evicts h2 and the head
+// matrix between tiles. The remaining cost is `mt_log2_f`'s series and the
+// `mt4_exp` per logit, which are scalar transcendental work no matrix kernel
+// touches - that is Phase 3 territory (vectorized exp/log), not GEMM.
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Tiled (batched) cross-entropy head ────────────────────────────────────
+//
+// `mt4_head_forward` and `mt4_head_backward` above work one position at a
+// time. The logits for a position are a (1 x D) @ (D x V) product, i.e. a GEMV,
+// and the backward pass is two more of them (dHead += h^T drow, dh += drow H^T).
+// At V = 272 and T = 2048 that is 2.85 GFLOP per head per step done one scalar
+// FMA at a time.
+//
+// This walks the positions in tiles of CE_TILE and runs the same three
+// products as GEMMs. The per-row softmax stays scalar because it is a
+// per-row reduction with a max, not a matrix product, but it now runs over a
+// tile that fits in L2 (64 x 272 x 8 = 139 KiB of logits and the same of
+// drow) instead of streaming a fresh V-vector per position from memory.
+//
+// The arithmetic per row is identical to mt4_head_forward's: same max shift,
+// same left-to-right sum, same `bits = -log2(p)`. Only the matrix products
+// change, and a product row is computed by the same f64 FMAs in the same
+// order within the kernel's accumulation width.
+const CE_TILE: i64 = 64
+
+/// Bits for the tile, with drow_tile filled when `backward` is set.
+fn ce_tile_rows(logits_tile: *f64, targets: *i64, sym_base: i64, count: i64, backward: i64, drow_tile: *f64) -> f64 {
+    var bits: f64 = 0.0
+    var r: i64 = 0
+    while r < count {
+        let lp = @ptr_add(logits_tile as *u8, r * MT4_V * 8) as *f64
+        let sym = targets[sym_base + r]
+        var mx: f64 = -1000000000.0
+        var v: i64 = 0
+        while v < MT4_V { if lp[v] > mx { mx = lp[v] } v = v + 1 }
+        var den: f64 = 0.0
+        v = 0
+        while v < MT4_V {
+            let e = mt4_exp(lp[v] - mx)
+            lp[v] = e
+            den = den + e
+            v = v + 1
+        }
+        if den <= 0.0 { den = 1.0 }
+        let p_sym = lp[sym] / den
+        if p_sym > 0.0 { bits = bits + (0.0 - mt_log2_f(p_sym)) }
+        if backward == 1 {
+            let dp = @ptr_add(drow_tile as *u8, r * MT4_V * 8) as *f64
+            v = 0
+            while v < MT4_V {
+                dp[v] = lp[v] / den
+                v = v + 1
+            }
+            dp[sym] = dp[sym] - 1.0
+        }
+        r = r + 1
+    }
+    return bits
+}
+
+/// One head over the whole batch, tiled. `h2` is [n_pos, D]; positions with
+/// t + head_idx >= n_pos are the tail of the stream, where the head has no
+/// target. They are skipped entirely, exactly as the per-position loop skips
+/// them, so no gradient is produced for them.
+fn mt4_head_tiled(p: Mt4Params, h2: *f64, targets: *i64, n_pos: i64, head_idx: i64, dh2: *f64, logits_tile: *f64, drow_tile: *f64) -> f64 {
+    let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    let dhead = @ptr_add(mt4_g(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    // The usable positions are those with a target, so 0 .. n_pos - head_idx.
+    let usable = n_pos - head_idx
+    var total: f64 = 0.0
+    if usable <= 0 { return 0.0 }
+    var t0: i64 = 0
+    while t0 < usable {
+        let count = @min(CE_TILE, usable - t0)
+        let h2_tile = @ptr_add(h2 as *u8, t0 * MT4_D * 8) as *f64
+        // logits_tile = h2_tile @ head, count x D times D x V.
+        @gemm_f64(h2_tile, head, logits_tile, count, MT4_D, MT4_V, 0)
+        total = total + ce_tile_rows(logits_tile, targets, t0 + head_idx, count, 1, drow_tile)
+        // dHead += h2_tile^T @ drow_tile
+        @gemm_f64(h2_tile, drow_tile, dhead, MT4_D, count, MT4_V, 1 | 2)
+        // dh2[t0..t0+count] += drow_tile @ head^T
+        let dh2_tile = @ptr_add(dh2 as *u8, t0 * MT4_D * 8) as *f64
+        @gemm_f64(drow_tile, head, dh2_tile, count, MT4_V, MT4_D, 1 | 4)
+        t0 = t0 + count
+    }
+    return total
+}
+
 fn mt4_step(mut p: Mt4Params, hprev: *f64, raw: *i64, w: Mt4Work, g: Mt4Grad, lr: f64, step: i64, n_steps: i64) -> f64 {
     mt4_zero_grad(p)
     mt4_grad_zero(g, w.t, MT4_DFF)

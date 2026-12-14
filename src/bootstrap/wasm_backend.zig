@@ -56,6 +56,8 @@ const OP_GLOBAL_SET: u8 = 0x24;
 
 const OP_I32_LOAD: u8 = 0x28;
 const OP_I64_LOAD: u8 = 0x29;
+const OP_F64_LOAD: u8 = 0x2B;
+const OP_F64_STORE: u8 = 0x39;
 const OP_I32_LOAD8_U: u8 = 0x2D;
 const OP_I64_LOAD8_U: u8 = 0x31;
 const OP_I64_LOAD32_U: u8 = 0x35;
@@ -754,7 +756,14 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
     const n_vregs: u32 = @max(f.vreg_count + 2, 4);
     const phi_tmp_base: u32 = vreg_base + n_vregs;
     const n_phi_tmps: u32 = 64;
-    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps;
+    // @gemm_f64's scratch locals: r, j, p, acc, av, bv, idx, tmp. They live above
+    // the phi temporaries so no vreg or phi slot can alias them - the first
+    // attempt used literals 10..17, which are ordinary vreg slots in a function
+    // with enough live vregs, and the module failed validation on the type of a
+    // slot that the kernel had written as an f64.
+    const gemm_scratch_base: u32 = phi_tmp_base + n_phi_tmps;
+    const n_gemm_scratch: u32 = 8;
+    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch;
 
     const i32_base: u32 = pcount + total_extra_i64;
     const l_pc: u32 = i32_base + 0;
@@ -1610,6 +1619,13 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                     try b.i64c(1);
                     try b.lset(vreg_base + inst.dest);
                 },
+                // @gemm_f64: the same reference loop the VM and C backends run.
+                // Wasm has no memory-span trap to reuse, and its linear memory
+                // is bounds-checked by the engine, so this validates the
+                // argument contract (flags, dimensions, aliasing) and then
+                // computes. It must be listed explicitly: the `else` arm would
+                // emit `unreachable` and the module would trap on load.
+                .gemm_f64 => try emitGemmF64(&b, vreg_base, inst, gemm_scratch_base),
                 else => try b.b(OP_UNREACHABLE),
             }
         }
@@ -1654,6 +1670,289 @@ fn emitCmpOp(b: *Buf, vbase: u32, inst: IRInst, op: u8) !void {
     try b.b(op);
     try b.b(OP_I64_EXTEND_I32_U);
     try b.lset(vbase + inst.dest);
+}
+
+/// @gemm_f64 for Wasm: the same reference loop the VM and C backends run.
+///
+/// Wasm bounds-checks every load and store against the module's linear memory,
+/// so a bad pointer traps in the engine rather than here. What this validates
+/// is the argument contract the other backends also reject: unknown flag bits,
+/// negative dimensions, and an aliased C.
+///
+/// Control flow uses one outer `block` and `br 0` to the success epilogue, so
+/// there is exactly one nesting level to reason about no matter how many
+/// early-exit conditions the contract grows.
+fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
+    const a_p = vbase + inst.args[0];
+    const b_p = vbase + inst.args[1];
+    const c_p = vbase + inst.args[2];
+    const m = vbase + inst.args[3];
+    const k = vbase + inst.args[4];
+    const n = vbase + inst.args[5];
+    const flags = vbase + inst.args[6];
+
+    // Locals: 10=r 11=j 12=p 13=acc 14=av 15=bv 16=idx 17=tmp
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+
+    // (flags & ~7) != 0 -> trap
+    try b.lget(flags);
+    try b.i64c(7);
+    try b.b(OP_I64_AND);
+    try b.lget(flags);
+    try b.b(OP_I64_NE);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+
+    // negative dimension -> trap
+    inline for (.{ m, k, n }) |dim| {
+        try b.lget(dim);
+        try b.i64c(0);
+        try b.b(OP_I64_LT_S);
+        try b.b(OP_IF);
+        try b.b(T_VOID);
+        try b.b(OP_UNREACHABLE);
+        try b.b(OP_END);
+    }
+
+    // m == 0 or n == 0 -> success
+    inline for (.{ m, n }) |dim| {
+        try b.lget(dim);
+        try b.b(OP_I64_EQZ);
+        try b.b(OP_BR_IF);
+    try b.u32Leb(0);
+    }
+
+    // Aliasing: [c, c + m*n*8) must not meet [x, x + x_elems*8).
+    try emitGemmAliasCheck(b, c_p, m, n, a_p, m, k, flags, scratch);
+    try emitGemmAliasCheck(b, c_p, m, n, b_p, k, n, flags, scratch);
+
+    // r = 0
+    try b.i64c(0);
+    try b.lset(scratch + 0);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.lget(scratch + 0);
+    try b.lget(m);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(0);
+
+    try b.i64c(0);
+    try b.lset(scratch + 1);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.lget(scratch + 1);
+    try b.lget(n);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(0);
+
+    try b.i64c(0); // acc = 0.0, as its bits
+    try b.lset(scratch + 3);
+    try b.i64c(0);
+    try b.lset(scratch + 2);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.lget(scratch + 2);
+    try b.lget(k);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(0);
+
+    // av: trans_a ? a[p*m + r] : a[r*k + p]
+    try b.lget(flags);
+    try b.i64c(2);
+    try b.b(OP_I64_AND);
+    try b.b(OP_I32_WRAP_I64);
+    try b.b(OP_IF);
+    try b.b(T_F64);
+    try b.lget(scratch + 2);
+    try b.lget(m);
+    try b.b(OP_I64_MUL);
+    try b.lget(scratch + 0);
+    try b.b(OP_I64_ADD);
+    try b.lget(a_p);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try b.b(OP_ELSE);
+    try b.lget(scratch + 0);
+    try b.lget(k);
+    try b.b(OP_I64_MUL);
+    try b.lget(scratch + 2);
+    try b.b(OP_I64_ADD);
+    try b.lget(a_p);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try b.b(OP_END);
+    try b.b(OP_I64_REINTERPRET_F64); // every module local is i64
+    try b.lset(scratch + 4);
+
+    // bv: trans_b ? b[j*k + p] : b[p*n + j]
+    try b.lget(flags);
+    try b.i64c(4);
+    try b.b(OP_I64_AND);
+    try b.b(OP_I32_WRAP_I64);
+    try b.b(OP_IF);
+    try b.b(T_F64);
+    try b.lget(scratch + 1);
+    try b.lget(k);
+    try b.b(OP_I64_MUL);
+    try b.lget(scratch + 2);
+    try b.b(OP_I64_ADD);
+    try b.lget(b_p);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try b.b(OP_ELSE);
+    try b.lget(scratch + 2);
+    try b.lget(n);
+    try b.b(OP_I64_MUL);
+    try b.lget(scratch + 1);
+    try b.b(OP_I64_ADD);
+    try b.lget(b_p);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try b.b(OP_END);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.lset(scratch + 5);
+
+    try b.lget(scratch + 3);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.lget(scratch + 4);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.b(OP_F64_MUL);
+    try b.lget(scratch + 5);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.b(OP_F64_ADD);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.lset(scratch + 3);
+
+    try b.lget(scratch + 2);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(scratch + 2);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END); // end p
+
+    // idx = r*n + j; c[idx] = accum ? acc + c[idx] : acc
+    try b.lget(scratch + 0);
+    try b.lget(n);
+    try b.b(OP_I64_MUL);
+    try b.lget(scratch + 1);
+    try b.b(OP_I64_ADD);
+    try b.lset(scratch + 6);
+
+    try b.lget(flags);
+    try b.i64c(1);
+    try b.b(OP_I64_AND);
+    try b.b(OP_I32_WRAP_I64);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.lget(scratch + 3);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.lget(scratch + 6);
+    try b.lget(c_p);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try b.b(OP_F64_ADD);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.b(OP_ELSE);
+    try b.lget(scratch + 3);
+    try b.b(OP_END);
+    try b.lset(scratch + 7);
+
+    try b.lget(scratch + 6);
+    try b.lget(c_p);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.lget(scratch + 7);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.memop(OP_F64_STORE, 3, 0);
+
+    try b.lget(scratch + 1);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(scratch + 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END); // end j
+
+    try b.lget(scratch + 0);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(scratch + 0);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END); // end r
+
+    try b.b(OP_END); // end outer block: success path lands here
+
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+}
+
+/// Trap when [c, c + m*n*8) overlaps [x, x + elems(x)*8).
+/// `x` is A or B; `trans_bit` in `flags` decides which dimension pair sizes it,
+/// and both orders of a product are the same product, so the caller passes the
+/// flag word and the two dimensions.
+fn emitGemmAliasCheck(b: *Buf, c_p: u32, m: u32, n: u32, x_p: u32, d1: u32, d2: u32, flags: u32, scratch: u32) !void {
+    _ = flags;
+    // x_bytes = d1*d2*8 ; c_bytes = m*n*8   (products are commutative, so the
+    // transposed and non-transposed forms size the buffer the same way)
+    try b.lget(d1);
+    try b.lget(d2);
+    try b.b(OP_I64_MUL);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(scratch + 4);
+    try b.lget(m);
+    try b.lget(n);
+    try b.b(OP_I64_MUL);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(scratch + 5);
+
+    // Skip the comparison when either range is empty: an empty range cannot
+    // overlap anything. One `if` with no blocks needed.
+    try b.lget(scratch + 4);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    // else-arm does the check; invert so the check body is the else
+    try b.b(OP_ELSE);
+    try b.lget(scratch + 5);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_ELSE);
+    // overlap iff c_lo < x_hi and x_lo < c_hi, both unsigned
+    try b.lget(c_p);
+    try b.lget(x_p);
+    try b.lget(scratch + 4);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I64_LT_U);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(x_p);
+    try b.lget(c_p);
+    try b.lget(scratch + 5);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I64_LT_U);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.b(OP_END);
 }
 
 fn emitFBinOp(b: *Buf, vbase: u32, inst: IRInst, op: u8) !void {
