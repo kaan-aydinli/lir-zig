@@ -105,8 +105,6 @@ fn main() -> i64 {
     let w4 = mt4_work_new(T)
     let g4 = mt4_grad_new(T, MT4_DFF)
     let hprev = @malloc(T * MT4_D * 8) as *f64
-    let logits = @malloc(MT4_V * 8) as *f64
-    let drow = @malloc(MT4_V * 8) as *f64
     let dZ = @malloc((T + 2) * MT12_D * 8) as *f64
     let shadow = @malloc(64 * MT12_D_BIGRAM * 8) as *f64
     let tag = @malloc(64 * 8) as *i64
@@ -195,15 +193,14 @@ fn main() -> i64 {
         if i > 0 { ph[4] = ph[4] + ((@time_ns() as i64) - _t4) }
         var bits: f64 = 0.0
         let _t9 = @time_ns() as i64
-        t = 0
-        while t < T - 1 {
-            let head = mt4_w(p4, MT4_SL_HEAD)
-            let hrow = @ptr_add(w4.h2 as *u8, t * MT4_D * 8) as *f64
-            bits = bits + mt4_head_forward(head, hrow, logits, raw[t + 1], 1, drow)
-            let dhrow = @ptr_add(g4.dh2 as *u8, t * MT4_D * 8) as *f64
-            mt4_head_backward(p4, hrow, drow, 0, dhrow)
-            t = t + 1
-        }
+        // The whole cross-entropy head for head 0 in one fused native call:
+        // forward softmax cross-entropy plus both gradients, over the T-1 rows
+        // that have a target (target t is raw[t+1]).
+        let ce_head = mt4_w(p4, MT4_SL_HEAD)
+        let ce_dhead = mt4_g(p4, MT4_SL_HEAD)
+        let ce_tgt = @ptr_add(raw as *u8, 8) as *i64
+        let ce_meta = MT4_V | (MT4_D << 24) | (1 << 48)
+        bits = bits + @ce_head_f64(w4.h2, ce_head, ce_tgt, ce_dhead, g4.dh2, T - 1, ce_meta)
         if i > 0 { ph[9] = ph[9] + ((@time_ns() as i64) - _t9) }
         let _t5 = @time_ns() as i64
         mt4_backward_attn(p4, w4, g4)

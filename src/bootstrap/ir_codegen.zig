@@ -10465,10 +10465,15 @@ pub const IRCodegen = struct {
     /// returns immediately for a zero length, and traps for a negative one,
     /// which is the same verdict the kernel would reach.
     fn emitGemmSpanCheck(self: *IRCodegen, ptr_v: u16, d1_v: u16, d2_v: u16) void {
-        self.loadVregToReg(ptr_v, 7); // rdi = ptr
+        // Every register this routine touches must be one the allocator never
+        // hands to a vreg (rax, rcx, rdx, r11). rdi/rsi are in
+        // ALL_ALLOC_REGS: using them here overwrote a live argument vreg's
+        // home register, and the following `loadVregToReg` then saw the vreg
+        // already "in" the register and emitted no move, so the check ran on
+        // the previous argument's pointer instead.
         self.loadVregToReg(d1_v, 0);
-        self.loadVregToReg(d2_v, 1);
-        self.emitImulRegReg(0, 1);
+        self.loadVregToReg(d2_v, 11); // r11 = d2
+        self.emitImulRegReg(0, 11);
         // jo -> the wrapped product is not a length, so check the full address
         // range instead by trapping. A wrapped span is always a bug.
         const span_ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
@@ -10498,8 +10503,9 @@ pub const IRCodegen = struct {
         self.emit8(0xC1);
         self.emit8(0xE0);
         self.emit8(3); // shl rax, 3
-        self.movRegReg(6, 0); // rsi = len
-        self.emitCheckPtrLenRegs(7, 6);
+        self.movRegReg(1, 0); // rcx = len
+        self.loadVregToReg(ptr_v, 11); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
     }
 
     /// shr r64<reg>, imm8 (REX.W C1 /5 ib)
@@ -10538,7 +10544,11 @@ pub const IRCodegen = struct {
     const CeSpanMode = enum { n_times_d, n, d_times_v };
 
     fn emitCeHeadSpanCheck(self: *IRCodegen, args: []const u16, ptr_v: u16, mode: CeSpanMode) void {
-        self.loadVregToReg(ptr_v, 7); // rdi = ptr
+        // Scratch registers are r11 and rcx only: both are outside the
+        // allocator's pools, so writing them cannot clobber a live vreg home.
+        // (rdi/rsi are in ALL_ALLOC_REGS; using them here overwrote an
+        // argument vreg living in one of them, and the next loadVregToReg
+        // then saw the vreg "already in place" and emitted no move.)
         switch (mode) {
             .n_times_d => {
                 self.loadVregToReg(args[5], 0); // rax = n_pos
@@ -10571,8 +10581,9 @@ pub const IRCodegen = struct {
         self.emit8(0xC1);
         self.emit8(0xE0);
         self.emit8(3); // shl rax, 3
-        self.movRegReg(6, 0); // rsi = len
-        self.emitCheckPtrLenRegs(7, 6);
+        self.movRegReg(1, 0); // rcx = len
+        self.loadVregToReg(ptr_v, 11); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
     }
 
     /// Validate a @ce_head_f64 call's meta and prove every touched byte span
