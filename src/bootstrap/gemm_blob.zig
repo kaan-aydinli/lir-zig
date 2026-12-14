@@ -31,7 +31,7 @@
 pub const gemm_avx2_text = @embedFile("gemm_avx2_text.bin");
 pub const gemm_scalar_text = @embedFile("gemm_scalar_text.bin");
 
-pub const gemm_avx2_len: usize = 24075;
+pub const gemm_avx2_len: usize = 27915;
 pub const gemm_scalar_len: usize = 3183;
 
 comptime {

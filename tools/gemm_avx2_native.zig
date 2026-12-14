@@ -144,10 +144,144 @@ fn gemmAvx2(comptime MR: usize, a: [*]const f64, b: [*]const f64, c: [*]f64, m: 
     asm volatile ("vzeroupper" ::: "memory");
 }
 
+/// Goto-style blocked kernel: C is walked in MC x NC blocks whose K loop runs
+/// in KC chunks, with the block's C tile held in a stack buffer between
+/// chunks. For each (MC, NC, KC) block the A chunk (KC x MC doubles) and B
+/// chunk (KC x NC doubles) are 4 KiB each - they stay in L1 across the block's
+/// micro-tiles, so the strips are loaded once per block instead of once per
+/// micro-tile. Every output still accumulates p = 0, 1, ..., k-1 in order
+/// (the tile is loaded, updated by KC sequential FMAs and stored back), so the
+/// result is bit-identical to the unblocked loop.
+fn gemmBlocked(comptime MR: usize, a: [*]const f64, b: [*]const f64, c: [*]f64, m: usize, k: usize, n: usize, flags: u64) void {
+    const trans_a = (flags & FLAG_TRANS_A) != 0;
+    const trans_b = (flags & FLAG_TRANS_B) != 0;
+    const accum = (flags & FLAG_ACCUM) != 0;
+    const KC_BLK = 16;
+    const RB = 4;
+    const JB = 8;
+    const MC = RB * MR;
+    const NC = JB * NR;
+    const m_full = m - (m % MR);
+    const j_full = n - (n % NR);
+    // Fixed NC-stride tile: every block is a whole number of MR x NR tiles
+    // (m_full / j_full are multiples of MR / NR and MC / NC are too), so the
+    // load/store loops unroll into plain vector moves with no runtime-length
+    // copies (the blob is raw .text and cannot carry memcpy relocations).
+    var tile: [MC * NC]f64 = undefined;
+
+    var rblk: usize = 0;
+    while (rblk < m_full) : (rblk += MC) {
+        const mrows = @min(MC, m_full - rblk);
+        var jblk: usize = 0;
+        while (jblk < j_full) : (jblk += NC) {
+            const ncols = @min(NC, j_full - jblk);
+            var zr: usize = 0;
+            while (zr < mrows) : (zr += MR) {
+                var zc: usize = 0;
+                while (zc < ncols) : (zc += NR) {
+                    inline for (0..MR) |rr| {
+                        inline for (0..NR) |jj| tile[(zr + rr) * NC + zc + jj] = zeroF64();
+                    }
+                }
+            }
+
+            var p0: usize = 0;
+            while (p0 < k) : (p0 += KC_BLK) {
+                const p_end = @min(p0 + KC_BLK, k);
+                var r0: usize = 0;
+                while (r0 < mrows) : (r0 += MR) {
+                    var j0: usize = 0;
+                    while (j0 < ncols) : (j0 += NR) {
+                        var acc: [MR][NR]f64 = undefined;
+                        inline for (0..MR) |rr| {
+                            inline for (0..NR) |jj| {
+                                acc[rr][jj] = tile[(r0 + rr) * NC + j0 + jj];
+                            }
+                        }
+                        var p: usize = p0;
+                        while (p < p_end) : (p += 1) {
+                            var bv: [NR]f64 = undefined;
+                            inline for (0..NR) |jj| bv[jj] = bAt(b, p, jblk + j0 + jj, k, n, trans_b);
+                            inline for (0..MR) |rr| {
+                                const av = aAt(a, rblk + r0 + rr, p, m, k, trans_a);
+                                inline for (0..NR) |jj| {
+                                    acc[rr][jj] = @mulAdd(f64, av, bv[jj], acc[rr][jj]);
+                                }
+                            }
+                        }
+                        inline for (0..MR) |rr| {
+                            inline for (0..NR) |jj| {
+                                tile[(r0 + rr) * NC + j0 + jj] = acc[rr][jj];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Write the block back into C, one MR x NR tile at a time.
+            var r1: usize = 0;
+            while (r1 < mrows) : (r1 += MR) {
+                var j1: usize = 0;
+                while (j1 < ncols) : (j1 += NR) {
+                    inline for (0..MR) |rr| {
+                        inline for (0..NR) |jj| {
+                            const idx = (rblk + r1 + rr) * n + (jblk + j1 + jj);
+                            const tv = tile[(r1 + rr) * NC + j1 + jj];
+                            c[idx] = if (accum) tv + c[idx] else tv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Edges outside the full MR x NR micro-tile grid: right-edge columns and
+/// bottom-edge rows, scalar p = 0..k-1 accumulation.
+fn gemmEdges(comptime MR: usize, a: [*]const f64, b: [*]const f64, c: [*]f64, m: usize, k: usize, n: usize, flags: u64) void {
+    const trans_a = (flags & FLAG_TRANS_A) != 0;
+    const trans_b = (flags & FLAG_TRANS_B) != 0;
+    const accum = (flags & FLAG_ACCUM) != 0;
+    const m_full = m - (m % MR);
+    const j_full = n - (n % NR);
+    var jt: usize = j_full;
+    while (jt < n) : (jt += 1) {
+        var r0: usize = 0;
+        while (r0 < m_full) : (r0 += MR) {
+            var rr: usize = 0;
+            while (rr < MR) : (rr += 1) {
+                var s: f64 = zeroF64();
+                var p: usize = 0;
+                while (p < k) : (p += 1) {
+                    s = @mulAdd(f64, aAt(a, r0 + rr, p, m, k, trans_a), bAt(b, p, jt, k, n, trans_b), s);
+                }
+                const idx = (r0 + rr) * n + jt;
+                c[idx] = if (accum) s + c[idx] else s;
+            }
+        }
+    }
+    var rt: usize = m_full;
+    while (rt < m) : (rt += 1) {
+        var j: usize = 0;
+        while (j < n) : (j += 1) {
+            var s: f64 = zeroF64();
+            var p: usize = 0;
+            while (p < k) : (p += 1) {
+                s = @mulAdd(f64, aAt(a, rt, p, m, k, trans_a), bAt(b, p, j, k, n, trans_b), s);
+            }
+            const idx = rt * n + j;
+            c[idx] = if (accum) s + c[idx] else s;
+        }
+    }
+}
+
 fn gemmCompute(a: [*]const f64, b: [*]const f64, c: [*]f64, m: usize, k: usize, n: usize, flags: u64) void {
     if ((flags & FLAG_TRANS_A) != 0) {
-        gemmAvx2(8, a, b, c, m, k, n, flags);
+        gemmBlocked(8, a, b, c, m, k, n, flags);
+        gemmEdges(8, a, b, c, m, k, n, flags);
     } else {
-        gemmAvx2(4, a, b, c, m, k, n, flags);
+        gemmBlocked(4, a, b, c, m, k, n, flags);
+        gemmEdges(4, a, b, c, m, k, n, flags);
     }
+    asm volatile ("vzeroupper" ::: "memory");
 }
