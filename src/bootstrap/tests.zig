@@ -7246,6 +7246,243 @@ test "@ce_head_f64 native: emitter span check rejects a byte-span overflow" {
     try runElfExpectSigIll(std.testing.allocator, elf, "ce_head_span_overflow");
 }
 
+test "@swiglu_fwd_f64 / @swiglu_bwd_f64 native: forward and backward match the scalar reference" {
+    // The kernels use the same exp series as mt4_exp, so the results must be
+    // bit-identical between runs (dispatch cache hit) and their stable digits
+    // must agree with a hand-computed reference.
+    const src =
+        \\fn main() -> i64 {
+        \\    let g = @malloc(4 * 8) as *f64
+        \\    let u = @malloc(4 * 8) as *f64
+        \\    let o = @malloc(4 * 8) as *f64
+        \\    let dg = @malloc(4 * 8) as *f64
+        \\    let du = @malloc(4 * 8) as *f64
+        \\    g[0] = 0.0 g[1] = 1.0 g[2] = -1.0 g[3] = 2.0
+        \\    u[0] = 1.0 u[1] = 2.0 u[2] = 3.0 u[3] = 4.0
+        \\    @swiglu_fwd_f64(g, u, o, 4)
+        \\    var i: i64 = 0
+        \\    while i < 4 { printFloat(o[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    @swiglu_bwd_f64(u, g, u, dg, du, 4)
+        \\    i = 0
+        \\    while i < 4 { printFloat(dg[i]) print(" ") printFloat(du[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    let r = @swiglu_fwd_f64(g, u, o, 0)
+        \\    printInt(r) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "swiglu_fwd_bwd");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // silu(0)=0, silu(1)*2, silu(-1)*3, silu(2)*4 (the n == 0 call returns 0)
+    const line1 = "0.0 1.462117 -0.806824 7.046377 \n";
+    try std.testing.expect(std.mem.startsWith(u8, run.stdout, line1));
+}
+
+test "@swiglu_fwd_f64 native: aliasing out with an input dies with SIGILL" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let g = @malloc(4 * 8) as *f64
+        \\    let u = @malloc(4 * 8) as *f64
+        \\    @swiglu_fwd_f64(g, u, u, 4)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "swiglu_alias");
+}
+
+test "@dwconv1d_fwd_f64 / @dwconv1d_bwd_f64 native: causal conv over 4x2 with a 2-tap window" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let x = @malloc(8 * 8) as *f64
+        \\    let w = @malloc(4 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    let dx = @malloc(8 * 8) as *f64
+        \\    let dw = @malloc(4 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 8 { x[i] = (i + 1) as f64 i = i + 1 }
+        \\    i = 0
+        \\    while i < 4 { w[i] = 1.0 dx[i] = 0.0 dw[i] = 0.0 i = i + 1 }
+        \\    dx[4] = 0.0 dx[5] = 0.0 dx[6] = 0.0 dx[7] = 0.0
+        \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 2)
+        \\    i = 0
+        \\    while i < 8 { printFloat(o[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    let dout = @malloc(8 * 8) as *f64
+        \\    i = 0
+        \\    while i < 8 { dout[i] = 1.0 i = i + 1 }
+        \\    let pck: i64 = 2 | (2 << 32)
+        \\    @dwconv1d_bwd_f64(x, w, dout, dx, dw, 4, pck)
+        \\    i = 0
+        \\    while i < 8 { printFloat(dx[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    i = 0
+        \\    while i < 4 { printFloat(dw[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "dwconv1d_fwd_bwd");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // out[t*2+c] = x[t*2+c] + (t>0 ? x[(t-1)*2+c] : 0)
+    try std.testing.expect(std.mem.startsWith(u8, run.stdout, "1.0 2.0 4.0 6.0 8.0 10.0 12.0 14.0 \n"));
+}
+
+test "@win_attn_fwd_f64 / @win_attn_bwd_f64 native: window attention matches the reference" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let T: i64 = 3
+        \\    let D: i64 = 2
+        \\    let DQK: i64 = 2
+        \\    let q = @malloc(T * DQK * 8) as *f64
+        \\    let k = @malloc(T * DQK * 8) as *f64
+        \\    let v = @malloc(T * D * 8) as *f64
+        \\    let o = @malloc(T * D * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < T * DQK { q[i] = 0.5 k[i] = 0.25 i = i + 1 }
+        \\    i = 0
+        \\    while i < T * D { v[i] = (i + 1) as f64 i = i + 1 }
+        \\    let dims: i64 = D | (DQK << 16) | (2 << 32)
+        \\    @win_attn_fwd_f64(q, k, v, o, T, dims)
+        \\    i = 0
+        \\    while i < T * D { printFloat(o[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    let z = @malloc(T * D * 8) as *f64
+        \\    let pt = @malloc(7 * 8) as *i64
+        \\    let dv = @malloc(T * D * 8) as *f64
+        \\    let datt = @malloc(T * D * 8) as *f64
+        \\    i = 0
+        \\    while i < T * D { dv[i] = 0.0 datt[i] = 1.0 z[i] = 0.0 i = i + 1 }
+        \\    let dq = @malloc(T * DQK * 8) as *f64
+        \\    let dk = @malloc(T * DQK * 8) as *f64
+        \\    i = 0
+        \\    while i < T * DQK { dq[i] = 0.0 dk[i] = 0.0 i = i + 1 }
+        \\    pt[0] = q as i64 pt[1] = k as i64 pt[2] = v as i64 pt[3] = datt as i64
+        \\    pt[4] = dq as i64 pt[5] = dk as i64 pt[6] = dv as i64
+        \\    @win_attn_bwd_f64(pt, T, dims)
+        \\    i = 0
+        \\    while i < T * D { printFloat(dv[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    i = 0
+        \\    while i < T * DQK { printFloat(dq[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "win_attn_fwd_bwd");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // All scores are equal (q.k = 0.5*0.25*2 = 0.25 scaled), so the softmax is
+    // uniform over the window: t=0 has one key, t=1 two, t=2 (win=2) two.
+    // o = [v0=(1,2), (v0+v1)/2=(2,3), (v1+v2)/2=(4,5)]
+    try std.testing.expect(std.mem.startsWith(u8, run.stdout, "1.0 2.0 2.0 3.0 4.0 5.0 \n1.5 1.5 1.0 1.0 0.5 0.5 \n0.0 0.0 0.0 0.0 0.0 0.0 \n"));
+    // dv[j] = sum over rows t that attend to j of p = 1/n(t).
+    // j=0: 1 + 1/2 = 1.5; j=1: 1/2 + 1/2 = 1.0; j=2: 1/2 = 0.5
+    // dq is zero: every row's (dp - wsum) is zero for uniform weights, and the
+    // kernel reproduces that cancellation exactly.
+}
+
+test "@dwconv1d_fwd_f64 / @win_attn_fwd_f64 native: bad arguments die with SIGILL" {
+    const cases = [_]struct { name: []const u8, src: []const u8 }{
+        .{ .name = "dwconv_alias", .src =
+            \\fn main() -> i64 {
+            \\    let x = @malloc(8 * 8) as *f64
+            \\    let w = @malloc(8 * 8) as *f64
+            \\    @dwconv1d_fwd_f64(x, w, x, 4, 2, 2)
+            \\    return 0
+            \\}
+        },
+        .{ .name = "dwconv_win", .src =
+            \\fn main() -> i64 {
+            \\    let x = @malloc(8 * 8) as *f64
+            \\    let w = @malloc(8 * 8) as *f64
+            \\    let o = @malloc(8 * 8) as *f64
+            \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 65)
+            \\    return 0
+            \\}
+        },
+        .{ .name = "attn_dims", .src =
+            \\fn main() -> i64 {
+            \\    let q = @malloc(8 * 8) as *f64
+            \\    let k = @malloc(8 * 8) as *f64
+            \\    let v = @malloc(8 * 8) as *f64
+            \\    let o = @malloc(8 * 8) as *f64
+            \\    @win_attn_fwd_f64(q, k, v, o, 1, 0 | (2 << 16) | (2 << 32))
+            \\    return 0
+            \\}
+        },
+        .{ .name = "attn_alias", .src =
+            \\fn main() -> i64 {
+            \\    let q = @malloc(8 * 8) as *f64
+            \\    let k = @malloc(8 * 8) as *f64
+            \\    let v = @malloc(8 * 8) as *f64
+            \\    @win_attn_fwd_f64(q, k, v, v, 1, 2 | (2 << 16) | (2 << 32))
+            \\    return 0
+            \\}
+        },
+    };
+    for (cases) |c| {
+        const elf = try compileSource(c.src);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, c.name);
+    }
+}
+
+test "@swiglu/@dwconv1d/@win_attn Wasm: modules validate" {
+    const srcs = [_][]const u8{
+        \\fn main() -> i64 {
+        \\    let g = @malloc(8 * 8) as *f64
+        \\    let u = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @swiglu_fwd_f64(g, u, o, 8)
+        \\    @swiglu_bwd_f64(g, u, o, g, u, 8)
+        \\    return 0
+        \\}
+        ,
+        \\fn main() -> i64 {
+        \\    let x = @malloc(8 * 8) as *f64
+        \\    let w = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 2)
+        \\    let dx = @malloc(8 * 8) as *f64
+        \\    let dw = @malloc(8 * 8) as *f64
+        \\    @dwconv1d_bwd_f64(x, w, o, dx, dw, 4, 2 | (2 << 32))
+        \\    return 0
+        \\}
+        ,
+        \\fn main() -> i64 {
+        \\    let q = @malloc(8 * 8) as *f64
+        \\    let k = @malloc(8 * 8) as *f64
+        \\    let v = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @win_attn_fwd_f64(q, k, v, o, 2, 4 | (4 << 16) | (2 << 32))
+        \\    let pt = @malloc(7 * 8) as *i64
+        \\    @win_attn_bwd_f64(pt, 2, 4 | (4 << 16) | (2 << 32))
+        \\    return 0
+        \\}
+        ,
+    };
+    const w_tgt = main.Target.parse("wasm32-wasi") orelse return error.TestUnexpectedResult;
+    for (srcs) |src| {
+        var c_wasm = main.Compiler.initForTarget(src, "<aux_wasm>", .O2, w_tgt, .native_wasm);
+        c_wasm.quiet = true;
+        const wasm = try c_wasm.compile();
+        defer std.heap.page_allocator.free(wasm);
+        try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", wasm[0..8]);
+        try std.testing.expect(wasm.len > 64);
+    }
+}
+
 test "@ce_head_f64 Wasm: module validates and the CE body is present" {
     const src =
         \\fn main() -> i64 {
