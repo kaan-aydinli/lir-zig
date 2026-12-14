@@ -1,7 +1,9 @@
 # MT4 projection GEMM: measured bottleneck and a vectorized alternative
 
-Status: **step 1 implemented and measured; steps 2–3 designed with a measured
-cost model.** Every number below was
+Status: **implemented — native AVX2/FMA `@gemm_f64` blob with MR/NR
+specialization and MC×NC×KC blocking; the decoder's projections and gradients
+run on it.** §6 records the delivered numbers; §1–§5 are the original design
+and its cost model. Every number below was
 measured on the development host (Xeon @ 2.60 GHz, 2 cores, AVX2 + FMA
 available) with the commands named next to it. The vector kernels live in
 `/home/user/lir-zig/.scratch/model/avx2.c` as an **external cost model only**:
@@ -160,6 +162,65 @@ the backward pass, which is the same shape and is the next 30 % of the step.
   whole step before any doc number is updated.
 - **Portability gate:** the scalar path stays the default on every target
   without AVX2; `ai/run_tests.py` (native-only) must stay 95/95 on both.
+
+## 6. Delivered: native `@gemm_f64` (blob + integration)
+
+`tools/gemm_avx2_native.zig` compiles to a raw `.text` blob
+(`src/bootstrap/gemm_avx2_text.bin`, `gemm_cpu = x86_64_v3`, relocs = 0) with a
+portable `tools/gemm_scalar_native.zig` fallback; `@gemm_f64` dispatches on
+CPUID at first call. The decoder's 26 projection/gradient GEMMs and the bench
+both call it.
+
+Kernel shape, after each variant was measured:
+
+| variant | effect | kept |
+|---|---|---|
+| 4×4 micro-tile (`MR=4`, `NR=4`), scalar edges | baseline | yes (NN/NT) |
+| `MR=8` specialization for `TRANS_A` | TN 13.9 → ~14.5 GFLOP/s, NN drops to 10.1 with `MR=8` | yes, TN/TT only, comptime `MR` |
+| RB×JB tiling of the micro-tile loop | 93 → 119 ms on TN (worse) | abandoned |
+| Goto-style MC×NC×KC blocking, stack C tile | **dWo (k=2048 TN) 75 → 19 ms**, 2048×256×256 TN 13.9 → 22.5 GFLOP/s | yes |
+| `KC_BLK=32` vs 16 | no gain (20.3 vs 19.4 ms dWo) | 16 |
+
+The blocked kernel keeps the per-output `p = 0..k-1` FMA order (the C tile is
+loaded, advanced KC steps and stored back), so results are **bit-identical** to
+the unblocked loop: `bpb_last` stays 127.278219 everywhere and all 102
+`ai/run_tests.py` cases (plus 191 Zig unit tests) pass. The C tile uses a
+comptime NC stride because the blob is raw `.text` and cannot carry `memcpy`
+relocations (a runtime-stride tile emitted 12 PLT32 relocs and failed blob
+generation).
+
+### Measured on the development host (Xeon @ 2.60 GHz, 2 cores)
+
+`ai/bench/gemm_f64_bench.lir` (2048×256×256, best of 5):
+
+| flag | baseline blob (MR=4) | final blob |
+|---|---:|---:|
+| NN | 22.2 GFLOP/s | 28.8 GFLOP/s |
+| TN | 13.9 | 22.5 |
+| NT | 23.7 | 24.2 |
+| TT | 14.4 | 22.0 |
+
+The decoder's actual TN shapes are taller than wide (M=256/272, K=2048,
+N=256): solo `/tmp/gb3` dWo went 75–99 ms → **19–21 ms**.
+
+`ai/bench/metron_v4_pretrain_throughput.lir`, `ms_per_step` (T=2048, bpb
+127.278219 unchanged in every run):
+
+| build | ms/step |
+|---|---:|
+| scalar LIR GEMM (doc baseline) | 19 341 |
+| hoisted + rewired kernels (`cbdf414`) | 1 437–1 504 |
+| + MR=8 TN + RB×JB block | 850–950 |
+| **+ Goto blocking (final, `0d5c3e5`)** | **572–731** |
+
+Remaining phase split (µs/step, a 731 ms run): l4_fwd 94 138, l4_battn
+88 411, l4_bbody 155 877, l4_ce 112 857 (a mix of GEMMs and the per-position
+low-rank Medusa head loop; the last 10 % of steps use the full-matrix
+`@ce_head_f64` path), l12_step 52 704, l12_encode 8 577, l3_fwd 16 229,
+l12_bwd 3 461, l0 1 029. The step is now spread across several phases rather
+than one GEMM block; further gains need the low-rank head loop and the
+kernel-side attention/dwconv backward (dwconv_bwd ~19–24 ms solo), not more
+GEMM tiling.
 
 ## 5. Why not the other candidates
 
