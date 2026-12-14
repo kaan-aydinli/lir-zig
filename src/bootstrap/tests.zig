@@ -7035,13 +7035,13 @@ test "@ce_head_f64 native: forward and backward match the reference bit for bit"
         \\    tgt[0] = 3 tgt[1] = 7 tgt[2] = 11 tgt[3] = 0
         \\    let meta = V | (D << 24) | (1 << 48)
         \\    let bits = @ce_head_f64(h2, head, tgt, dhead, dh2, T, meta)
-        \\    printInt(@f64_to_bits(bits)) println("")
+        \\    printInt(@f64_to_bits(bits))
         \\    printFloat(dhead[0]) print(",") printFloat(dhead[1]) print(",")
         \\    printFloat(dhead[2]) print(",") printFloat(dhead[3]) println("")
         \\    printFloat(dh2[0]) print(",") printFloat(dh2[1]) print(",")
         \\    printFloat(dh2[2]) print(",") printFloat(dh2[3]) println("")
         \\    let fwd = @ce_head_f64(h2, head, tgt, dhead, dh2, T, V | (D << 24))
-        \\    printInt(@f64_to_bits(fwd)) println("")
+        \\    printInt(@f64_to_bits(fwd))
         \\    return 0
         \\}
     ;
@@ -7077,7 +7077,7 @@ test "@ce_head_f64 native: calling twice (dispatch cache hit) agrees with the fi
         \\    let meta = 3 | (4 << 24) | (1 << 48)
         \\    let a = @ce_head_f64(h2, head, tgt, dhead, dh2, 2, meta)
         \\    let b = @ce_head_f64(h2, head, tgt, dhead, dh2, 2, meta)
-        \\    printInt(@f64_to_bits(a) == @f64_to_bits(b)) println("")
+        \\    printInt(@f64_to_bits(a) == @f64_to_bits(b))
         \\    return 0
         \\}
     ;
@@ -7201,20 +7201,20 @@ test "@ce_head_f64 native: invalid meta, v, d, n_pos and aliasing die with SIGIL
 test "@ce_head_f64 native: out-of-range target yields p = 0 and zero bits; n_pos 0 yields +0.0" {
     const src =
         \\fn main() -> i64 {
-        \\    let h2 = @malloc(8) as *f64
-        \\    let head = @malloc(16) as *f64
+        \\    let h2 = @malloc(2 * 8) as *f64
+        \\    let head = @malloc(4 * 8) as *f64
         \\    let tgt = @malloc(8) as *i64
         \\    h2[0] = 1.0 h2[1] = 0.5
-        \\    head[0] = 0.25 head[1] = 0.75
+        \\    head[0] = 0.25 head[1] = 0.75 head[2] = 0.125 head[3] = 0.5
         \\    tgt[0] = 5
         \\    let meta = 2 | (2 << 24)
         \\    let r = @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
-        \\    printInt(@f64_to_bits(r)) println("")
+        \\    printInt(@f64_to_bits(r))
         \\    let z = @ce_head_f64(h2, head, tgt, h2, h2, 0, meta)
-        \\    printInt(@f64_to_bits(z)) println("")
+        \\    printInt(@f64_to_bits(z))
         \\    tgt[0] = 0 - 1
         \\    let r2 = @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
-        \\    printInt(@f64_to_bits(r2)) println("")
+        \\    printInt(@f64_to_bits(r2))
         \\    return 0
         \\}
     ;
@@ -7227,17 +7227,17 @@ test "@ce_head_f64 native: out-of-range target yields p = 0 and zero bits; n_pos
 }
 
 test "@ce_head_f64 native: emitter span check rejects a byte-span overflow" {
-    // head is d*v elements; d = v = 2^31 overflows the *8 shift to 0 before
-    // the fix. The emitter's shr-60 guard must trap before the kernel runs.
+    // h2 is n_pos*d elements; the 24-bit fields allow d = 2^20 and a caller can
+    // pass n_pos = 2^40, whose product 2^60 makes the `*8` byte span wrap to 0.
+    // The emitter's shr-60 guard must trap before the kernel runs.
     const src =
         \\fn main() -> i64 {
         \\    let h2 = @malloc(64) as *f64
         \\    let head = @malloc(64) as *f64
         \\    let tgt = @malloc(64) as *i64
-        \\    var meta: i64 = (1 << 24)
-        \\    meta = meta | (1 << 31)
-        \\    meta = meta | ((1 << 24) * (1 << 31))
-        \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
+        \\    var meta: i64 = 2
+        \\    meta = meta | ((1 << 20) << 24)
+        \\    @ce_head_f64(h2, head, tgt, h2, h2, 1 << 40, meta)
         \\    return 0
         \\}
     ;

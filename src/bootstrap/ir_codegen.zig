@@ -1059,6 +1059,7 @@ pub const IRCodegen = struct {
             // the caller-saved GPRs, the whole YMM/XMM file, and loads the
             // data-page pointer into r10 (ALL_ALLOC_REGS[0]).
             .gemm_f64,
+            .ce_head_f64,
             .call_map_new,
             .call_map_set,
             .call_map_get,
