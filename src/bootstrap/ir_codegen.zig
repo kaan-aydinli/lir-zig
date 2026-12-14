@@ -3247,8 +3247,22 @@ pub const IRCodegen = struct {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // VEX-encoded AVX2/FMA helpers (used by the @gemm_f64 runtime kernel)
+    // VEX-encoded AVX2/FMA helpers
     // ═══════════════════════════════════════════════════════════
+    //
+    // STATUS: nothing in this file calls these. They are not dead by accident
+    // and they are not the path @gemm_f64 takes: the kernel is a
+    // position-independent blob compiled from tools/gemm_native.zig (see
+    // gemm_blob.zig), because LLVM's register allocation for the 4x4 tile beat
+    // anything these could express and because a blob keeps the emitter's
+    // hot path free of AVX.
+    //
+    // They are kept because they are the only place in the repo that encodes a
+    // VEX prefix, and the three defects they encode the fixes for - VEX.W in
+    // the wrong byte, inverted R/X/B, doubly-inverted vvvv - are the kind that
+    // assemble into a *working wrong instruction*. Each one is pinned byte for
+    // byte against `as` output in src/bootstrap/tests.zig. Anyone adding AVX to
+    // the emitter should start here rather than retyping the prefixes.
     //
     // Every one of these is unit-tested byte for byte in tests.zig. The VEX
     // prefix is assembled from its three bytes rather than hand-typed as a

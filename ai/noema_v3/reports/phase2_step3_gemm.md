@@ -101,6 +101,16 @@ The `vbroadcastsd` / `vfmadd231pd` / `vmovupd` / `vxorpd` / `vzeroupper` /
 `cpuid` / `xgetbv` emitters are now pinned byte-for-byte by three tests in
 `src/bootstrap/tests.zig`, with the `as` reference bytes in the test.
 
+**These emitters are not on the shipping path, and the code says so.** The
+final kernel is a blob compiled from `tools/gemm_native.zig`, not a sequence of
+`emit8` calls; LLVM's register allocation for the `4x4` tile beat what the
+emitter could express, and keeping AVX out of the emitter keeps its hot path
+unchanged. The emitters stay because they are the only VEX encoder in the repo
+and they carry the three fixes above with byte-level tests; a future AVX
+addition to the emitter should start from them rather than retype the prefixes.
+This is stated here because a helper that is tested but never called is
+otherwise indistinguishable from one that is called.
+
 **4.2 A relocatable blob cannot contain a libc call.**
 The kernel is emitted as a position-independent `.text` blob, like
 `sha256_blob.zig`, so it is copied to an address chosen at link time. The first
