@@ -669,6 +669,376 @@ pub const VMState = struct {
         return @bitCast(total);
     }
 
+    /// sigmoid with the decoder's one-exp shape (mt4_sigmoid): |x| drives the
+    /// exp, x >= 0 selects 1/(1+e), x < 0 selects e/(1+e).
+    fn vmSigmoid(x: f64) f64 {
+        var ax = x;
+        if (x < 0.0) ax = 0.0 - x;
+        const e = vmExp(0.0 - ax);
+        const den = 1.0 + e;
+        if (x >= 0.0) return 1.0 / den;
+        return e / den;
+    }
+
+    fn vmSilu(x: f64) f64 {
+        return x * vmSigmoid(x);
+    }
+
+    fn checkElemSpan(ptr: u64, elems: usize) VMError!void {
+        if (elems > (std.math.maxInt(usize) >> 3)) return error.Trap;
+        const bytes = elems * 8;
+        if (bytes != 0 and ptr > std.math.maxInt(u64) - bytes) return error.Trap;
+    }
+
+    /// @swiglu_fwd_f64 reference: out[i] = silu(g[i]) * u[i].
+    fn swigluFwdF64(self: *VMState, g: u64, u: u64, out: u64, n_in: i64) VMError!u64 {
+        if (n_in < 0) return error.Trap;
+        const n: usize = @intCast(n_in);
+        try checkElemSpan(g, n);
+        try checkElemSpan(u, n);
+        try checkElemSpan(out, n);
+        if (n != 0) {
+            const bytes: u64 = @intCast(n * 8);
+            if (rangesOverlap(out, bytes, g, bytes)) return error.Trap;
+            if (rangesOverlap(out, bytes, u, bytes)) return error.Trap;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const gv = try self.loadF64(g, i);
+                const uv = try self.loadF64(u, i);
+                try self.storeF64(out, i, vmSilu(gv) * uv);
+            }
+        }
+        return 0;
+    }
+
+    /// @swiglu_bwd_f64 reference: dg = da*u*dsilu(g), du = da*silu(g).
+    fn swigluBwdF64(self: *VMState, da: u64, g: u64, u: u64, dg: u64, du: u64, n_in: i64) VMError!u64 {
+        if (n_in < 0) return error.Trap;
+        const n: usize = @intCast(n_in);
+        try checkElemSpan(da, n);
+        try checkElemSpan(g, n);
+        try checkElemSpan(u, n);
+        try checkElemSpan(dg, n);
+        try checkElemSpan(du, n);
+        if (n != 0) {
+            const bytes: u64 = @intCast(n * 8);
+            const ins = [_]u64{ da, g, u };
+            const outs = [_]u64{ dg, du };
+            for (outs, 0..) |o, oi| {
+                for (ins) |inp| {
+                    if (rangesOverlap(o, bytes, inp, bytes)) return error.Trap;
+                }
+                for (outs[oi + 1 ..]) |o2| {
+                    if (rangesOverlap(o, bytes, o2, bytes)) return error.Trap;
+                }
+            }
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const dd = try self.loadF64(da, i);
+                const ag = try self.loadF64(g, i);
+                const au = try self.loadF64(u, i);
+                const sg = vmSigmoid(ag);
+                try self.storeF64(dg, i, dd * au * (sg * (1.0 + ag * (1.0 - sg))));
+                try self.storeF64(du, i, dd * (ag * sg));
+            }
+        }
+        return 0;
+    }
+
+    const DwDims = struct { d: usize, win: usize };
+
+    fn dwDims(d_in: i64, win_in: i64) VMError!DwDims {
+        if (d_in <= 0 or win_in <= 0 or win_in > 64) return error.Trap;
+        if (d_in > 0xFFFFFF or win_in > 0xFFFFFF) return error.Trap;
+        return .{ .d = @intCast(d_in), .win = @intCast(win_in) };
+    }
+
+    /// @dwconv1d_fwd_f64 reference: causal depthwise conv, win taps per channel.
+    fn dwconv1dFwdF64(self: *VMState, x: u64, w: u64, out: u64, t_in: i64, d_in: i64, win_in: i64) VMError!u64 {
+        if (t_in < 0) return error.Trap;
+        const dm = try dwDims(d_in, win_in);
+        const t_len: usize = @intCast(t_in);
+        const d = dm.d;
+        const win = dm.win;
+        const x_elems = std.math.mul(usize, t_len, d) catch return error.Trap;
+        const w_elems = std.math.mul(usize, d, win) catch return error.Trap;
+        try checkElemSpan(x, x_elems);
+        try checkElemSpan(w, w_elems);
+        try checkElemSpan(out, x_elems);
+        if (x_elems != 0) {
+            const bytes: u64 = @intCast(x_elems * 8);
+            if (rangesOverlap(out, bytes, x, bytes)) return error.Trap;
+            const wbytes: u64 = @intCast(w_elems * 8);
+            if (rangesOverlap(out, bytes, w, wbytes)) return error.Trap;
+        }
+        var t: usize = 0;
+        while (t < t_len) : (t += 1) {
+            var c: usize = 0;
+            while (c < d) : (c += 1) {
+                var a: f64 = 0.0;
+                var j: usize = 0;
+                while (j < win) : (j += 1) {
+                    const back = @as(i64, @intCast(t)) - @as(i64, @intCast(win)) + 1 + @as(i64, @intCast(j));
+                    var v: f64 = 0.0;
+                    if (back >= 0) v = try self.loadF64(x, @as(usize, @intCast(back)) * d + c);
+                    a += v * try self.loadF64(w, c * win + j);
+                }
+                try self.storeF64(out, t * d + c, a);
+            }
+        }
+        return 0;
+    }
+
+    /// @dwconv1d_bwd_f64 reference. dw accumulates (it is not cleared); dx
+    /// accumulates too, matching the decoder's backward loop.
+    fn dwconv1dBwdF64(self: *VMState, x: u64, w: u64, dout: u64, dx: u64, dw: u64, t_in: i64, packed_in: u64) VMError!u64 {
+        if ((packed_in >> 48) != 0) return error.Trap;
+        if (t_in < 0) return error.Trap;
+        const dm = try dwDims(@intCast(packed_in & 0xFFFFFFFF), @intCast((packed_in >> 32) & 0xFFFF));
+        const t_len: usize = @intCast(t_in);
+        const d = dm.d;
+        const win = dm.win;
+        const x_elems = std.math.mul(usize, t_len, d) catch return error.Trap;
+        const w_elems = std.math.mul(usize, d, win) catch return error.Trap;
+        try checkElemSpan(x, x_elems);
+        try checkElemSpan(w, w_elems);
+        try checkElemSpan(dout, x_elems);
+        try checkElemSpan(dx, x_elems);
+        try checkElemSpan(dw, w_elems);
+        if (x_elems != 0) {
+            const xbytes: u64 = @intCast(x_elems * 8);
+            const wbytes: u64 = @intCast(w_elems * 8);
+            const ins = [_]u64{ x, w, dout };
+            const ins_bytes = [_]u64{ xbytes, wbytes, xbytes };
+            const outs = [_]u64{ dx, dw };
+            const outs_bytes = [_]u64{ xbytes, wbytes };
+            for (outs, 0..) |o, oi| {
+                for (ins, 0..) |inp, ii| {
+                    if (rangesOverlap(o, outs_bytes[oi], inp, ins_bytes[ii])) return error.Trap;
+                }
+                for (outs[oi + 1 ..], oi + 1..) |o2, oi2| {
+                    if (rangesOverlap(o, outs_bytes[oi], o2, outs_bytes[oi2])) return error.Trap;
+                }
+            }
+        }
+        var t: usize = 0;
+        while (t < t_len) : (t += 1) {
+            var c: usize = 0;
+            while (c < d) : (c += 1) {
+                const gc = try self.loadF64(dout, t * d + c);
+                var j: usize = 0;
+                while (j < win) : (j += 1) {
+                    const back = @as(i64, @intCast(t)) - @as(i64, @intCast(win)) + 1 + @as(i64, @intCast(j));
+                    var v: f64 = 0.0;
+                    if (back >= 0) v = try self.loadF64(x, @as(usize, @intCast(back)) * d + c);
+                    try self.storeF64(dw, c * win + j, (try self.loadF64(dw, c * win + j)) + v * gc);
+                    if (back >= 0) {
+                        const bi: usize = @intCast(back);
+                        const wv = try self.loadF64(w, c * win + j);
+                        try self.storeF64(dx, bi * d + c, (try self.loadF64(dx, bi * d + c)) + wv * gc);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    const AttnDims = struct { d: usize, dqk: usize, win: usize };
+
+    fn attnDims(dims: u64) VMError!AttnDims {
+        if ((dims >> 48) != 0) return error.Trap;
+        const d: usize = @intCast(dims & 0xFFFF);
+        const dqk: usize = @intCast((dims >> 16) & 0xFFFF);
+        const win: usize = @intCast((dims >> 32) & 0xFFFF);
+        if (d == 0 or dqk == 0 or win == 0 or win > 64) return error.Trap;
+        return .{ .d = d, .dqk = dqk, .win = win };
+    }
+
+    /// @win_attn_fwd_f64 reference: causal sliding-window single-head attention.
+    fn winAttnFwdF64(self: *VMState, q: u64, k: u64, v: u64, out: u64, t_in: i64, dims: u64) VMError!u64 {
+        const am = try attnDims(dims);
+        if (t_in < 0) return error.Trap;
+        const t_len: usize = @intCast(t_in);
+        const d = am.d;
+        const dqk = am.dqk;
+        const win = am.win;
+        const q_elems = std.math.mul(usize, t_len, dqk) catch return error.Trap;
+        const v_elems = std.math.mul(usize, t_len, d) catch return error.Trap;
+        try checkElemSpan(q, q_elems);
+        try checkElemSpan(k, q_elems);
+        try checkElemSpan(v, v_elems);
+        try checkElemSpan(out, v_elems);
+        if (v_elems != 0) {
+            const vbytes: u64 = @intCast(v_elems * 8);
+            const qbytes: u64 = @intCast(q_elems * 8);
+            if (rangesOverlap(out, vbytes, q, qbytes)) return error.Trap;
+            if (rangesOverlap(out, vbytes, k, qbytes)) return error.Trap;
+            if (rangesOverlap(out, vbytes, v, vbytes)) return error.Trap;
+        }
+        var score: [64]f64 = undefined;
+        var prob: [64]f64 = undefined;
+        const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(dqk)));
+        var t: usize = 0;
+        while (t < t_len) : (t += 1) {
+            const from: usize = if (t + 1 > win) t + 1 - win else 0;
+            const n = t - from + 1;
+            var mx: f64 = -1000000000.0;
+            var j: usize = from;
+            var c: usize = 0;
+            while (j <= t) : ({
+                j += 1;
+                c += 1;
+            }) {
+                var s: f64 = 0.0;
+                var iq: usize = 0;
+                while (iq < dqk) : (iq += 1) {
+                    s += (try self.loadF64(q, t * dqk + iq)) * (try self.loadF64(k, j * dqk + iq));
+                }
+                s = s * scale;
+                score[c] = s;
+                if (s > mx) mx = s;
+            }
+            var den: f64 = 0.0;
+            c = 0;
+            while (c < n) : (c += 1) {
+                const e = vmExp(score[c] - mx);
+                prob[c] = e;
+                den += e;
+            }
+            if (den <= 0.0) den = 1.0;
+            var d3: usize = 0;
+            while (d3 < d) : (d3 += 1) {
+                var a: f64 = 0.0;
+                c = 0;
+                while (c < n) : (c += 1) {
+                    a += (prob[c] / den) * (try self.loadF64(v, (from + c) * d + d3));
+                }
+                try self.storeF64(out, t * d + d3, a);
+            }
+        }
+        return 0;
+    }
+
+    /// @win_attn_bwd_f64 reference. ptrs is a [7]i64 array in memory:
+    /// q, k, v, datt, dq, dk, dv. dq/dk/dv accumulate (the decoder's gradients
+    /// are zeroed before the backward pass, not by this kernel).
+    fn winAttnBwdF64(self: *VMState, ptrs: u64, t_in: i64, dims: u64) VMError!u64 {
+        const am = try attnDims(dims);
+        if (t_in < 0) return error.Trap;
+        const t_len: usize = @intCast(t_in);
+        const d = am.d;
+        const dqk = am.dqk;
+        const win = am.win;
+        const q_elems = std.math.mul(usize, t_len, dqk) catch return error.Trap;
+        const v_elems = std.math.mul(usize, t_len, d) catch return error.Trap;
+        try checkElemSpan(ptrs, 7);
+        const q = try self.readU64(ptrs + 0);
+        const k = try self.readU64(ptrs + 8);
+        const v = try self.readU64(ptrs + 16);
+        const datt = try self.readU64(ptrs + 24);
+        const dq = try self.readU64(ptrs + 32);
+        const dk = try self.readU64(ptrs + 40);
+        const dv = try self.readU64(ptrs + 48);
+        try checkElemSpan(q, q_elems);
+        try checkElemSpan(k, q_elems);
+        try checkElemSpan(v, v_elems);
+        try checkElemSpan(datt, v_elems);
+        try checkElemSpan(dq, q_elems);
+        try checkElemSpan(dk, q_elems);
+        try checkElemSpan(dv, v_elems);
+        if (v_elems != 0) {
+            const qbytes: u64 = @intCast(q_elems * 8);
+            const vbytes: u64 = @intCast(v_elems * 8);
+            const ins = [_]u64{ q, k, v, datt };
+            const ins_bytes = [_]u64{ qbytes, qbytes, vbytes, vbytes };
+            const outs = [_]u64{ dq, dk, dv };
+            const outs_bytes = [_]u64{ qbytes, qbytes, vbytes };
+            for (outs, 0..) |o, oi| {
+                for (ins, 0..) |inp, ii| {
+                    if (rangesOverlap(o, outs_bytes[oi], inp, ins_bytes[ii])) return error.Trap;
+                }
+                for (outs[oi + 1 ..], oi + 1..) |o2, oi2| {
+                    if (rangesOverlap(o, outs_bytes[oi], o2, outs_bytes[oi2])) return error.Trap;
+                }
+            }
+        }
+        var score: [64]f64 = undefined;
+        var prob: [64]f64 = undefined;
+        var dp: [64]f64 = undefined;
+        const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(dqk)));
+        var t: usize = 0;
+        while (t < t_len) : (t += 1) {
+            const from: usize = if (t + 1 > win) t + 1 - win else 0;
+            const n = t - from + 1;
+            var mx: f64 = -1000000000.0;
+            var j: usize = from;
+            var c: usize = 0;
+            while (j <= t) : ({
+                j += 1;
+                c += 1;
+            }) {
+                var s: f64 = 0.0;
+                var iq: usize = 0;
+                while (iq < dqk) : (iq += 1) {
+                    s += (try self.loadF64(q, t * dqk + iq)) * (try self.loadF64(k, j * dqk + iq));
+                }
+                s = s * scale;
+                score[c] = s;
+                if (s > mx) mx = s;
+            }
+            var den: f64 = 0.0;
+            c = 0;
+            while (c < n) : (c += 1) {
+                const e = vmExp(score[c] - mx);
+                prob[c] = e;
+                den += e;
+            }
+            if (den <= 0.0) den = 1.0;
+            // dv[j] += p_j * datt[t]
+            c = 0;
+            j = from;
+            while (c < n) : ({
+                c += 1;
+                j += 1;
+            }) {
+                const pr = prob[c] / den;
+                var d4: usize = 0;
+                while (d4 < d) : (d4 += 1) {
+                    const cur = try self.loadF64(dv, j * d + d4);
+                    try self.storeF64(dv, j * d + d4, cur + pr * (try self.loadF64(datt, t * d + d4)));
+                }
+            }
+            // dp[c] = datt[t] . v[j], wsum = sum_c (prob[c]/den) * dp[c]
+            var wsum: f64 = 0.0;
+            c = 0;
+            while (c < n) : (c += 1) {
+                var acc: f64 = 0.0;
+                var d5: usize = 0;
+                const jj = from + c;
+                while (d5 < d) : (d5 += 1) {
+                    acc += (try self.loadF64(datt, t * d + d5)) * (try self.loadF64(v, jj * d + d5));
+                }
+                dp[c] = acc;
+                wsum += (prob[c] / den) * acc;
+            }
+            // ds = p * (dp - wsum); dq[t] += ds*scale*k[j]; dk[j] += ds*scale*q[t]
+            c = 0;
+            while (c < n) : (c += 1) {
+                const ds = (prob[c] / den) * (dp[c] - wsum);
+                const jj = from + c;
+                var ik: usize = 0;
+                while (ik < dqk) : (ik += 1) {
+                    const kq = ds * scale;
+                    const curq = try self.loadF64(dq, t * dqk + ik);
+                    try self.storeF64(dq, t * dqk + ik, curq + kq * (try self.loadF64(k, jj * dqk + ik)));
+                    const curk = try self.loadF64(dk, jj * dqk + ik);
+                    try self.storeF64(dk, jj * dqk + ik, curk + kq * (try self.loadF64(q, t * dqk + ik)));
+                }
+            }
+        }
+        return 0;
+    }
+
     fn rangesOverlap(x: u64, x_len: usize, y: u64, y_len: usize) bool {
         const x_hi = x +% @as(u64, @intCast(x_len));
         const y_hi = y +% @as(u64, @intCast(y_len));
@@ -918,6 +1288,50 @@ pub const VMState = struct {
                         vregs[inst.args[4]],
                         @bitCast(vregs[inst.args[5]]),
                         vregs[inst.args[6]],
+                    ),
+                    .swiglu_fwd_f64 => vregs[inst.dest] = try self.swigluFwdF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        @bitCast(vregs[inst.args[3]]),
+                    ),
+                    .swiglu_bwd_f64 => vregs[inst.dest] = try self.swigluBwdF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        vregs[inst.args[3]],
+                        vregs[inst.args[4]],
+                        @bitCast(vregs[inst.args[5]]),
+                    ),
+                    .dwconv1d_fwd_f64 => vregs[inst.dest] = try self.dwconv1dFwdF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        @bitCast(vregs[inst.args[3]]),
+                        @bitCast(vregs[inst.args[4]]),
+                        @bitCast(vregs[inst.args[5]]),
+                    ),
+                    .dwconv1d_bwd_f64 => vregs[inst.dest] = try self.dwconv1dBwdF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        vregs[inst.args[3]],
+                        vregs[inst.args[4]],
+                        @bitCast(vregs[inst.args[5]]),
+                        vregs[inst.args[6]],
+                    ),
+                    .win_attn_fwd_f64 => vregs[inst.dest] = try self.winAttnFwdF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        vregs[inst.args[3]],
+                        @bitCast(vregs[inst.args[4]]),
+                        vregs[inst.args[5]],
+                    ),
+                    .win_attn_bwd_f64 => vregs[inst.dest] = try self.winAttnBwdF64(
+                        vregs[inst.args[0]],
+                        @bitCast(vregs[inst.args[1]]),
+                        vregs[inst.args[2]],
                     ),
                     .alloca => {
                         const base_slot_addr = frame_base_vaddr + (if (inst.slot > 0) @as(u64, inst.slot) - 1 else 0) * 8;

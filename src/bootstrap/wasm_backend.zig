@@ -767,7 +767,11 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
     // row buffers are malloc'd, everything else is a local).
     const ce_scratch_base: u32 = gemm_scratch_base + n_gemm_scratch;
     const n_ce_scratch: u32 = 32;
-    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch + n_ce_scratch;
+    // The @swiglu_* / @dwconv1d_* / @win_attn_* reference kernels reuse the
+    // same sized scratch window (a 40-local union of the three shapes).
+    const aux_scratch_base: u32 = ce_scratch_base + n_ce_scratch;
+    const n_aux_scratch: u32 = 40;
+    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch + n_ce_scratch + n_aux_scratch;
 
     const i32_base: u32 = pcount + total_extra_i64;
     const l_pc: u32 = i32_base + 0;
@@ -1631,6 +1635,12 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                 // emit `unreachable` and the module would trap on load.
                 .gemm_f64 => try emitGemmF64(&b, vreg_base, inst, gemm_scratch_base),
                 .ce_head_f64 => try emitCeHeadF64(&b, vreg_base, inst, ce_scratch_base),
+                .swiglu_fwd_f64 => try emitSwigluFwdF64(&b, vreg_base, inst, aux_scratch_base),
+                .swiglu_bwd_f64 => try emitSwigluBwdF64(&b, vreg_base, inst, aux_scratch_base),
+                .dwconv1d_fwd_f64 => try emitDwconv1dFwdF64(&b, vreg_base, inst, aux_scratch_base),
+                .dwconv1d_bwd_f64 => try emitDwconv1dBwdF64(&b, vreg_base, inst, aux_scratch_base),
+                .win_attn_fwd_f64 => try emitWinAttnFwdF64(&b, vreg_base, inst, aux_scratch_base),
+                .win_attn_bwd_f64 => try emitWinAttnBwdF64(&b, vreg_base, inst, aux_scratch_base),
                 else => try b.b(OP_UNREACHABLE),
             }
         }
@@ -2209,6 +2219,1421 @@ fn emitWasmCeLog2(b: *Buf, xin: u32, xout: u32, e0: u32, e1: u32, e2: u32, e3: u
     try b.b(OP_F64_CONVERT_I64_S);
     try b.b(OP_F64_ADD);
     try wf64StoreLocal(b, xout);
+}
+
+// ── @swiglu_* / @dwconv1d_* / @win_attn_* for Wasm ─────────────────────────
+//
+// The reference arithmetic the VM and C backends run, with the same validation
+// and the same traps. The native kernels check every touched span against the
+// region table; here the same call goes through the Wasm runtime's
+// chk_ptr_n(p, bytes) helper, which traps when the span is not inside a live
+// region.
+
+/// `[addr_l + off]` f64-bits into `out_bits` (addr_l is a byte address).
+inline fn wf64LoadOff(b: *Buf, addr_l: u32, off: u32, out_bits: u32) !void {
+    try b.lget(addr_l);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, off);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.lset(out_bits);
+}
+
+/// Store f64-bits local `val` at `addr_l + off`.
+inline fn wf64StoreOff(b: *Buf, addr_l: u32, off: u32, val_bits: u32) !void {
+    try b.lget(addr_l);
+    try b.b(OP_I32_WRAP_I64);
+    try wf64(b, val_bits);
+    try b.memop(OP_F64_STORE, 3, off);
+}
+
+/// addr = base + idx*8 into `dst`.
+inline fn waddr8(b: *Buf, base: u32, idx: u32, dst: u32) !void {
+    try b.lget(base);
+    try b.lget(idx);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.lset(dst);
+}
+
+/// Trap when the i64 `l` is negative.
+inline fn wtrapNeg(b: *Buf, l: u32) !void {
+    try b.lget(l);
+    try b.i64c(0);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+}
+
+/// Trap when i64 `l` is zero.
+inline fn wtrapZero(b: *Buf, l: u32) !void {
+    try b.lget(l);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+}
+
+/// Trap when i64 `l` is negative or zero.
+inline fn wtrapLeZero(b: *Buf, l: u32) !void {
+    try b.lget(l);
+    try b.i64c(0);
+    try b.b(OP_I64_LE_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+}
+
+/// Trap when i64 `l` is above `lim` (unsigned compare, so negative traps too).
+inline fn wtrapGtU(b: *Buf, l: u32, lim: i64) !void {
+    try b.lget(l);
+    try b.i64c(lim);
+    try b.b(OP_I64_GT_U);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+}
+
+/// elems = a * b, trapping on 64-bit wrap; result into `dst`.
+inline fn wmulChecked(b: *Buf, a: u32, b_l: u32, dst: u32, tmp: u32) !void {
+    // tmp = a; if b != 0 and (a*b)/b != a -> trap. Signed multiply wraps in
+    // Wasm; use the unsigned divide check on the non-negative operands.
+    try b.lget(a);
+    try b.lget(b_l);
+    try b.b(OP_I64_MUL);
+    try b.lset(dst);
+    try b.lget(b_l);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_ELSE);
+    try b.lget(dst);
+    try b.lget(b_l);
+    try b.b(OP_I64_DIV_U);
+    try b.lget(a);
+    try b.b(OP_I64_NE);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    _ = tmp;
+}
+
+/// Span-check the buffer at i64 local `p` holding `elems` f64 elements:
+/// rejects elems >= 2^60 (which also rejects negatives via shr) and asks the
+/// runtime to verify the byte span. `len_tmp` and `tmp` are scratch.
+inline fn wspanElems(b: *Buf, p: u32, elems: u32, len_tmp: u32, tmp: u32) !void {
+    try b.lget(elems);
+    try b.i64c(60);
+    try b.b(OP_I64_SHR_U);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+    try b.lget(elems);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(len_tmp);
+    try b.lget(p);
+    try b.lget(len_tmp);
+    try b.call(RT_CHK_PTR_N);
+    _ = tmp;
+}
+
+/// Trap when [a, a+alen) and [b, b+blen) overlap.
+inline fn woverlap(b: *Buf, a: u32, alen: u32, b_p: u32, blen: u32) !void {
+    try b.lget(alen);
+    try b.b(OP_I64_EQZ);
+    try b.lget(blen);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_I32_OR);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_ELSE);
+    try b.lget(a);
+    try b.lget(b_p);
+    try b.lget(blen);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I64_LT_U);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(b_p);
+    try b.lget(a);
+    try b.lget(alen);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I64_LT_U);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.b(OP_END);
+}
+
+/// sigmoid(x) in local bits: x -> dst. Uses e0..e4, plus tin/te (base of the
+/// 7-local exp window is passed as `ex`; the window must be distinct from x,
+/// dst and e0..e4).
+inline fn wsigmoid(b: *Buf, x: u32, dst: u32, e0: u32, e1: u32, e2: u32, e3: u32, e4: u32, ex: u32) !void {
+    // ax = |x| -> e0
+    try wf64(b, x);
+    try b.b(OP_F64_ABS);
+    try wf64StoreLocal(b, e0);
+    // neg = -ax -> e1
+    try wf64(b, e0);
+    try b.b(OP_F64_NEG);
+    try wf64StoreLocal(b, e1);
+    // e = exp(neg) -> e2 (exp window ex+0..ex+4)
+    try emitWasmCeExp(b, e1, e2, ex, ex + 1, ex + 2, ex + 3, ex + 4);
+    // den = 1 + e -> e3
+    try b.f64Const(1.0);
+    try wf64(b, e2);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, e3);
+    // x >= 0 ? 1/den : e/den
+    try wf64(b, x);
+    try b.f64Const(0.0);
+    try b.b(OP_F64_GE);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.f64Const(1.0);
+    try wf64(b, e3);
+    try b.b(OP_F64_DIV);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.b(OP_ELSE);
+    try wf64(b, e2);
+    try wf64(b, e3);
+    try b.b(OP_F64_DIV);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.b(OP_END);
+    try b.lset(dst);
+    _ = e4;
+}
+
+fn emitSwigluFwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const g_p = vbase + inst.args[0];
+    const u_p = vbase + inst.args[1];
+    const o_p = vbase + inst.args[2];
+    const l_n = vbase + inst.args[3];
+    const l_i = sc + 0;
+    const l_len = sc + 1;
+    const l_t = sc + 2;
+    // sigmoid window: e0..e4 = sc+3..7, exp window = sc+8..12
+    const e0 = sc + 3;
+    const e1 = sc + 4;
+    const e2 = sc + 5;
+    const e3 = sc + 6;
+    const e4 = sc + 7;
+    const ex = sc + 8;
+
+    try wtrapNeg(b, l_n);
+    try wspanElems(b, g_p, l_n, l_len, l_t);
+    try wspanElems(b, u_p, l_n, l_len, l_t);
+    try wspanElems(b, o_p, l_n, l_len, l_t);
+    // bytes = n * 8 (n < 2^60 after the span checks)
+    try b.lget(l_n);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_len);
+    try woverlap(b, o_p, l_len, g_p, l_len);
+    try woverlap(b, o_p, l_len, u_p, l_len);
+
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_n);
+    try waddr8(b, g_p, l_i, l_t);
+    try wf64LoadOff(b, l_t, 0, l_t);
+    try wsigmoid(b, l_t, e4, e0, e1, e2, e3, e4, ex);
+    try waddr8(b, u_p, l_i, e0);
+    try wf64LoadOff(b, e0, 0, e0);
+    // out = silu(g)*u = (g*sig)*u
+    try waddr8(b, g_p, l_i, e1);
+    try wf64LoadOff(b, e1, 0, e1);
+    try wf64(b, e1);
+    try wf64(b, e4);
+    try b.b(OP_F64_MUL);
+    try wf64(b, e0);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e2);
+    try waddr8(b, o_p, l_i, e3);
+    try wf64StoreOff(b, e3, 0, e2);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+}
+
+fn emitSwigluBwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const da_p = vbase + inst.args[0];
+    const g_p = vbase + inst.args[1];
+    const u_p = vbase + inst.args[2];
+    const dg_p = vbase + inst.args[3];
+    const du_p = vbase + inst.args[4];
+    const l_n = vbase + inst.args[5];
+    const l_i = sc + 0;
+    const l_len = sc + 1;
+    const l_t = sc + 2;
+    const e0 = sc + 3;
+    const e1 = sc + 4;
+    const e2 = sc + 5;
+    const e3 = sc + 6;
+    const e4 = sc + 7;
+    const ex = sc + 8;
+    const l_sg = sc + 13;
+    const l_dd = sc + 14;
+    const l_ag = sc + 15;
+    const l_au = sc + 16;
+    const l_one_m_sg = sc + 17;
+
+    try wtrapNeg(b, l_n);
+    try wspanElems(b, da_p, l_n, l_len, l_t);
+    try wspanElems(b, g_p, l_n, l_len, l_t);
+    try wspanElems(b, u_p, l_n, l_len, l_t);
+    try wspanElems(b, dg_p, l_n, l_len, l_t);
+    try wspanElems(b, du_p, l_n, l_len, l_t);
+    try b.lget(l_n);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_len);
+    try woverlap(b, dg_p, l_len, da_p, l_len);
+    try woverlap(b, dg_p, l_len, g_p, l_len);
+    try woverlap(b, dg_p, l_len, u_p, l_len);
+    try woverlap(b, du_p, l_len, da_p, l_len);
+    try woverlap(b, du_p, l_len, g_p, l_len);
+    try woverlap(b, du_p, l_len, u_p, l_len);
+    try woverlap(b, dg_p, l_len, du_p, l_len);
+
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_n);
+    try waddr8(b, da_p, l_i, l_t);
+    try wf64LoadOff(b, l_t, 0, l_dd);
+    try waddr8(b, g_p, l_i, l_t);
+    try wf64LoadOff(b, l_t, 0, l_ag);
+    try waddr8(b, u_p, l_i, l_t);
+    try wf64LoadOff(b, l_t, 0, l_au);
+    try wsigmoid(b, l_ag, l_sg, e0, e1, e2, e3, e4, ex);
+    // dg = da * u * (sg * (1 + g * (1 - sg)))
+    // one_m_sg = 1 - sg -> e0
+    try b.f64Const(1.0);
+    try wf64(b, l_sg);
+    try b.b(OP_F64_SUB);
+    try wf64StoreLocal(b, e0);
+    // e1 = g * (1-sg) + 1
+    try wf64(b, l_ag);
+    try wf64(b, e0);
+    try b.b(OP_F64_MUL);
+    try b.f64Const(1.0);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, e1);
+    // e2 = sg * e1
+    try wf64(b, l_sg);
+    try wf64(b, e1);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e2);
+    // e3 = da * u
+    try wf64(b, l_dd);
+    try wf64(b, l_au);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e3);
+    // e4 = e3 * e2  -> dg
+    try wf64(b, e3);
+    try wf64(b, e2);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e4);
+    try waddr8(b, dg_p, l_i, l_t);
+    try wf64StoreOff(b, l_t, 0, e4);
+    // du = da * (g * sg): e2 = g*sg ; e3 = dd * e2
+    try wf64(b, l_ag);
+    try wf64(b, l_sg);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e2);
+    try wf64(b, l_dd);
+    try wf64(b, e2);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e3);
+    try waddr8(b, du_p, l_i, l_t);
+    try wf64StoreOff(b, l_t, 0, e3);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+    _ = l_one_m_sg;
+}
+
+fn emitDwconv1dFwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const x_p = vbase + inst.args[0];
+    const w_p = vbase + inst.args[1];
+    const o_p = vbase + inst.args[2];
+    const l_tlen = vbase + inst.args[3];
+    const l_d = vbase + inst.args[4];
+    const l_win = vbase + inst.args[5];
+    const l_t = sc + 0;
+    const l_c = sc + 1;
+    const l_j = sc + 2;
+    const l_back = sc + 3;
+    const l_xe = sc + 4;
+    const l_we = sc + 5;
+    const l_len = sc + 6;
+    const l_acc = sc + 7;
+    const l_v = sc + 8;
+    const l_a = sc + 9;
+    const l_b = sc + 10;
+
+    try wtrapNeg(b, l_tlen);
+    try wtrapLeZero(b, l_d);
+    try wtrapLeZero(b, l_win);
+    try wtrapGtU(b, l_win, 64);
+    try wmulChecked(b, l_tlen, l_d, l_xe, l_a);
+    try wmulChecked(b, l_d, l_win, l_we, l_a);
+    try wspanElems(b, x_p, l_xe, l_len, l_a);
+    try wspanElems(b, w_p, l_we, l_len, l_a);
+    try wspanElems(b, o_p, l_xe, l_len, l_a);
+    try b.lget(l_xe);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_len);
+    try b.lget(l_we);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_b);
+    try woverlap(b, o_p, l_len, x_p, l_len);
+    try woverlap(b, o_p, l_len, w_p, l_b);
+
+    try b.i64c(0);
+    try b.lset(l_t);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_t, l_tlen);
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_d);
+    // acc = 0
+    try b.i64c(0); // +0.0 bits
+    try b.lset(l_acc);
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_win);
+    // back = t - win + 1 + j
+    try b.lget(l_t);
+    try b.lget(l_win);
+    try b.b(OP_I64_SUB);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_back);
+    // v = 0.0; if back >= 0: v = x[back*d + c]
+    try b.i64c(0);
+    try b.lset(l_v);
+    try b.lget(l_back);
+    try b.i64c(0);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(l_back);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_a);
+    try waddr8(b, x_p, l_a, l_a);
+    try wf64LoadOff(b, l_a, 0, l_v);
+    try b.b(OP_END);
+    // w idx = c*win + j
+    try b.lget(l_c);
+    try b.lget(l_win);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_a);
+    try waddr8(b, w_p, l_a, l_a);
+    try wf64LoadOff(b, l_a, 0, l_a);
+    try wf64(b, l_v);
+    try wf64(b, l_a);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_acc);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_acc);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    // out[t*d + c] = acc
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_a);
+    try waddr8(b, o_p, l_a, l_a);
+    try wf64StoreOff(b, l_a, 0, l_acc);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_t, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+}
+
+fn emitDwconv1dBwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const x_p = vbase + inst.args[0];
+    const w_p = vbase + inst.args[1];
+    const dout_p = vbase + inst.args[2];
+    const dx_p = vbase + inst.args[3];
+    const dw_p = vbase + inst.args[4];
+    const l_tlen = vbase + inst.args[5];
+    const l_pack = vbase + inst.args[6];
+    const l_t = sc + 0;
+    const l_c = sc + 1;
+    const l_j = sc + 2;
+    const l_back = sc + 3;
+    const l_xe = sc + 4;
+    const l_we = sc + 5;
+    const l_len = sc + 6;
+    const l_d = sc + 7;
+    const l_win = sc + 8;
+    const l_a = sc + 9;
+    const l_b = sc + 10;
+    const l_gc = sc + 11;
+    const l_v = sc + 12;
+    const l_dw = sc + 13;
+    const l_dx = sc + 14;
+    const l_wv = sc + 15;
+    const l_wi = sc + 16;
+
+    // packed >> 48 != 0 -> trap
+    try b.lget(l_pack);
+    try b.i64c(48);
+    try b.b(OP_I64_SHR_U);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+    try wtrapNeg(b, l_tlen);
+    // d = packed & 0xFFFFFFFF ; win = (packed >> 32) & 0xFFFF
+    try b.lget(l_pack);
+    try b.i64c(0xFFFFFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_d);
+    try b.lget(l_pack);
+    try b.i64c(32);
+    try b.b(OP_I64_SHR_U);
+    try b.i64c(0xFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_win);
+    try wtrapLeZero(b, l_d);
+    try wtrapLeZero(b, l_win);
+    try wtrapGtU(b, l_win, 64);
+    try wmulChecked(b, l_tlen, l_d, l_xe, l_a);
+    try wmulChecked(b, l_d, l_win, l_we, l_a);
+    try wspanElems(b, x_p, l_xe, l_len, l_a);
+    try wspanElems(b, w_p, l_we, l_len, l_a);
+    try wspanElems(b, dout_p, l_xe, l_len, l_a);
+    try wspanElems(b, dx_p, l_xe, l_len, l_a);
+    try wspanElems(b, dw_p, l_we, l_len, l_a);
+    try b.lget(l_xe);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_len); // xb
+    // l_b holds wb for the overlap checks; computed once and kept.
+    try b.lget(l_we);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_b); // wb
+    try woverlap(b, dx_p, l_len, x_p, l_len);
+    try woverlap(b, dx_p, l_len, w_p, l_b);
+    try woverlap(b, dx_p, l_len, dout_p, l_len);
+    try woverlap(b, dx_p, l_len, dw_p, l_b);
+    try woverlap(b, dw_p, l_b, x_p, l_len);
+    try woverlap(b, dw_p, l_b, w_p, l_b);
+    try woverlap(b, dw_p, l_b, dout_p, l_len);
+
+    try b.i64c(0);
+    try b.lset(l_t);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_t, l_tlen);
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_d);
+    // gc = dout[t*d + c]
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_a);
+    try waddr8(b, dout_p, l_a, l_a);
+    try wf64LoadOff(b, l_a, 0, l_gc);
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_win);
+    try b.lget(l_t);
+    try b.lget(l_win);
+    try b.b(OP_I64_SUB);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_back);
+    try b.i64c(0);
+    try b.lset(l_v);
+    try b.lget(l_back);
+    try b.i64c(0);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(l_back);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_a);
+    try waddr8(b, x_p, l_a, l_a);
+    try wf64LoadOff(b, l_a, 0, l_v);
+    try b.b(OP_END);
+    // wi = c*win + j
+    try b.lget(l_c);
+    try b.lget(l_win);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_wi);
+    try waddr8(b, w_p, l_wi, l_a);
+    try wf64LoadOff(b, l_a, 0, l_wv); // w[wi]
+    // dw[wi] += v * gc
+    try waddr8(b, dw_p, l_wi, l_a);
+    try wf64LoadOff(b, l_a, 0, l_dw);
+    try wf64(b, l_v);
+    try wf64(b, l_gc);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_dw);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_dw);
+    try wf64StoreOff(b, l_a, 0, l_dw);
+    // if back >= 0: dx[back*d + c] += w[wi] * gc
+    try b.lget(l_back);
+    try b.i64c(0);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(l_back);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_a);
+    try waddr8(b, dx_p, l_a, l_a);
+    try wf64LoadOff(b, l_a, 0, l_dx);
+    try wf64(b, l_wv);
+    try wf64(b, l_gc);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_dx);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_dx);
+    try wf64StoreOff(b, l_a, 0, l_dx);
+    try b.b(OP_END);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_t, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+}
+
+/// Parse dims = d | (dqk << 16) | (win << 32) into locals d, dqk, win
+/// (traps on bits above 47 or any zero dimension or win > 64).
+inline fn wattnParseDims(b: *Buf, dims: u32, l_d: u32, l_dqk: u32, l_win: u32) !void {
+    try b.lget(dims);
+    try b.i64c(48);
+    try b.b(OP_I64_SHR_U);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+    try b.lget(dims);
+    try b.i64c(0xFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_d);
+    try b.lget(dims);
+    try b.i64c(16);
+    try b.b(OP_I64_SHR_U);
+    try b.i64c(0xFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_dqk);
+    try b.lget(dims);
+    try b.i64c(32);
+    try b.b(OP_I64_SHR_U);
+    try b.i64c(0xFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_win);
+    try wtrapZero(b, l_d);
+    try wtrapZero(b, l_dqk);
+    try wtrapZero(b, l_win);
+    try wtrapGtU(b, l_win, 64);
+}
+
+/// Softmax of one query row: computes scores/probs into the Wasm-heap scratch
+/// buffers `l_score` and `l_prob` (each 64 f64 = 512 bytes), given q row base
+/// `qp`, k base `kp`, from/t (n = t-from+1), dqk, win. `scale` in local
+/// `l_scale`. Uses e0..e4 + ex + tmps.
+inline fn wattnSoftmax(
+    b: *Buf,
+    qp: u32,
+    kp: u32,
+    l_from: u32,
+    l_n: u32,
+    l_dqk: u32,
+    l_scale: u32,
+    l_score: u32,
+    l_prob: u32,
+    l_c: u32,
+    l_i: u32,
+    l_j: u32,
+    l_acc: u32,
+    l_addr: u32,
+    l_e0: u32,
+    l_e1: u32,
+    l_e2: u32,
+    l_e3: u32,
+    l_e4: u32,
+    l_ex: u32,
+    l_mx: u32,
+    l_den: u32,
+) !void {
+    // mx = -1e9
+    try b.i64c(@bitCast(@as(u64, 0xC1CDCD6500000000)));
+    try b.lset(l_mx);
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_n);
+    // jj = from + c -> l_j
+    try b.lget(l_from);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_j);
+    // acc = 0 ; i loop
+    try b.i64c(0);
+    try b.lset(l_acc);
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_dqk);
+    try waddr8(b, qp, l_i, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try b.lget(l_j);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, kp, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e1);
+    try wf64(b, l_e0);
+    try wf64(b, l_e1);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_acc);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_acc);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    // s = acc * scale -> l_e0
+    try wf64(b, l_acc);
+    try wf64(b, l_scale);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, l_e0);
+    // score[c] = s
+    try waddr8(b, l_score, l_c, l_addr);
+    try wf64StoreOff(b, l_addr, 0, l_e0);
+    // if s > mx: mx = s
+    try wf64(b, l_e0);
+    try wf64(b, l_mx);
+    try b.b(OP_F64_GT);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(l_e0);
+    try b.lset(l_mx);
+    try b.b(OP_END);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    // den = 0
+    try b.i64c(0);
+    try b.lset(l_den);
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_n);
+    try waddr8(b, l_score, l_c, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    // e = exp(score[c] - mx) -> l_e1
+    try wf64(b, l_e0);
+    try wf64(b, l_mx);
+    try b.b(OP_F64_SUB);
+    try wf64StoreLocal(b, l_e0);
+    try emitWasmCeExp(b, l_e0, l_e1, l_ex, l_ex + 1, l_ex + 2, l_ex + 3, l_ex + 4);
+    try waddr8(b, l_prob, l_c, l_addr);
+    try wf64StoreOff(b, l_addr, 0, l_e1);
+    try wf64(b, l_e1);
+    try wf64(b, l_den);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_den);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    // if den <= 0: den = 1
+    try wf64(b, l_den);
+    try b.f64Const(0.0);
+    try b.b(OP_F64_LE);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.i64c(@bitCast(@as(u64, 0x3FF0000000000000)));
+    try b.lset(l_den);
+    try b.b(OP_END);
+    _ = l_e2;
+    _ = l_e3;
+    _ = l_e4;
+}
+
+/// 1/sqrt(dqk) into `dst` (bits).
+inline fn wattnScale(b: *Buf, l_dqk: u32, dst: u32) !void {
+    try b.i64c(@bitCast(@as(u64, 0x3FF0000000000000)));
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.lget(l_dqk);
+    try b.b(OP_F64_CONVERT_I64_S);
+    try b.b(OP_F64_SQRT);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, dst);
+}
+
+fn emitWinAttnFwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const q_p = vbase + inst.args[0];
+    const k_p = vbase + inst.args[1];
+    const v_p = vbase + inst.args[2];
+    const o_p = vbase + inst.args[3];
+    const l_tlen = vbase + inst.args[4];
+    const l_dims = vbase + inst.args[5];
+    // scratch: 0..7 loop/tmps, 8..12 e0..e4, 13..17 ex, 18..37 row/frame locals
+    const l_t = sc + 0;
+    const l_from = sc + 1;
+    const l_n = sc + 2;
+    const l_c = sc + 3;
+    const l_i = sc + 4;
+    const l_j = sc + 5;
+    const l_acc = sc + 6;
+    const l_addr = sc + 7;
+    const l_e0 = sc + 8;
+    const l_e1 = sc + 9;
+    const l_e2 = sc + 10;
+    const l_e3 = sc + 11;
+    const l_e4 = sc + 12;
+    const l_ex = sc + 13;
+    const l_mx = sc + 18;
+    const l_den = sc + 19;
+    const l_d = sc + 20;
+    const l_dqk = sc + 21;
+    const l_win = sc + 22;
+    const l_scale = sc + 23;
+    const l_score = sc + 24;
+    const l_prob = sc + 25;
+    const l_qe = sc + 26;
+    const l_ve = sc + 27;
+    const l_len = sc + 28;
+    const l_d3 = sc + 29;
+    const l_qp = sc + 30;
+
+    try wtrapNeg(b, l_tlen);
+    try wattnParseDims(b, l_dims, l_d, l_dqk, l_win);
+    try wmulChecked(b, l_tlen, l_dqk, l_qe, l_e0);
+    try wmulChecked(b, l_tlen, l_d, l_ve, l_e0);
+    try wspanElems(b, q_p, l_qe, l_len, l_e0);
+    try wspanElems(b, k_p, l_qe, l_len, l_e0);
+    try wspanElems(b, v_p, l_ve, l_len, l_e0);
+    try wspanElems(b, o_p, l_ve, l_len, l_e0);
+    try b.lget(l_qe);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_len); // qb
+    try b.lget(l_ve);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_e0); // vb
+    try woverlap(b, o_p, l_e0, q_p, l_len);
+    try woverlap(b, o_p, l_e0, k_p, l_len);
+    try woverlap(b, o_p, l_e0, v_p, l_e0);
+
+    try wattnScale(b, l_dqk, l_scale);
+    // malloc score(64*8), prob(64*8)
+    try b.i64c(512);
+    try b.call(RT_MALLOC);
+    try b.lset(l_score);
+    try b.i64c(512);
+    try b.call(RT_MALLOC);
+    try b.lset(l_prob);
+
+    try b.i64c(0);
+    try b.lset(l_t);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_t, l_tlen);
+    // from = t+1 > win ? t+1-win : 0
+    try b.lget(l_t);
+    try b.lget(l_win);
+    try b.b(OP_I64_SUB);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_from);
+    try b.lget(l_from);
+    try b.i64c(0);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.i64c(0);
+    try b.lset(l_from);
+    try b.b(OP_END);
+    // n = t - from + 1
+    try b.lget(l_t);
+    try b.lget(l_from);
+    try b.b(OP_I64_SUB);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_n);
+    // qp = q + t*dqk*8
+    try b.lget(l_t);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lset(l_i);
+    try waddr8(b, q_p, l_i, l_qp);
+    try wattnSoftmax(b, l_qp, k_p, l_from, l_n, l_dqk, l_scale, l_score, l_prob, l_c, l_i, l_j, l_acc, l_addr, l_e0, l_e1, l_e2, l_e3, l_e4, l_ex, l_mx, l_den);
+    // for d3 in 0..d: acc = sum_c (prob[c]/den) * v[(from+c)*d + d3]
+    try b.i64c(0);
+    try b.lset(l_d3);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_d3, l_d);
+    try b.i64c(0);
+    try b.lset(l_acc);
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_n);
+    try waddr8(b, l_prob, l_c, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try wf64(b, l_e0);
+    try wf64(b, l_den);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, l_e0);
+    try b.lget(l_from);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_d3);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, v_p, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e1);
+    try wf64(b, l_e0);
+    try wf64(b, l_e1);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_acc);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_acc);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_d3);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, o_p, l_addr, l_addr);
+    try wf64StoreOff(b, l_addr, 0, l_acc);
+    try waddImm(b, l_d3, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_t, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+}
+
+fn emitWinAttnBwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const l_ptrs = vbase + inst.args[0];
+    const l_tlen = vbase + inst.args[1];
+    const l_dims = vbase + inst.args[2];
+    const l_t = sc + 0;
+    const l_from = sc + 1;
+    const l_n = sc + 2;
+    const l_c = sc + 3;
+    const l_i = sc + 4;
+    const l_j = sc + 5;
+    const l_acc = sc + 6;
+    const l_addr = sc + 7;
+    const l_e0 = sc + 8;
+    const l_e1 = sc + 9;
+    const l_e2 = sc + 10;
+    const l_e3 = sc + 11;
+    const l_e4 = sc + 12;
+    const l_ex = sc + 13;
+    const l_mx = sc + 18;
+    const l_den = sc + 19;
+    const l_d = sc + 20;
+    const l_dqk = sc + 21;
+    const l_win = sc + 22;
+    const l_scale = sc + 23;
+    const l_score = sc + 24;
+    const l_prob = sc + 25;
+    const l_qe = sc + 26;
+    const l_ve = sc + 27;
+    const l_len = sc + 28;
+    const l_q = sc + 29;
+    const l_k = sc + 30;
+    const l_v = sc + 31;
+    const l_datt = sc + 32;
+    const l_dq = sc + 33;
+    const l_dk = sc + 34;
+    const l_dv = sc + 35;
+    const l_dp = sc + 36; // malloc'd 512-byte dp buffer
+    const l_wsum = sc + 37;
+    const l_qp = sc + 38;
+    const l_ds = sc + 39;
+
+    try wtrapNeg(b, l_tlen);
+    try wattnParseDims(b, l_dims, l_d, l_dqk, l_win);
+    // ptrs array itself must be live: 7 elements
+    try wspanElems(b, l_ptrs, 7, l_len, l_e0);
+    // load the 7 pointers from the array
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 0);
+    try b.lset(l_q);
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 8);
+    try b.lset(l_k);
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 16);
+    try b.lset(l_v);
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 24);
+    try b.lset(l_datt);
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 32);
+    try b.lset(l_dq);
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 40);
+    try b.lset(l_dk);
+    try b.lget(l_ptrs);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 48);
+    try b.lset(l_dv);
+    try wmulChecked(b, l_tlen, l_dqk, l_qe, l_e0);
+    try wmulChecked(b, l_tlen, l_d, l_ve, l_e0);
+    try wspanElems(b, l_q, l_qe, l_len, l_e0);
+    try wspanElems(b, l_k, l_qe, l_len, l_e0);
+    try wspanElems(b, l_v, l_ve, l_len, l_e0);
+    try wspanElems(b, l_datt, l_ve, l_len, l_e0);
+    try wspanElems(b, l_dq, l_qe, l_len, l_e0);
+    try wspanElems(b, l_dk, l_qe, l_len, l_e0);
+    try wspanElems(b, l_dv, l_ve, l_len, l_e0);
+    try b.lget(l_qe);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_len); // qb
+    try b.lget(l_ve);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.lset(l_e0); // vb
+    try woverlap(b, l_dq, l_len, l_q, l_len);
+    try woverlap(b, l_dq, l_len, l_k, l_len);
+    try woverlap(b, l_dq, l_len, l_v, l_e0);
+    try woverlap(b, l_dq, l_len, l_datt, l_e0);
+    try woverlap(b, l_dq, l_len, l_dk, l_len);
+    try woverlap(b, l_dq, l_len, l_dv, l_e0);
+    try woverlap(b, l_dk, l_len, l_q, l_len);
+    try woverlap(b, l_dk, l_len, l_k, l_len);
+    try woverlap(b, l_dk, l_len, l_v, l_e0);
+    try woverlap(b, l_dk, l_len, l_datt, l_e0);
+    try woverlap(b, l_dk, l_len, l_dv, l_e0);
+    try woverlap(b, l_dv, l_e0, l_q, l_len);
+    try woverlap(b, l_dv, l_e0, l_k, l_len);
+    try woverlap(b, l_dv, l_e0, l_v, l_e0);
+    try woverlap(b, l_dv, l_e0, l_datt, l_e0);
+
+    try wattnScale(b, l_dqk, l_scale);
+    try b.i64c(512);
+    try b.call(RT_MALLOC);
+    try b.lset(l_score);
+    try b.i64c(512);
+    try b.call(RT_MALLOC);
+    try b.lset(l_prob);
+    try b.i64c(512);
+    try b.call(RT_MALLOC);
+    try b.lset(l_dp);
+
+    try b.i64c(0);
+    try b.lset(l_t);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_t, l_tlen);
+    try b.lget(l_t);
+    try b.lget(l_win);
+    try b.b(OP_I64_SUB);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_from);
+    try b.lget(l_from);
+    try b.i64c(0);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.i64c(0);
+    try b.lset(l_from);
+    try b.b(OP_END);
+    try b.lget(l_t);
+    try b.lget(l_from);
+    try b.b(OP_I64_SUB);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_n);
+    try b.lget(l_t);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lset(l_i);
+    try waddr8(b, l_q, l_i, l_qp);
+    try wattnSoftmax(b, l_qp, l_k, l_from, l_n, l_dqk, l_scale, l_score, l_prob, l_c, l_i, l_j, l_acc, l_addr, l_e0, l_e1, l_e2, l_e3, l_e4, l_ex, l_mx, l_den);
+
+    // dv[from+c] += (prob[c]/den) * datt[t]
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_n);
+    try waddr8(b, l_prob, l_c, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try wf64(b, l_e0);
+    try wf64(b, l_den);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, l_e0);
+    try b.lget(l_from);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_j);
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_d);
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_datt, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e1);
+    try wf64(b, l_e0);
+    try wf64(b, l_e1);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, l_e2);
+    try b.lget(l_j);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_dv, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e3);
+    try wf64(b, l_e3);
+    try wf64(b, l_e2);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_e3);
+    try wf64StoreOff(b, l_addr, 0, l_e3);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // dp[c] = datt[t] . v[from+c] ; wsum = sum (p/den)*dp
+    try b.i64c(0);
+    try b.lset(l_wsum);
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_n);
+    try b.i64c(0);
+    try b.lset(l_acc);
+    try b.lget(l_from);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_j);
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_d);
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_datt, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try b.lget(l_j);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_v, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e1);
+    try wf64(b, l_e0);
+    try wf64(b, l_e1);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_acc);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_acc);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddr8(b, l_dp, l_c, l_addr);
+    try wf64StoreOff(b, l_addr, 0, l_acc);
+    try waddr8(b, l_prob, l_c, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try wf64(b, l_e0);
+    try wf64(b, l_den);
+    try b.b(OP_F64_DIV);
+    try wf64(b, l_acc);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_wsum);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_wsum);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // ds = (p/den)*(dp - wsum); dq[t] += ds*scale*k[j]; dk[j] += ds*scale*q[t]
+    try b.i64c(0);
+    try b.lset(l_c);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_c, l_n);
+    try waddr8(b, l_prob, l_c, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try wf64(b, l_e0);
+    try wf64(b, l_den);
+    try b.b(OP_F64_DIV);
+    try waddr8(b, l_dp, l_c, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e1);
+    try wf64(b, l_e1);
+    try wf64(b, l_wsum);
+    try b.b(OP_F64_SUB);
+    try b.b(OP_F64_MUL);
+    try wf64(b, l_scale);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, l_ds);
+    try b.lget(l_from);
+    try b.lget(l_c);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_j);
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_dqk);
+    // dq[t*dqk+i] += ds * k[j*dqk+i]
+    try b.lget(l_j);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_k, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try wf64(b, l_ds);
+    try wf64(b, l_e0);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, l_e1);
+    try b.lget(l_t);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_dq, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e2);
+    try wf64(b, l_e2);
+    try wf64(b, l_e1);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_e2);
+    try wf64StoreOff(b, l_addr, 0, l_e2);
+    // dk[j*dqk+i] += ds * q[t*dqk+i]
+    try b.lget(l_t);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_q, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e0);
+    try wf64(b, l_ds);
+    try wf64(b, l_e0);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, l_e1);
+    try b.lget(l_j);
+    try b.lget(l_dqk);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try waddr8(b, l_dk, l_addr, l_addr);
+    try wf64LoadOff(b, l_addr, 0, l_e2);
+    try wf64(b, l_e2);
+    try wf64(b, l_e1);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_e2);
+    try wf64StoreOff(b, l_addr, 0, l_e2);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_c, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try waddImm(b, l_t, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.i64c(0);
+    try b.lset(vbase + inst.dest);
 }
 
 fn emitCeHeadF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {

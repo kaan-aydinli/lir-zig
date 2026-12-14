@@ -49,6 +49,9 @@ const ir_mod = @import("ir.zig");
 const sha256_blob = @import("sha256_blob.zig");
 const gemm_blob = @import("gemm_blob.zig");
 const ce_head_blob = @import("ce_head_blob.zig");
+const swiglu_blob = @import("swiglu_blob.zig");
+const dwconv1d_blob = @import("dwconv1d_blob.zig");
+const win_attn_blob = @import("win_attn_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -154,6 +157,12 @@ const TargetKind = enum(u8) {
     unregister_region_fn,
     gemm_f64_fn,
     ce_head_f64_fn,
+    swiglu_fwd_fn,
+    swiglu_bwd_fn,
+    dwconv1d_fwd_fn,
+    dwconv1d_bwd_fn,
+    win_attn_fwd_fn,
+    win_attn_bwd_fn,
     split_fn,
     array_new_fn,
     array_push_fn,
@@ -293,6 +302,18 @@ pub const IRCodegen = struct {
     uses_gemm_f64: bool = false,
     ce_head_f64_offset: u32 = 0,
     uses_ce_head_f64: bool = false,
+    swiglu_fwd_offset: u32 = 0,
+    uses_swiglu_fwd: bool = false,
+    swiglu_bwd_offset: u32 = 0,
+    uses_swiglu_bwd: bool = false,
+    dwconv1d_fwd_offset: u32 = 0,
+    uses_dwconv1d_fwd: bool = false,
+    dwconv1d_bwd_offset: u32 = 0,
+    uses_dwconv1d_bwd: bool = false,
+    win_attn_fwd_offset: u32 = 0,
+    uses_win_attn_fwd: bool = false,
+    win_attn_bwd_offset: u32 = 0,
+    uses_win_attn_bwd: bool = false,
     chk_cfi_offset: u32 = 0,
     cfi_table_rodata_off: u32 = 0,
     cfi_targets: [ir_mod.MAX_FNS]u32 = .{0} ** ir_mod.MAX_FNS,
@@ -583,6 +604,18 @@ pub const IRCodegen = struct {
         self.uses_gemm_f64 = false;
         self.ce_head_f64_offset = 0;
         self.uses_ce_head_f64 = false;
+        self.swiglu_fwd_offset = 0;
+        self.uses_swiglu_fwd = false;
+        self.swiglu_bwd_offset = 0;
+        self.uses_swiglu_bwd = false;
+        self.dwconv1d_fwd_offset = 0;
+        self.uses_dwconv1d_fwd = false;
+        self.dwconv1d_bwd_offset = 0;
+        self.uses_dwconv1d_bwd = false;
+        self.win_attn_fwd_offset = 0;
+        self.uses_win_attn_fwd = false;
+        self.win_attn_bwd_offset = 0;
+        self.uses_win_attn_bwd = false;
         self.register_region_offset = 0;
         self.unregister_region_offset = 0;
         self.chk_cfi_offset = 0;
@@ -1060,6 +1093,12 @@ pub const IRCodegen = struct {
             // data-page pointer into r10 (ALL_ALLOC_REGS[0]).
             .gemm_f64,
             .ce_head_f64,
+            .swiglu_fwd_f64,
+            .swiglu_bwd_f64,
+            .dwconv1d_fwd_f64,
+            .dwconv1d_bwd_f64,
+            .win_attn_fwd_f64,
+            .win_attn_bwd_f64,
             .call_map_new,
             .call_map_set,
             .call_map_get,
@@ -4647,6 +4686,12 @@ pub const IRCodegen = struct {
                     if (scan_b.insts[scan_ii].op == .ce_head_f64) {
                         self.uses_ce_head_f64 = true;
                     }
+                    if (scan_b.insts[scan_ii].op == .swiglu_fwd_f64) self.uses_swiglu_fwd = true;
+                    if (scan_b.insts[scan_ii].op == .swiglu_bwd_f64) self.uses_swiglu_bwd = true;
+                    if (scan_b.insts[scan_ii].op == .dwconv1d_fwd_f64) self.uses_dwconv1d_fwd = true;
+                    if (scan_b.insts[scan_ii].op == .dwconv1d_bwd_f64) self.uses_dwconv1d_bwd = true;
+                    if (scan_b.insts[scan_ii].op == .win_attn_fwd_f64) self.uses_win_attn_fwd = true;
+                    if (scan_b.insts[scan_ii].op == .win_attn_bwd_f64) self.uses_win_attn_bwd = true;
                 }
                 if (self.uses_popcount) break;
             }
@@ -4683,6 +4728,12 @@ pub const IRCodegen = struct {
         self.emitAssertFailRoutine();
         if (self.uses_gemm_f64) self.emitGemmBlobRoutine();
         if (self.uses_ce_head_f64) self.emitCeHeadBlobRoutine();
+        if (self.uses_swiglu_fwd) self.emitSwigluFwdBlobRoutine();
+        if (self.uses_swiglu_bwd) self.emitSwigluBwdBlobRoutine();
+        if (self.uses_dwconv1d_fwd) self.emitDwconv1dFwdBlobRoutine();
+        if (self.uses_dwconv1d_bwd) self.emitDwconv1dBwdBlobRoutine();
+        if (self.uses_win_attn_fwd) self.emitWinAttnFwdBlobRoutine();
+        if (self.uses_win_attn_bwd) self.emitWinAttnBwdBlobRoutine();
         self.reserveCfiTable();
         self.emitCfiRoutine();
 
@@ -9616,6 +9667,51 @@ pub const IRCodegen = struct {
                 self.emit8(0xC0); // movq rax, xmm0
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
+            // @swiglu_fwd_f64 / @swiglu_bwd_f64 / @dwconv1d_* / @win_attn_*:
+            // the same shape as @ce_head_f64 - validate and span-check every
+            // touched buffer here, then call the dispatched kernel blob. All six
+            // return i64 0 (the observable effect is the written outputs and the
+            // trap on an invalid call), so there is no return value to move.
+            .swiglu_fwd_f64 => {
+                self.emitSwigluFwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 4);
+                self.emitCallReloc(.swiglu_fwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .swiglu_bwd_f64 => {
+                self.emitSwigluBwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.swiglu_bwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .dwconv1d_fwd_f64 => {
+                self.emitDwconv1dFwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.dwconv1d_fwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .dwconv1d_bwd_f64 => {
+                self.emitDwconv1dBwdValidation(&inst.args);
+                self.subRspImm(8);
+                self.loadVregToReg(inst.args[6], 0);
+                self.pushReg(0);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.dwconv1d_bwd_fn, 0);
+                self.addRspImm(16);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .win_attn_fwd_f64 => {
+                self.emitWinAttnFwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.win_attn_fwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .win_attn_bwd_f64 => {
+                self.emitWinAttnBwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 3);
+                self.emitCallReloc(.win_attn_bwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
             .register_region, .unregister_region => {
                 self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
                 self.emitCallReloc(if (inst.op == .register_region) .register_region_fn else .unregister_region_fn, 0);
@@ -10584,6 +10680,270 @@ pub const IRCodegen = struct {
         self.movRegReg(1, 0); // rcx = len
         self.loadVregToReg(ptr_v, 11); // r11 = ptr
         self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    // ── @swiglu_* / @dwconv1d_* / @win_attn_* span checks ──────────────
+    //
+    // Scratch registers are rax, rcx, rdx and r11 only: all four are outside
+    // the allocator's pools, so none of this can clobber a live vreg home.
+    // Intermediate scalars live on the stack across __lir_chk_ptr_n calls and
+    // are reloaded for every check.
+
+    /// Span-check the pointer held in `ptr_v` for `rax` elements. Traps when
+    /// the count is >= 2^60 (which also rejects any negative count, since
+    /// `shr 60` of a negative value is non-zero) and when `* 8` would wrap.
+    /// Then calls __lir_chk_ptr_n on the full byte span.
+    fn emitAuxSpanRax(self: *IRCodegen, ptr_v: u16) void {
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 60);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5); // jnz -> trap
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3); // shl rax, 3
+        self.movRegReg(1, 0); // rcx = len
+        self.loadVregToReg(ptr_v, 11); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    /// Span-check `ptr_v` for `[rsp+disp_a] * [rsp+disp_b]` elements.
+    fn emitAuxSpanMulStack(self: *IRCodegen, ptr_v: u16, disp_a: i32, disp_b: i32) void {
+        self.emitMemLoadDisp(0, 4, disp_a);
+        self.emitMemLoadDisp(11, 4, disp_b);
+        self.emitImulRegReg(0, 11);
+        const ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2 (wrapped product)
+        self.relocs[ok].target_id = self.code_len;
+        self.emitAuxSpanRax(ptr_v);
+    }
+
+    /// Span-check `ptr_v` for `[rsp+disp]` elements.
+    fn emitAuxSpanStack(self: *IRCodegen, ptr_v: u16, disp: i32) void {
+        self.emitMemLoadDisp(0, 4, disp);
+        self.emitAuxSpanRax(ptr_v);
+    }
+
+    /// Span-check the pointer stored at `[rsp+ptr_disp]` for
+    /// `[rsp+disp_a] * [rsp+disp_b]` elements.
+    fn emitAuxSpanMemPtrMulStack(self: *IRCodegen, ptr_disp: i32, disp_a: i32, disp_b: i32) void {
+        self.emitMemLoadDisp(0, 4, disp_a);
+        self.emitMemLoadDisp(11, 4, disp_b);
+        self.emitImulRegReg(0, 11);
+        const ok = self.emitJccReloc(0x1, .code_offset, 0, 0);
+        self.emit8(0x0F);
+        self.emit8(0x0B);
+        self.relocs[ok].target_id = self.code_len;
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 60);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5);
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3);
+        self.movRegReg(1, 0); // rcx = len
+        self.emitMemLoadDisp(11, 4, ptr_disp); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    /// `vreg` must be >= 0 (signed). Loads it into rax, traps when negative,
+    /// and leaves the value in rax for the caller to push.
+    fn emitAuxLoadNonNeg(self: *IRCodegen, v: u16) void {
+        self.loadVregToReg(v, 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0x8); // js -> trap
+    }
+
+    fn emitSwigluFwdValidation(self: *IRCodegen, args: []const u16) void {
+        // n < 0 traps; n == 0 passes the span checks (zero length) and the
+        // kernel returns immediately.
+        self.emitAuxLoadNonNeg(args[3]);
+        self.pushReg(0);
+        self.emitAuxSpanStack(args[0], 0); // g
+        self.emitAuxSpanStack(args[1], 0); // u
+        self.emitAuxSpanStack(args[2], 0); // out
+        self.addRspImm(8);
+    }
+
+    fn emitSwigluBwdValidation(self: *IRCodegen, args: []const u16) void {
+        self.emitAuxLoadNonNeg(args[5]);
+        self.pushReg(0);
+        self.emitAuxSpanStack(args[0], 0); // da
+        self.emitAuxSpanStack(args[1], 0); // g
+        self.emitAuxSpanStack(args[2], 0); // u
+        self.emitAuxSpanStack(args[3], 0); // dg
+        self.emitAuxSpanStack(args[4], 0); // du
+        self.addRspImm(8);
+    }
+
+    fn emitDwconv1dFwdValidation(self: *IRCodegen, args: []const u16) void {
+        // t_len >= 0, 0 < d <= 0xFFFFFF, 0 < win <= 64.
+        self.emitAuxLoadNonNeg(args[3]);
+        self.pushReg(0); // [rsp+16] = t_len later
+        self.loadVregToReg(args[4], 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0xE); // jle -> trap (d <= 0)
+        self.emitCmpRegImm32(0, 0xFFFFFF);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(0); // [rsp+8] = d
+        self.loadVregToReg(args[5], 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0xE); // jle -> trap (win <= 0)
+        self.emitCmpRegImm32(0, 64);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(0); // [rsp+0] = win
+        // Stack: [rsp]=win, [rsp+8]=d, [rsp+16]=t_len.
+        self.emitAuxSpanMulStack(args[0], 16, 8); // x: t_len * d
+        self.emitAuxSpanMulStack(args[1], 8, 0); // w: d * win
+        self.emitAuxSpanMulStack(args[2], 16, 8); // out: t_len * d
+        self.addRspImm(24);
+    }
+
+    fn emitDwconv1dBwdValidation(self: *IRCodegen, args: []const u16) void {
+        // packed = d | (win << 32); bits above 48 trap, d in [1, 0xFFFFFF],
+        // win in [1, 64], t_len >= 0.
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 48);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5); // jnz -> trap
+        self.emitAuxLoadNonNeg(args[5]);
+        self.pushReg(0); // [rsp+16] = t_len (after two more pushes)
+        // d = packed & 0xFFFFFFFF (zero-extended)
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE1);
+        self.emit8(32); // shl rcx, 32
+        self.emitShrImmReg(1, 32); // shr rcx, 32
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // jz -> trap (d == 0)
+        self.emitCmpRegImm32(1, 0xFFFFFF);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(1); // [rsp+8] = d
+        // win = (packed >> 32) & 0xFFFF
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 32);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // jz -> trap (win == 0)
+        self.emitCmpRegImm32(1, 64);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(1); // [rsp+0] = win
+        // Stack: [rsp]=win, [rsp+8]=d, [rsp+16]=t_len.
+        self.emitAuxSpanMulStack(args[0], 16, 8); // x
+        self.emitAuxSpanMulStack(args[1], 8, 0); // w
+        self.emitAuxSpanMulStack(args[2], 16, 8); // dout
+        self.emitAuxSpanMulStack(args[3], 16, 8); // dx
+        self.emitAuxSpanMulStack(args[4], 8, 0); // dw
+        self.addRspImm(24);
+    }
+
+    /// Validate dims = d | (dqk << 16) | (win << 32): bits above 47 trap,
+    /// d in [1, 0xFFFF], dqk in [1, 0xFFFF], win in [1, 64]. Pushes d, dqk,
+    /// win onto the stack in that order (so [rsp]=win, [rsp+8]=dqk, [rsp+16]=d
+    /// after the caller's own pushes).
+    fn emitAttnDimsValidation(self: *IRCodegen, dims_v: u16) void {
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 48);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5); // bits above 47 -> trap
+        // d
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(1, 0);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // d == 0 -> trap
+        self.pushReg(1);
+        // dqk
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 16);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4);
+        self.pushReg(1);
+        // win
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 32);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4);
+        self.emitCmpRegImm32(1, 64);
+        self.emitTrapIf(0x7); // win > 64 -> trap
+        self.pushReg(1);
+    }
+
+    fn emitWinAttnFwdValidation(self: *IRCodegen, args: []const u16) void {
+        self.emitAuxLoadNonNeg(args[4]); // t_len >= 0
+        self.pushReg(0);
+        self.emitAttnDimsValidation(args[5]);
+        // Stack: [rsp]=win, [rsp+8]=dqk, [rsp+16]=d, [rsp+24]=t_len.
+        self.emitAuxSpanMulStack(args[0], 24, 8); // q: t_len * dqk
+        self.emitAuxSpanMulStack(args[1], 24, 8); // k
+        self.emitAuxSpanMulStack(args[2], 24, 16); // v: t_len * d
+        self.emitAuxSpanMulStack(args[3], 24, 16); // out
+        self.addRspImm(32);
+    }
+
+    fn emitWinAttnBwdValidation(self: *IRCodegen, args: []const u16) void {
+        self.emitAuxLoadNonNeg(args[1]); // t_len >= 0
+        self.pushReg(0); // [rsp+24] after the three dims pushes
+        self.emitAttnDimsValidation(args[2]);
+        // Stack: [rsp]=win, [rsp+8]=dqk, [rsp+16]=d, [rsp+24]=t_len.
+        // The ptrs array itself: 7 elements.
+        self.mov64imm(0, 7);
+        self.emitAuxSpanRax(args[0]);
+        // Read ptrs[6..0] from the (now verified) array and push them so the
+        // final layout is [rsp+0]=ptrs[0] .. [rsp+48]=ptrs[6].
+        var k: i64 = 6;
+        while (k >= 0) : (k -= 1) {
+            self.loadVregToReg(args[0], 0);
+            self.emitMemLoadDisp(0, 0, @intCast(k * 8));
+            self.pushReg(0);
+        }
+        // Stack: [rsp+0..48]=ptrs[0..6], [rsp+56]=win, [rsp+64]=dqk,
+        // [rsp+72]=d, [rsp+80]=t_len.
+        // q(0), k(1), dq(4), dk(5): t_len * dqk
+        self.emitAuxSpanMemPtrMulStack(0, 80, 64);
+        self.emitAuxSpanMemPtrMulStack(8, 80, 64);
+        self.emitAuxSpanMemPtrMulStack(32, 80, 64);
+        self.emitAuxSpanMemPtrMulStack(40, 80, 64);
+        // v(2), datt(3), dv(6): t_len * d
+        self.emitAuxSpanMemPtrMulStack(16, 80, 72);
+        self.emitAuxSpanMemPtrMulStack(24, 80, 72);
+        self.emitAuxSpanMemPtrMulStack(48, 80, 72);
+        self.addRspImm(88);
     }
 
     /// Validate a @ce_head_f64 call's meta and prove every touched byte span
@@ -14778,6 +15138,25 @@ pub const IRCodegen = struct {
         self.emitAvx2DispatchRoutine(ce_head_blob.ce_head_avx2_text, ce_head_blob.ce_head_scalar_text, &self.ce_head_f64_offset);
     }
 
+    fn emitSwigluFwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(swiglu_blob.swiglu_fwd_avx2_text, swiglu_blob.swiglu_fwd_scalar_text, &self.swiglu_fwd_offset);
+    }
+    fn emitSwigluBwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(swiglu_blob.swiglu_bwd_avx2_text, swiglu_blob.swiglu_bwd_scalar_text, &self.swiglu_bwd_offset);
+    }
+    fn emitDwconv1dFwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(dwconv1d_blob.dwconv1d_fwd_avx2_text, dwconv1d_blob.dwconv1d_fwd_scalar_text, &self.dwconv1d_fwd_offset);
+    }
+    fn emitDwconv1dBwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(dwconv1d_blob.dwconv1d_bwd_avx2_text, dwconv1d_blob.dwconv1d_bwd_scalar_text, &self.dwconv1d_bwd_offset);
+    }
+    fn emitWinAttnFwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(win_attn_blob.win_attn_fwd_avx2_text, win_attn_blob.win_attn_fwd_scalar_text, &self.win_attn_fwd_offset);
+    }
+    fn emitWinAttnBwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(win_attn_blob.win_attn_bwd_avx2_text, win_attn_blob.win_attn_bwd_scalar_text, &self.win_attn_bwd_offset);
+    }
+
     /// Emit a CPUID+XGETBV-probing dispatcher that tail-jumps into the AVX2
     /// blob or the SSE2-baseline blob. Both blobs must be position-independent
     /// with 0 `.text` relocations; the probe verdict is cached in
@@ -15050,6 +15429,12 @@ pub const IRCodegen = struct {
             .unregister_region_fn => self.unregister_region_offset,
             .gemm_f64_fn => self.gemm_f64_offset,
             .ce_head_f64_fn => self.ce_head_f64_offset,
+            .swiglu_fwd_fn => self.swiglu_fwd_offset,
+            .swiglu_bwd_fn => self.swiglu_bwd_offset,
+            .dwconv1d_fwd_fn => self.dwconv1d_fwd_offset,
+            .dwconv1d_bwd_fn => self.dwconv1d_bwd_offset,
+            .win_attn_fwd_fn => self.win_attn_fwd_offset,
+            .win_attn_bwd_fn => self.win_attn_bwd_offset,
             .split_fn => self.split_offset,
             .array_new_fn => self.array_new_offset,
             .array_push_fn => self.array_push_offset,
@@ -15181,6 +15566,12 @@ pub const IRCodegen = struct {
             self.unregister_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.unregister_region_offset);
             self.gemm_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.gemm_f64_offset);
             self.ce_head_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.ce_head_f64_offset);
+            self.swiglu_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.swiglu_fwd_offset);
+            self.swiglu_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.swiglu_bwd_offset);
+            self.dwconv1d_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.dwconv1d_fwd_offset);
+            self.dwconv1d_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.dwconv1d_bwd_offset);
+            self.win_attn_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.win_attn_fwd_offset);
+            self.win_attn_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.win_attn_bwd_offset);
             self.split_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.split_offset);
             self.array_new_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_new_offset);
             self.array_push_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_push_offset);

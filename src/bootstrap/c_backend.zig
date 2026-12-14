@@ -645,6 +645,229 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    uint64_t out; memcpy(&out, &total, 8); return out;
         \\}
         \\
+        \\// @swiglu_* / @dwconv1d_* / @win_attn_*: reference implementations with the
+        \\// same validation, traps and arithmetic as the VM and the kernel blobs.
+        \\static double lir_aux_sigmoid(double x) {
+        \\    double ax = x;
+        \\    if (x < 0.0) ax = 0.0 - x;
+        \\    double e = lir_ce_exp(0.0 - ax);
+        \\    double den = 1.0 + e;
+        \\    if (x >= 0.0) return 1.0 / den;
+        \\    return e / den;
+        \\}
+        \\static void lir_aux_span(uintptr_t p, uint64_t elems) {
+        \\    if (elems > (UINT64_MAX >> 3)) lir_gemm_trap();
+        \\    uint64_t bytes = elems * 8;
+        \\    if (bytes != 0 && p > UINTPTR_MAX - bytes) lir_gemm_trap();
+        \\}
+        \\static int lir_aux_ov(uintptr_t a, uint64_t alen, uintptr_t b, uint64_t blen) {
+        \\    return a < b + blen && b < a + alen;
+        \\}
+        \\static int64_t lir_swiglu_fwd_checked(const double *g, const double *u, double *out, int64_t n_in) {
+        \\    if (n_in < 0) lir_gemm_trap();
+        \\    uint64_t n = (uint64_t)n_in;
+        \\    lir_aux_span((uintptr_t)g, n); lir_aux_span((uintptr_t)u, n); lir_aux_span((uintptr_t)out, n);
+        \\    if (n != 0) {
+        \\        uint64_t bytes = n * 8;
+        \\        if (lir_aux_ov((uintptr_t)out, bytes, (uintptr_t)g, bytes)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, bytes, (uintptr_t)u, bytes)) lir_gemm_trap();
+        \\        for (uint64_t i = 0; i < n; i++) out[i] = (g[i] * lir_aux_sigmoid(g[i])) * u[i];
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_swiglu_bwd_checked(const double *da, const double *g, const double *u, double *dg, double *du, int64_t n_in) {
+        \\    if (n_in < 0) lir_gemm_trap();
+        \\    uint64_t n = (uint64_t)n_in;
+        \\    lir_aux_span((uintptr_t)da, n); lir_aux_span((uintptr_t)g, n); lir_aux_span((uintptr_t)u, n);
+        \\    lir_aux_span((uintptr_t)dg, n); lir_aux_span((uintptr_t)du, n);
+        \\    if (n != 0) {
+        \\        uint64_t bytes = n * 8;
+        \\        uintptr_t ins[3] = { (uintptr_t)da, (uintptr_t)g, (uintptr_t)u };
+        \\        uintptr_t outs[2] = { (uintptr_t)dg, (uintptr_t)du };
+        \\        for (int oi = 0; oi < 2; oi++) {
+        \\            for (int ii = 0; ii < 3; ii++) if (lir_aux_ov(outs[oi], bytes, ins[ii], bytes)) lir_gemm_trap();
+        \\            for (int o2 = oi + 1; o2 < 2; o2++) if (lir_aux_ov(outs[oi], bytes, outs[o2], bytes)) lir_gemm_trap();
+        \\        }
+        \\        for (uint64_t i = 0; i < n; i++) {
+        \\            double dd = da[i], ag = g[i], au = u[i];
+        \\            double sg = lir_aux_sigmoid(ag);
+        \\            dg[i] = dd * au * (sg * (1.0 + ag * (1.0 - sg)));
+        \\            du[i] = dd * (ag * sg);
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_dwconv1d_fwd_checked(const double *x, const double *w, double *out, int64_t t_in, int64_t d_in, int64_t win_in) {
+        \\    if (t_in < 0 || d_in <= 0 || win_in <= 0 || win_in > 64) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in, d = (uint64_t)d_in, win = (uint64_t)win_in;
+        \\    if (d != 0 && t_len > UINT64_MAX / d) lir_gemm_trap();
+        \\    if (d != 0 && win > UINT64_MAX / d) lir_gemm_trap();
+        \\    uint64_t x_elems = t_len * d, w_elems = d * win;
+        \\    lir_aux_span((uintptr_t)x, x_elems); lir_aux_span((uintptr_t)w, w_elems); lir_aux_span((uintptr_t)out, x_elems);
+        \\    if (x_elems != 0) {
+        \\        if (lir_aux_ov((uintptr_t)out, x_elems * 8, (uintptr_t)x, x_elems * 8)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, x_elems * 8, (uintptr_t)w, w_elems * 8)) lir_gemm_trap();
+        \\    }
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        for (uint64_t c = 0; c < d; c++) {
+        \\            double a = 0.0;
+        \\            for (uint64_t j = 0; j < win; j++) {
+        \\                int64_t back = (int64_t)t - (int64_t)win + 1 + (int64_t)j;
+        \\                double v = 0.0;
+        \\                if (back >= 0) v = x[(uint64_t)back * d + c];
+        \\                a += v * w[c * win + j];
+        \\            }
+        \\            out[t * d + c] = a;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_dwconv1d_bwd_checked(const double *x, const double *w, const double *dout, double *dx, double *dw, int64_t t_in, uint64_t packed) {
+        \\    if ((packed >> 48) != 0 || t_in < 0) lir_gemm_trap();
+        \\    uint64_t d = packed & 0xFFFFFFFFu, win = (packed >> 32) & 0xFFFFu;
+        \\    if (d == 0 || win == 0 || win > 64) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in;
+        \\    if (t_len > UINT64_MAX / d || d > UINT64_MAX / win) lir_gemm_trap();
+        \\    uint64_t x_elems = t_len * d, w_elems = d * win;
+        \\    lir_aux_span((uintptr_t)x, x_elems); lir_aux_span((uintptr_t)w, w_elems);
+        \\    lir_aux_span((uintptr_t)dout, x_elems); lir_aux_span((uintptr_t)dx, x_elems); lir_aux_span((uintptr_t)dw, w_elems);
+        \\    if (x_elems != 0) {
+        \\        uint64_t xb = x_elems * 8, wb = w_elems * 8;
+        \\        uintptr_t ins[3] = { (uintptr_t)x, (uintptr_t)w, (uintptr_t)dout };
+        \\        uint64_t insb[3] = { xb, wb, xb };
+        \\        uintptr_t outs[2] = { (uintptr_t)dx, (uintptr_t)dw };
+        \\        uint64_t outsb[2] = { xb, wb };
+        \\        for (int oi = 0; oi < 2; oi++) {
+        \\            for (int ii = 0; ii < 3; ii++) if (lir_aux_ov(outs[oi], outsb[oi], ins[ii], insb[ii])) lir_gemm_trap();
+        \\            for (int o2 = oi + 1; o2 < 2; o2++) if (lir_aux_ov(outs[oi], outsb[oi], outs[o2], outsb[o2])) lir_gemm_trap();
+        \\        }
+        \\    }
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        for (uint64_t c = 0; c < d; c++) {
+        \\            double gc = dout[t * d + c];
+        \\            for (uint64_t j = 0; j < win; j++) {
+        \\                int64_t back = (int64_t)t - (int64_t)win + 1 + (int64_t)j;
+        \\                double v = 0.0;
+        \\                if (back >= 0) v = x[(uint64_t)back * d + c];
+        \\                dw[c * win + j] += v * gc;
+        \\                if (back >= 0) dx[(uint64_t)back * d + c] += w[c * win + j] * gc;
+        \\            }
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\typedef struct { uint64_t d, dqk, win; } lir_attn_dims;
+        \\static lir_attn_dims lir_attn_parse_dims(uint64_t dims) {
+        \\    if ((dims >> 48) != 0) lir_gemm_trap();
+        \\    lir_attn_dims a;
+        \\    a.d = dims & 0xFFFFu; a.dqk = (dims >> 16) & 0xFFFFu; a.win = (dims >> 32) & 0xFFFFu;
+        \\    if (a.d == 0 || a.dqk == 0 || a.win == 0 || a.win > 64) lir_gemm_trap();
+        \\    return a;
+        \\}
+        \\static int64_t lir_win_attn_fwd_checked(const double *q, const double *k, const double *v, double *out, int64_t t_in, uint64_t dims) {
+        \\    lir_attn_dims a = lir_attn_parse_dims(dims);
+        \\    if (t_in < 0) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in;
+        \\    if (t_len != 0 && a.dqk > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    if (t_len != 0 && a.d > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    uint64_t q_elems = t_len * a.dqk, v_elems = t_len * a.d;
+        \\    lir_aux_span((uintptr_t)q, q_elems); lir_aux_span((uintptr_t)k, q_elems);
+        \\    lir_aux_span((uintptr_t)v, v_elems); lir_aux_span((uintptr_t)out, v_elems);
+        \\    if (v_elems != 0) {
+        \\        uint64_t qb = q_elems * 8, vb = v_elems * 8;
+        \\        if (lir_aux_ov((uintptr_t)out, vb, (uintptr_t)q, qb)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, vb, (uintptr_t)k, qb)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, vb, (uintptr_t)v, vb)) lir_gemm_trap();
+        \\    }
+        \\    double score[64], prob[64];
+        \\    double scale = 1.0 / sqrt((double)a.dqk);
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        uint64_t from = (t + 1 > a.win) ? t + 1 - a.win : 0;
+        \\        uint64_t n = t - from + 1;
+        \\        double mx = -1e9;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            uint64_t j = from + c;
+        \\            double s = 0.0;
+        \\            for (uint64_t i = 0; i < a.dqk; i++) s += q[t * a.dqk + i] * k[j * a.dqk + i];
+        \\            s *= scale; score[c] = s; if (s > mx) mx = s;
+        \\        }
+        \\        double den = 0.0;
+        \\        for (uint64_t c = 0; c < n; c++) { double e = lir_ce_exp(score[c] - mx); prob[c] = e; den += e; }
+        \\        if (den <= 0.0) den = 1.0;
+        \\        for (uint64_t d3 = 0; d3 < a.d; d3++) {
+        \\            double acc = 0.0;
+        \\            for (uint64_t c = 0; c < n; c++) acc += (prob[c] / den) * v[(from + c) * a.d + d3];
+        \\            out[t * a.d + d3] = acc;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_win_attn_bwd_checked(const int64_t *ptrs, int64_t t_in, uint64_t dims) {
+        \\    lir_attn_dims a = lir_attn_parse_dims(dims);
+        \\    if (t_in < 0) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in;
+        \\    lir_aux_span((uintptr_t)ptrs, 7);
+        \\    const double *q = (const double *)(uintptr_t)ptrs[0];
+        \\    const double *k = (const double *)(uintptr_t)ptrs[1];
+        \\    const double *v = (const double *)(uintptr_t)ptrs[2];
+        \\    const double *datt = (const double *)(uintptr_t)ptrs[3];
+        \\    double *dq = (double *)(uintptr_t)ptrs[4];
+        \\    double *dk = (double *)(uintptr_t)ptrs[5];
+        \\    double *dv = (double *)(uintptr_t)ptrs[6];
+        \\    if (t_len != 0 && a.dqk > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    if (t_len != 0 && a.d > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    uint64_t q_elems = t_len * a.dqk, v_elems = t_len * a.d;
+        \\    lir_aux_span((uintptr_t)q, q_elems); lir_aux_span((uintptr_t)k, q_elems);
+        \\    lir_aux_span((uintptr_t)v, v_elems); lir_aux_span((uintptr_t)datt, v_elems);
+        \\    lir_aux_span((uintptr_t)dq, q_elems); lir_aux_span((uintptr_t)dk, q_elems); lir_aux_span((uintptr_t)dv, v_elems);
+        \\    if (v_elems != 0) {
+        \\        uint64_t qb = q_elems * 8, vb = v_elems * 8;
+        \\        uintptr_t ins[4] = { (uintptr_t)q, (uintptr_t)k, (uintptr_t)v, (uintptr_t)datt };
+        \\        uint64_t insb[4] = { qb, qb, vb, vb };
+        \\        uintptr_t outs[3] = { (uintptr_t)dq, (uintptr_t)dk, (uintptr_t)dv };
+        \\        uint64_t outsb[3] = { qb, qb, vb };
+        \\        for (int oi = 0; oi < 3; oi++) {
+        \\            for (int ii = 0; ii < 4; ii++) if (lir_aux_ov(outs[oi], outsb[oi], ins[ii], insb[ii])) lir_gemm_trap();
+        \\            for (int o2 = oi + 1; o2 < 3; o2++) if (lir_aux_ov(outs[oi], outsb[oi], outs[o2], outsb[o2])) lir_gemm_trap();
+        \\        }
+        \\    }
+        \\    double score[64], prob[64], dp[64];
+        \\    double scale = 1.0 / sqrt((double)a.dqk);
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        uint64_t from = (t + 1 > a.win) ? t + 1 - a.win : 0;
+        \\        uint64_t n = t - from + 1;
+        \\        double mx = -1e9;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            uint64_t j = from + c;
+        \\            double s = 0.0;
+        \\            for (uint64_t i = 0; i < a.dqk; i++) s += q[t * a.dqk + i] * k[j * a.dqk + i];
+        \\            s *= scale; score[c] = s; if (s > mx) mx = s;
+        \\        }
+        \\        double den = 0.0;
+        \\        for (uint64_t c = 0; c < n; c++) { double e = lir_ce_exp(score[c] - mx); prob[c] = e; den += e; }
+        \\        if (den <= 0.0) den = 1.0;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            double pr = prob[c] / den;
+        \\            for (uint64_t d4 = 0; d4 < a.d; d4++) dv[(from + c) * a.d + d4] += pr * datt[t * a.d + d4];
+        \\        }
+        \\        double wsum = 0.0;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            double acc = 0.0;
+        \\            for (uint64_t d5 = 0; d5 < a.d; d5++) acc += datt[t * a.d + d5] * v[(from + c) * a.d + d5];
+        \\            dp[c] = acc;
+        \\            wsum += (prob[c] / den) * acc;
+        \\        }
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            double ds = (prob[c] / den) * (dp[c] - wsum);
+        \\            uint64_t jj = from + c;
+        \\            for (uint64_t i = 0; i < a.dqk; i++) {
+        \\                dq[t * a.dqk + i] += ds * scale * k[jj * a.dqk + i];
+        \\                dk[jj * a.dqk + i] += ds * scale * q[t * a.dqk + i];
+        \\            }
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
         \\static uint64_t lir_malloc(int64_t sz) {
         \\    if (sz <= 0 || sz > (256LL * 1024LL * 1024LL)) lir_trap();
         \\    return lir_alloc_raw((size_t)sz, (size_t)sz, 0u);
@@ -1522,6 +1745,30 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .ce_head_f64 => try w.print(
                         "    v{d} = lir_ce_head_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const int64_t*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
                         .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
+                    .swiglu_fwd_f64 => try w.print(
+                        "    v{d} = lir_swiglu_fwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3] },
+                    ),
+                    .swiglu_bwd_f64 => try w.print(
+                        "    v{d} = lir_swiglu_bwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] },
+                    ),
+                    .dwconv1d_fwd_f64 => try w.print(
+                        "    v{d} = lir_dwconv1d_fwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (int64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] },
+                    ),
+                    .dwconv1d_bwd_f64 => try w.print(
+                        "    v{d} = lir_dwconv1d_bwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
+                    .win_attn_fwd_f64 => try w.print(
+                        "    v{d} = lir_win_attn_fwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] },
+                    ),
+                    .win_attn_bwd_f64 => try w.print(
+                        "    v{d} = lir_win_attn_bwd_checked((const int64_t*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] },
                     ),
                     .deref_load, .load_mem => if (inst.unchecked_access)
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })

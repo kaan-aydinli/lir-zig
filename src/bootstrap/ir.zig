@@ -306,6 +306,44 @@ pub const IROp = enum {
     // Side-effecting like gemm_f64: it writes dhead/dh2 and must not be
     // reordered across loads or stores.
     ce_head_f64,
+    // `swiglu_fwd_f64 g, u, out, n` -> 0 (i64).
+    // out[i] = silu(g[i]) * u[i] for i in [0, n); silu(x) = x * sigmoid(x) with
+    // the decoder's one-exp sigmoid (1/(1+exp(-|x|)) for x >= 0, e/(1+e) below).
+    // n < 0 traps; n == 0 is a no-op after validation; any output must not
+    // alias an input (traps).
+    swiglu_fwd_f64,
+    // `swiglu_bwd_f64 da, g, u, dg, du, n` -> 0 (i64).
+    // dg[i] = da[i]*u[i]*sig(g[i])*(1 + g[i]*(1 - sig(g[i]))),
+    // du[i] = da[i]*g[i]*sig(g[i]). dg/du must not alias any input or each
+    // other (traps); n < 0 traps; n == 0 is a no-op after validation.
+    swiglu_bwd_f64,
+    // `dwconv1d_fwd_f64 x, w, out, t_len, d, win` -> 0 (i64).
+    // Causal depthwise conv: out[t*d + c] = sum_{j<win} x[(t-win+1+j)*d + c]*
+    // w[c*win + j], reading 0 for negative positions. x is [t_len, d], w is
+    // [d, win], out is [t_len, d]. t_len < 0, d == 0, win == 0 or win > 64 traps.
+    dwconv1d_fwd_f64,
+    // `dwconv1d_bwd_f64 x, w, dout, dx, dw, t_len, packed` -> 0 (i64),
+    // packed = d | (win << 32). dw[c*win + j] += sum_t x[(t-win+1+j)*d + c] *
+    // dout[t*d + c] and dx[(t-win+1+j)*d + c] += dout[t*d + c] * w[c*win + j]
+    // for positions >= 0 (the weight gradient accumulates into dw; dx accumulates
+    // into dx). d == 0, win == 0, win > 64, bits above 48 of packed, or t_len < 0
+    // traps. dx and dw must not alias any input or each other.
+    dwconv1d_bwd_f64,
+    // `win_attn_fwd_f64 q, k, v, out, t_len, dims` -> 0 (i64).
+    // Causal sliding-window single-head attention with window `win`:
+    // dims = d | (dqk << 16) | (win << 32). For each t, scores over
+    // j in [max(0, t-win+1), t]: s = (q[t] . k[j]) / sqrt(dqk), a max-shifted
+    // softmax, out[t] = sum_j p_j * v[j]. q,k are [t_len, dqk], v,out [t_len, d].
+    // d == 0, dqk == 0, win == 0, win > 64, dims above 48 bits, or t_len < 0 traps.
+    win_attn_fwd_f64,
+    // `win_attn_bwd_f64 ptrs, t_len, dims` -> 0 (i64).
+    // ptrs is a [7]i64 array in memory: q, k, v, datt, dq, dk, dv.
+    // Recomputes the forward softmax per row, accumulates dv[j] += p_j * datt[t],
+    // dp_j = datt[t] . v[j], ds_j = p_j * (dp_j - sum_c p_c dp_c),
+    // dq[t] += ds_j * s * k[j], dk[j] += ds_j * s * q[t], with s = 1/sqrt(dqk).
+    // Same dims validation as the forward; the gradient arrays must not alias
+    // the inputs or each other.
+    win_attn_bwd_f64,
     // Nop
     nop,
 
@@ -352,6 +390,12 @@ pub const IROp = enum {
             .unregister_region,
             .gemm_f64,
             .ce_head_f64,
+            .swiglu_fwd_f64,
+            .swiglu_bwd_f64,
+            .dwconv1d_fwd_f64,
+            .dwconv1d_bwd_f64,
+            .win_attn_fwd_f64,
+            .win_attn_bwd_f64,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,
@@ -753,6 +797,12 @@ fn formatInst(inst: IRInst, module: *const IRModule, source: []const u8, writer:
         .f64_to_bits, .f64_from_bits => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.args[0] }),
         .gemm_f64 => try writer.print("v{d} = gemm_f64 a=v{d} b=v{d} c=v{d} m=v{d} k=v{d} n=v{d} flags=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
         .ce_head_f64 => try writer.print("v{d} = ce_head_f64 h2=v{d} head=v{d} targets=v{d} dhead=v{d} dh2=v{d} n_pos=v{d} meta=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .swiglu_fwd_f64 => try writer.print("v{d} = swiglu_fwd_f64 g=v{d} u=v{d} out=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3] }),
+        .swiglu_bwd_f64 => try writer.print("v{d} = swiglu_bwd_f64 da=v{d} g=v{d} u=v{d} dg=v{d} du=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),
+        .dwconv1d_fwd_f64 => try writer.print("v{d} = dwconv1d_fwd_f64 x=v{d} w=v{d} out=v{d} t_len=v{d} d=v{d} win=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),
+        .dwconv1d_bwd_f64 => try writer.print("v{d} = dwconv1d_bwd_f64 x=v{d} w=v{d} dout=v{d} dx=v{d} dw=v{d} t_len=v{d} packed=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .win_attn_fwd_f64 => try writer.print("v{d} = win_attn_fwd_f64 q=v{d} k=v{d} v=v{d} out=v{d} t_len=v{d} dims=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),
+        .win_attn_bwd_f64 => try writer.print("v{d} = win_attn_bwd_f64 ptrs=v{d} t_len=v{d} dims=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] }),
         .neg, .fneg, .itof, .uitof, .ftoi, .ftou, .f32_to_f64, .f64_to_f32, .bit_not, .logic_not, .sext8, .sext16, .sext32, .zext8, .zext16, .zext32 => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1 }),
         .select => try writer.print("v{d} = select v{d} ? v{d} : v{d}\n", .{ inst.dest, inst.src1, inst.src2, if (inst.arg_count > 0) inst.args[0] else 0 }),
         .fn_addr => try writer.print("v{d} = fn_addr #{d}\n", .{ inst.dest, inst.callee_fn_idx }),

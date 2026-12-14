@@ -3556,6 +3556,18 @@ pub const IRGen = struct {
                 .gemm_f64
             else if (eql(name, "@ce_head_f64"))
                 .ce_head_f64
+            else if (eql(name, "@swiglu_fwd_f64"))
+                .swiglu_fwd_f64
+            else if (eql(name, "@swiglu_bwd_f64"))
+                .swiglu_bwd_f64
+            else if (eql(name, "@dwconv1d_fwd_f64"))
+                .dwconv1d_fwd_f64
+            else if (eql(name, "@dwconv1d_bwd_f64"))
+                .dwconv1d_bwd_f64
+            else if (eql(name, "@win_attn_fwd_f64"))
+                .win_attn_fwd_f64
+            else if (eql(name, "@win_attn_bwd_f64"))
+                .win_attn_bwd_f64
             else if (eql(name, "@const_time_eq"))
                 .call_const_time_eq
             else if (eql(name, "@checked_add"))

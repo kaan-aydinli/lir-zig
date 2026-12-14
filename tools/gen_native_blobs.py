@@ -38,6 +38,18 @@ KERNELS = [
     ("gemm_scalar_native.zig", "x86_64", "gemm_scalar_text.bin"),
     ("ce_head_avx2_native.zig", "x86_64_v3", "ce_head_avx2_text.bin"),
     ("ce_head_scalar_native.zig", "x86_64", "ce_head_scalar_text.bin"),
+    ("swiglu_fwd_avx2_native.zig", "x86_64_v3", "swiglu_fwd_avx2_text.bin"),
+    ("swiglu_fwd_scalar_native.zig", "x86_64", "swiglu_fwd_scalar_text.bin"),
+    ("swiglu_bwd_avx2_native.zig", "x86_64_v3", "swiglu_bwd_avx2_text.bin"),
+    ("swiglu_bwd_scalar_native.zig", "x86_64", "swiglu_bwd_scalar_text.bin"),
+    ("dwconv1d_fwd_avx2_native.zig", "x86_64_v3", "dwconv1d_fwd_avx2_text.bin"),
+    ("dwconv1d_fwd_scalar_native.zig", "x86_64", "dwconv1d_fwd_scalar_text.bin"),
+    ("dwconv1d_bwd_avx2_native.zig", "x86_64_v3", "dwconv1d_bwd_avx2_text.bin"),
+    ("dwconv1d_bwd_scalar_native.zig", "x86_64", "dwconv1d_bwd_scalar_text.bin"),
+    ("win_attn_fwd_avx2_native.zig", "x86_64_v3", "win_attn_fwd_avx2_text.bin"),
+    ("win_attn_fwd_scalar_native.zig", "x86_64", "win_attn_fwd_scalar_text.bin"),
+    ("win_attn_bwd_avx2_native.zig", "x86_64_v3", "win_attn_bwd_avx2_text.bin"),
+    ("win_attn_bwd_scalar_native.zig", "x86_64", "win_attn_bwd_scalar_text.bin"),
 ]
 
 # (blob file in src/bootstrap, zig module that pins its length)
@@ -46,6 +58,18 @@ LEN_MODULE = {
     "gemm_scalar_text.bin": "gemm_blob.zig",
     "ce_head_avx2_text.bin": "ce_head_blob.zig",
     "ce_head_scalar_text.bin": "ce_head_blob.zig",
+    "swiglu_fwd_avx2_text.bin": "swiglu_blob.zig",
+    "swiglu_fwd_scalar_text.bin": "swiglu_blob.zig",
+    "swiglu_bwd_avx2_text.bin": "swiglu_blob.zig",
+    "swiglu_bwd_scalar_text.bin": "swiglu_blob.zig",
+    "dwconv1d_fwd_avx2_text.bin": "dwconv1d_blob.zig",
+    "dwconv1d_fwd_scalar_text.bin": "dwconv1d_blob.zig",
+    "dwconv1d_bwd_avx2_text.bin": "dwconv1d_blob.zig",
+    "dwconv1d_bwd_scalar_text.bin": "dwconv1d_blob.zig",
+    "win_attn_fwd_avx2_text.bin": "win_attn_blob.zig",
+    "win_attn_fwd_scalar_text.bin": "win_attn_blob.zig",
+    "win_attn_bwd_avx2_text.bin": "win_attn_blob.zig",
+    "win_attn_bwd_scalar_text.bin": "win_attn_blob.zig",
 }
 
 

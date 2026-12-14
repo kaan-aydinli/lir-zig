@@ -436,35 +436,11 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     assembleCatAll(hprev, raw, cat_all, t_len)
     @gemm_f64(cat_all, win, ein, t_len, MT4_DIN, MT4_D, 0)
 
-    var t: i64 = 0
-    while t < t_len {
-        // The `win` projection is done for the whole batch above; what is left
-        // per position is the depthwise conv, which is not a matrix product.
-        var d: i64 = 0
-        // depthwise 16-tap conv, causal: tap j reads position t-15+j
-        d = 0
-        while d < MT4_D {
-            var a: f64 = 0.0
-            var j: i64 = 0
-            while j < MT4_WIN {
-                let back = t - MT4_WIN + 1 + j
-                var v: f64 = 0.0
-                if back >= 0 { v = ein[back * MT4_D + d] }
-                a = a + v * conv[d * MT4_WIN + j]
-                j = j + 1
-            }
-            convo[t * MT4_D + d] = a
-            d = d + 1
-        }
-        // SwiGLU gates, two output columns at a time.
-        //
-        // `ag` and `au` are independent accumulators over the same 256 inputs,
-        // so pairing two gate columns puts four independent add chains in the
-        // loop body instead of two. A dependency chain of f64 adds retires at
-        // one per ~4 cycles; with four chains the core fills instead of
-        // stalling. Measured on the whole step: 27.4 -> 24.6 ms.
-        t = t + 1
-    }
+    // The `win` projection is done for the whole batch above; what is left is
+    // the depthwise conv, which is not a matrix product. It runs as one native
+    // call over the whole batch (@dwconv1d_fwd_f64), causal 16-tap, same
+    // arithmetic the scalar loop did.
+    @dwconv1d_fwd_f64(ein, conv, convo, t_len, MT4_D, MT4_WIN)
 
     // SwiGLU gates and the a1 -> h1 projection, batched.
     //
@@ -479,13 +455,7 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     let wd = mt4_w(p, MT4_SL_WD)
     @gemm_f64(convo, wg, g1p, t_len, MT4_D, MT4_DFF, 0)
     @gemm_f64(convo, wu, u1p, t_len, MT4_D, MT4_DFF, 0)
-    {
-        var e: i64 = 0
-        while e < t_len * MT4_DFF {
-            a1p[e] = mt4_silu(g1p[e]) * u1p[e]
-            e = e + 1
-        }
-    }
+    @swiglu_fwd_f64(g1p, u1p, a1p, t_len * MT4_DFF)
     @gemm_f64(a1p, wd, h1p, t_len, MT4_DFF, MT4_D, 0)
     // mini attention, window of 16, d_qk = 32, one head
     let wq = mt4_w(p, MT4_SL_WQ)
@@ -501,7 +471,7 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     // loops below are the same arithmetic with the waste removed - `MT4_DQK`
     // divides neither dimension of the other loop, so they cannot simply share
     // one bound.
-    t = 0
+    var t: i64 = 0
     while t < t_len {
         var i: i64 = 0
         while i < MT4_DQK {
@@ -522,37 +492,10 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     }
     // V projection, batched: (t_len x MT4_D) @ (MT4_D x MT4_D).
     @gemm_f64(h1p, wv, w.v, t_len, MT4_D, MT4_D, 0)
-    t = 0
-    while t < t_len {
-        let from = @max(0, t - MT4_WIN + 1)
-        var mx: f64 = -1000000000.0
-        var j: i64 = from
-        var n: i64 = 0
-        let scale = 1.0 / @sqrt(MT4_DQK as f64)
-        while j <= t {
-            var s: f64 = 0.0
-            var i2: i64 = 0
-            while i2 < MT4_DQK { s = s + w.q[t * MT4_DQK + i2] * w.k[j * MT4_DQK + i2] i2 = i2 + 1 }
-            s = s * scale
-            w.score[n] = s
-            if s > mx { mx = s }
-            j = j + 1
-            n = n + 1
-        }
-        var den: f64 = 0.0
-        var c2: i64 = 0
-        while c2 < n { let e = mt4_exp(w.score[c2] - mx) w.prob[c2] = e den = den + e c2 = c2 + 1 }
-        if den <= 0.0 { den = 1.0 }
-        var d3: i64 = 0
-        while d3 < MT4_D {
-            var a: f64 = 0.0
-            c2 = 0
-            while c2 < n { a = a + (w.prob[c2] / den) * w.v[(from + c2) * MT4_D + d3] c2 = c2 + 1 }
-            w.att[t * MT4_D + d3] = a
-            d3 = d3 + 1
-        }
-        t = t + 1
-    }
+    // Causal 16-window attention over the whole batch in one native call:
+    // dims = d | (dqk << 16) | (win << 32).
+    let attn_dims: i64 = MT4_D | (MT4_DQK << 16) | (MT4_WIN << 32)
+    @win_attn_fwd_f64(w.q, w.k, w.v, w.att, t_len, attn_dims)
     // Output projection, batched, then the residual add. The projection itself
     // is (att x wo); the `+ h1` is elementwise and stays a separate pass so the
     // GEMM stays beta=0 (no read-modify-write on a buffer the kernel is also
@@ -701,9 +644,7 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
     let att_p = w.att
     let h1_p = w.h1
     let k_p = w.k
-    let prob_p = w.prob
     let q_p = w.q
-    let score_p = w.score
     let v_p = w.v
     let datt_g = g.datt
     let dh1_g = g.dh1
@@ -744,68 +685,19 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
     // dWo += att^T dO (TRANS_A | ACCUM) and dAtt = dO Wo^T (TRANS_B, overwrite).
     @gemm_f64(att_p, dh2_g, dwo, MT4_D, t_len, MT4_D, 1 | 2)
     @gemm_f64(dh2_g, wo, datt_g, t_len, MT4_D, MT4_D, 4)
-    // attention over the 16 window
-    let scale = 1.0 / @sqrt(MT4_DQK as f64)
-    t = 0
-    while t < t_len {
-        let from = @max(0, t - MT4_WIN + 1)
-        let n = t - from + 1
-        var mx: f64 = -1000000000.0
-        var j: i64 = from
-        var c: i64 = 0
-        while j <= t {
-            var s: f64 = 0.0
-            var i3: i64 = 0
-            while i3 < MT4_DQK { s = s + q_p[t * MT4_DQK + i3] * k_p[j * MT4_DQK + i3] i3 = i3 + 1 }
-            s = s * scale
-            score_p[n + c] = s
-            if s > mx { mx = s }
-            j = j + 1
-            c = c + 1
-        }
-        // the softmax is recomputed from q and k in the second half of `score`
-        // and `prob`, so the forward's scratch is never trusted after the fact
-        var den: f64 = 0.0
-        c = 0
-        while c < n { let e = mt4_exp(score_p[n + c] - mx) prob_p[c] = e den = den + e c = c + 1 }
-        if den <= 0.0 { den = 1.0 }
-        c = 0
-        j = from
-        while c < n {
-            let pr = prob_p[c] / den
-            var d4: i64 = 0
-            while d4 < MT4_D {
-                dv_g[j * MT4_D + d4] = dv_g[j * MT4_D + d4] + pr * datt_g[t * MT4_D + d4]
-                d4 = d4 + 1
-            }
-            c = c + 1
-            j = j + 1
-        }
-        var wsum: f64 = 0.0
-        c = 0
-        while c < n {
-            var dp: f64 = 0.0
-            var d5: i64 = 0
-            let jj = from + c
-            while d5 < MT4_D { dp = dp + datt_g[t * MT4_D + d5] * v_p[jj * MT4_D + d5] d5 = d5 + 1 }
-            score_p[c] = dp
-            wsum = wsum + (prob_p[c] / den) * dp
-            c = c + 1
-        }
-        c = 0
-        while c < n {
-            let ds = (prob_p[c] / den) * (score_p[c] - wsum)
-            let jj = from + c
-            var i4: i64 = 0
-            while i4 < MT4_DQK {
-                dq_g[t * MT4_DQK + i4] = dq_g[t * MT4_DQK + i4] + ds * scale * k_p[jj * MT4_DQK + i4]
-                dk_g[jj * MT4_DQK + i4] = dk_g[jj * MT4_DQK + i4] + ds * scale * q_p[t * MT4_DQK + i4]
-                i4 = i4 + 1
-            }
-            c = c + 1
-        }
-        t = t + 1
-    }
+    // attention backward over the 16 window, one native call. The ptr array
+    // is on the stack: {q, k, v, datt, dq, dk, dv}.
+    let attn_ptrs = @malloc(7 * 8) as *i64
+    attn_ptrs[0] = q_p as i64
+    attn_ptrs[1] = k_p as i64
+    attn_ptrs[2] = v_p as i64
+    attn_ptrs[3] = datt_g as i64
+    attn_ptrs[4] = dq_g as i64
+    attn_ptrs[5] = dk_g as i64
+    attn_ptrs[6] = dv_g as i64
+    let attn_dims: i64 = MT4_D | (MT4_DQK << 16) | (MT4_WIN << 32)
+    @win_attn_bwd_f64(attn_ptrs, t_len, attn_dims)
+    @free(attn_ptrs as *u8)
     // q,k,v = h1 W*, and dh1 += dq Wq^T + dk Wk^T + dv Wv^T
     //
     // dWq and dWk are (D x DQK) from a (D x t_len) @ (t_len x DQK) product -
@@ -855,50 +747,23 @@ fn mt4_backward_body(p: Mt4Params, _hprev: *f64, _raw: *i64, mut w: Mt4Work, mut
     // SwiGLU backward: elementwise, so it stays a scalar pass. dg1 and du1 are
     // computed from the same da1 element, which is why this cannot be fused
     // into either GEMM above.
-    {
-        var s9: i64 = 0
-        while s9 < t_len * MT4_DFF {
-            var dd: f64 = da1_g[s9]
-            var ag: f64 = g1_p[s9]
-            var au: f64 = u1_p[s9]
-            var sg: f64 = mt4_sigmoid(ag)
-            dg1_g[s9] = dd * au * (sg * (1.0 + ag * (1.0 - sg)))
-            // mt4_silu(ag) is ag * mt4_sigmoid(ag), i.e. ag * sg - the sigmoid
-            // already computed above. Calling it recomputed the same exp.
-            du1_g[s9] = dd * (ag * sg)
-            s9 = s9 + 1
-        }
-    }
+    @swiglu_bwd_f64(da1_g, g1_p, u1_p, dg1_g, du1_g, t_len * MT4_DFF)
     // dWg += conv^T dg1, dWu += conv^T du1, and dConv += dg1 wg^T + du1 wu^T.
     @gemm_f64(conv_p, dg1_g, dwg, MT4_D, t_len, MT4_DFF, 1 | 2)
     @gemm_f64(conv_p, du1_g, dwu, MT4_D, t_len, MT4_DFF, 1 | 2)
     @gemm_f64(dg1_g, wg, dconv_g, t_len, MT4_DFF, MT4_D, 1 | 4)
     @gemm_f64(du1_g, wu, dconv_g, t_len, MT4_DFF, MT4_D, 1 | 4)
-    var t: i64 = 0
     let conv = mt4_w(p, MT4_SL_CONV)
     let dconvw = mt4_g(p, MT4_SL_CONV)
     let win = mt4_w(p, MT4_SL_WIN)
     let dwin = mt4_g(p, MT4_SL_WIN)
     let cat_all_p = w.cat_all
     let dcat_all_g = g.dcat_all
-    t = 0
-    while t < t_len {
-        var d11: i64 = 0
-        while d11 < MT4_D {
-            let gc = dconv_g[t * MT4_D + d11]
-            var j2: i64 = 0
-            while j2 < MT4_WIN {
-                let back = t - MT4_WIN + 1 + j2
-                var v: f64 = 0.0
-                if back >= 0 { v = ein_p[back * MT4_D + d11] }
-                dconvw[d11 * MT4_WIN + j2] = dconvw[d11 * MT4_WIN + j2] + v * gc
-                if back >= 0 { dein_g[back * MT4_D + d11] = dein_g[back * MT4_D + d11] + conv[d11 * MT4_WIN + j2] * gc }
-                j2 = j2 + 1
-            }
-            d11 = d11 + 1
-        }
-        t = t + 1
-    }
+    // dwconv backward, one native call; dconvw and dein accumulate, so dconvw
+    // already holds whatever earlier positions contributed (it is zeroed at
+    // the start of the step / accumulated by the GEMM above).
+    let dw_packed: i64 = MT4_D | (MT4_WIN << 32)
+    @dwconv1d_bwd_f64(ein_p, conv, dconv_g, dein_g, dconvw, t_len, dw_packed)
     // dWin += cat_all^T @ dEin: one batched accumulate over the whole window
     // instead of a per-position outer product. cat_all was built by
     // assembleCatAll in the forward pass and is exactly the matrix this needs,
@@ -1086,32 +951,33 @@ fn mt4_step(mut p: Mt4Params, hprev: *f64, raw: *i64, w: Mt4Work, g: Mt4Grad, lr
     mt4_forward(p, hprev, raw, w)
     let low_rank = if (step * 10) < (n_steps * 9) { 1 } else { 0 }
     var total_bits: f64 = 0.0
-    var h: i64 = 0
+    let ce_meta = MT4_V | (MT4_D << 24) | (1 << 48)
+    // Head 0 has a target at every position (symbol t predicts t).
+    // @ce_head_f64 does the whole batch - logits, softmax cross-entropy and
+    // both gradients (dHead and dh2) - in one native call.
+    total_bits = total_bits + @ce_head_f64(w.h2, mt4_w(p, MT4_SL_HEAD), raw, mt4_g(p, MT4_SL_HEAD), g.dh2, w.t, ce_meta)
+    var h: i64 = 1
     while h < 4 {
-        // head h predicts symbol t+h, so its target slice is shifted
-        var t: i64 = 0
-        while t < w.t {
-            let tgt = t + h
-            var sym: i64 = 0
-            if tgt < w.t { sym = raw[tgt] }
-            let hrow = @ptr_add(w.h2 as *u8, t * MT4_D * 8) as *f64
-            let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
-            if tgt < w.t {
+        // head h predicts symbol t+h, so it has a target only for t < T - h
+        if low_rank == 1 {
+            // The low-rank Medusa path needs each row's `drow` (p - onehot)
+            // to project through Wd, and the whole-batch kernel does not hand
+            // it back, so this phase keeps the per-position loop.
+            var t: i64 = 0
+            while t < w.t - h {
+                let sym = raw[t + h]
+                let hrow = @ptr_add(w.h2 as *u8, t * MT4_D * 8) as *f64
+                let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
                 total_bits = total_bits + mt4_head_forward(head, hrow, w.logits, sym, 1, drow)
                 let dhrow = @ptr_add(g.dh2 as *u8, t * MT4_D * 8) as *f64
-                // The low-rank Medusa path shares one pair of matrices between
-                // the future heads while it is active, so a future head's
-                // gradient is a projection through Wd instead of a full row.
-                // Every head's gradient w.r.t. h2 goes through the *same*
-                // derivative, so the low-rank phase applies while the future
-                // heads are still the shared pair.
-                if h > 0 and low_rank == 1 {
-                    mt4_head_backward_lowrank_each(p, hrow, drow, dhrow, lrz, lrdz)
-                } else {
-                    mt4_head_backward(p, hrow, drow, h, dhrow)
-                }
+                mt4_head_backward_lowrank_each(p, hrow, drow, dhrow, lrz, lrdz)
+                t = t + 1
             }
-            t = t + 1
+        } else {
+            let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
+            let dhead = @ptr_add(mt4_g(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
+            let tgt = @ptr_add(raw as *u8, h * 8) as *i64
+            total_bits = total_bits + @ce_head_f64(w.h2, head, tgt, dhead, g.dh2, w.t - h, ce_meta)
         }
         h = h + 1
     }
