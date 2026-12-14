@@ -3554,6 +3554,8 @@ pub const IRGen = struct {
                 .unregister_region
             else if (eql(name, "@gemm_f64"))
                 .gemm_f64
+            else if (eql(name, "@ce_head_f64"))
+                .ce_head_f64
             else if (eql(name, "@const_time_eq"))
                 .call_const_time_eq
             else if (eql(name, "@checked_add"))

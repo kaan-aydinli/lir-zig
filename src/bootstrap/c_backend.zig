@@ -543,6 +543,108 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    return 0;
         \\}
         \\
+        \\// @ce_head_f64: fused cross-entropy head. Same validation, traps and
+        \\// 14-term exp / 3-term log2 series as the native kernel blob and the VM.
+        \\static double lir_ce_pow2(int64_t k) {
+        \\    if (k >= 1024) return 1.7976931348623157e308;
+        \\    if (k < -1074) return 0.0;
+        \\    if (k == -1074) return 4.9406564584124654e-324;
+        \\    if (k <= -1022) { uint64_t b = (uint64_t)1 << (unsigned)(k + 1074); double d; memcpy(&d, &b, 8); return d; }
+        \\    uint64_t b = ((uint64_t)(k + 1023)) << 52; double d; memcpy(&d, &b, 8); return d;
+        \\}
+        \\static double lir_ce_exp(double x) {
+        \\    double xc = x;
+        \\    if (xc > 700.0) xc = 700.0;
+        \\    if (xc < -700.0) xc = -700.0;
+        \\    double t = xc * 1.4426950408889634;
+        \\    double lo = floor(t);
+        \\    double frac = t - lo;
+        \\    double y = frac * 0.6931471805599453;
+        \\    double term = 1.0, s = 1.0;
+        \\    for (int64_t k = 1; k <= 14; k++) { term = term * y / (double)k; s = s + term; }
+        \\    return s * lir_ce_pow2((int64_t)lo);
+        \\}
+        \\static double lir_ce_log2(double x) {
+        \\    if (x <= 0.0) return 0.0;
+        \\    uint64_t b; memcpy(&b, &x, 8);
+        \\    int64_t e = (int64_t)((b >> 52) & 2047u) - 1023;
+        \\    double m = x * lir_ce_pow2(-e);
+        \\    if (m < 1.0) { m = m * 2.0; e = e - 1; }
+        \\    double z = (m - 1.0) / (m + 1.0);
+        \\    double z2 = z * z;
+        \\    double l = 2.0 * z * (1.0 + z2 / 3.0 + z2 * z2 / 5.0 + z2 * z2 * z2 / 7.0) * 1.4426950408889634;
+        \\    return (double)e + l;
+        \\}
+        \\static uint64_t lir_ce_head_f64_checked(const double *h2, const double *head,
+        \\                                        const int64_t *targets, double *dhead, double *dh2,
+        \\                                        int64_t n_pos_in, uint64_t meta) {
+        \\    if ((meta >> 49) != 0) lir_gemm_trap();
+        \\    uint64_t v = meta & 0xFFFFFFu, d = (meta >> 24) & 0xFFFFFFu;
+        \\    int backward = (int)((meta >> 48) & 1u);
+        \\    if (v == 0 || d == 0 || v > 512) lir_gemm_trap();
+        \\    if (n_pos_in < 0) lir_gemm_trap();
+        \\    uint64_t n = (uint64_t)n_pos_in;
+        \\    if (d != 0 && n > UINT64_MAX / d) lir_gemm_trap();
+        \\    if (d != 0 && v > UINT64_MAX / d) lir_gemm_trap();
+        \\    uint64_t h2_elems = n * d, head_elems = d * v;
+        \\    if (h2_elems > (UINT64_MAX >> 3) || head_elems > (UINT64_MAX >> 3) || n > (UINT64_MAX >> 3)) lir_gemm_trap();
+        \\    uint64_t h2_bytes = h2_elems * 8, head_bytes = head_elems * 8, tgt_bytes = n * 8;
+        \\    if (h2_bytes != 0 && (uintptr_t)h2 > UINTPTR_MAX - h2_bytes) lir_gemm_trap();
+        \\    if (head_bytes != 0 && (uintptr_t)head > UINTPTR_MAX - head_bytes) lir_gemm_trap();
+        \\    if (tgt_bytes != 0 && (uintptr_t)targets > UINTPTR_MAX - tgt_bytes) lir_gemm_trap();
+        \\    if (backward) {
+        \\        if (head_bytes != 0 && (uintptr_t)dhead > UINTPTR_MAX - head_bytes) lir_gemm_trap();
+        \\        if (h2_bytes != 0 && (uintptr_t)dh2 > UINTPTR_MAX - h2_bytes) lir_gemm_trap();
+        \\        const char *dlo = (const char *)dhead, *dhi = dlo + head_bytes;
+        \\        const char *hlo = (const char *)dh2, *hhi = hlo + h2_bytes;
+        \\        if (head_bytes != 0) {
+        \\            if (h2_bytes != 0) { const char *lo = (const char *)h2, *hi = lo + h2_bytes; if (dlo < hi && lo < dhi) lir_gemm_trap(); }
+        \\            { const char *lo = (const char *)head, *hi = lo + head_bytes; if (dlo < hi && lo < dhi) lir_gemm_trap(); }
+        \\            if (tgt_bytes != 0) { const char *lo = (const char *)targets, *hi = lo + tgt_bytes; if (dlo < hi && lo < dhi) lir_gemm_trap(); }
+        \\            if (h2_bytes != 0) { if (dlo < hhi && hlo < dhi) lir_gemm_trap(); }
+        \\        }
+        \\        if (h2_bytes != 0) {
+        \\            { const char *lo = (const char *)h2, *hi = lo + h2_bytes; if (hlo < hi && lo < hhi) lir_gemm_trap(); }
+        \\            if (head_bytes != 0) { const char *lo = (const char *)head, *hi = lo + head_bytes; if (hlo < hi && lo < hhi) lir_gemm_trap(); }
+        \\            if (tgt_bytes != 0) { const char *lo = (const char *)targets, *hi = lo + tgt_bytes; if (hlo < hi && lo < hhi) lir_gemm_trap(); }
+        \\        }
+        \\    }
+        \\    double total = 0.0;
+        \\    if (n == 0) { uint64_t out; double z = 0.0; memcpy(&out, &z, 8); return out; }
+        \\    double logits[512];
+        \\    double drow[512];
+        \\    for (uint64_t t = 0; t < n; t++) {
+        \\        for (uint64_t j = 0; j < v; j++) {
+        \\            double a = 0.0;
+        \\            for (uint64_t i = 0; i < d; i++) a += h2[t * d + i] * head[i * v + j];
+        \\            logits[j] = a;
+        \\        }
+        \\        double mx = -1000000000.0;
+        \\        for (uint64_t j = 0; j < v; j++) if (logits[j] > mx) mx = logits[j];
+        \\        double den = 0.0;
+        \\        for (uint64_t j = 0; j < v; j++) { double e = lir_ce_exp(logits[j] - mx); logits[j] = e; den += e; }
+        \\        if (den <= 0.0) den = 1.0;
+        \\        int64_t sym = targets[t];
+        \\        int in_range = sym >= 0 && (uint64_t)sym < v;
+        \\        double p_sym = in_range ? logits[sym] / den : 0.0;
+        \\        if (p_sym > 0.0) total += -lir_ce_log2(p_sym);
+        \\        if (backward) {
+        \\            for (uint64_t j = 0; j < v; j++) drow[j] = logits[j] / den;
+        \\            if (in_range) drow[sym] -= 1.0;
+        \\            for (uint64_t i = 0; i < d; i++) {
+        \\                double hv = h2[t * d + i];
+        \\                double s = 0.0;
+        \\                for (uint64_t j = 0; j < v; j++) {
+        \\                    s += drow[j] * head[i * v + j];
+        \\                    dhead[i * v + j] += hv * drow[j];
+        \\                }
+        \\                dh2[t * d + i] += s;
+        \\            }
+        \\        }
+        \\    }
+        \\    uint64_t out; memcpy(&out, &total, 8); return out;
+        \\}
+        \\
         \\static uint64_t lir_malloc(int64_t sz) {
         \\    if (sz <= 0 || sz > (256LL * 1024LL * 1024LL)) lir_trap();
         \\    return lir_alloc_raw((size_t)sz, (size_t)sz, 0u);
@@ -1415,6 +1517,10 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     // backends agree on what traps.
                     .gemm_f64 => try w.print(
                         "    v{d} = lir_gemm_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
+                    .ce_head_f64 => try w.print(
+                        "    v{d} = lir_ce_head_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const int64_t*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
                         .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
                     ),
                     .deref_load, .load_mem => if (inst.unchecked_access)

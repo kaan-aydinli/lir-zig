@@ -289,6 +289,23 @@ pub const IROp = enum {
     // It exists because the decoder's projections are 63 % of a training step
     // measured in scalar f64 GEMV form and the AVX2+FMA shape is ~10x faster.
     gemm_f64,
+    // `ce_head_f64 h2, head, targets, dhead, dh2, n_pos, meta` -> f64 bits.
+    // Fused cross-entropy head: forward softmax cross-entropy over n_pos rows
+    // plus optional backward gradients.
+    //
+    // meta = v | d<<24 | backward<<48. h2 is [n_pos, d] f64, head is [d, v]
+    // row-major f64 (head[i*v + j] is column j), targets is [n_pos] i64 class
+    // indices. Returns the summed -log2(p_sym) as f64 bits. With the backward
+    // bit set, dhead [d, v] receives sum_t h2[t,i]*(p_t - onehot_t) and dh2
+    // [n_pos, d] receives the matching input gradients; dhead and dh2 must not
+    // alias any input or each other (traps). Invalid meta (bits above 48, v==0
+    // or d==0, v > 512, n_pos < 0) traps; n_pos == 0 returns +0.0 after
+    // validation. An out-of-range target symbol has p = 0 and leaves the bits
+    // unchanged for that row.
+    //
+    // Side-effecting like gemm_f64: it writes dhead/dh2 and must not be
+    // reordered across loads or stores.
+    ce_head_f64,
     // Nop
     nop,
 
@@ -334,6 +351,7 @@ pub const IROp = enum {
             .register_region,
             .unregister_region,
             .gemm_f64,
+            .ce_head_f64,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,
@@ -734,6 +752,7 @@ fn formatInst(inst: IRInst, module: *const IRModule, source: []const u8, writer:
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
         .f64_to_bits, .f64_from_bits => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.args[0] }),
         .gemm_f64 => try writer.print("v{d} = gemm_f64 a=v{d} b=v{d} c=v{d} m=v{d} k=v{d} n=v{d} flags=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .ce_head_f64 => try writer.print("v{d} = ce_head_f64 h2=v{d} head=v{d} targets=v{d} dhead=v{d} dh2=v{d} n_pos=v{d} meta=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
         .neg, .fneg, .itof, .uitof, .ftoi, .ftou, .f32_to_f64, .f64_to_f32, .bit_not, .logic_not, .sext8, .sext16, .sext32, .zext8, .zext16, .zext32 => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1 }),
         .select => try writer.print("v{d} = select v{d} ? v{d} : v{d}\n", .{ inst.dest, inst.src1, inst.src2, if (inst.arg_count > 0) inst.args[0] else 0 }),
         .fn_addr => try writer.print("v{d} = fn_addr #{d}\n", .{ inst.dest, inst.callee_fn_idx }),

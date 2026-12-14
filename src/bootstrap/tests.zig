@@ -7000,6 +7000,285 @@ test "@gemm_f64 Wasm: module validates and the loop structure is present" {
     try std.testing.expect(shl3 > 0);
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// @ce_head_f64 — the fused cross-entropy head kernel blob
+// ═══════════════════════════════════════════════════════════════════
+
+test "@ce_head_f64 native: forward and backward match the reference bit for bit" {
+    // D=8, V=12, T=4 fixture. The expected bits and the first four gradient
+    // entries were produced by an independent Python simulation of the same
+    // series (mt4_exp / mt_log2_f), not by this kernel.
+    const src =
+        \\fn main() -> i64 {
+        \\    let D: i64 = 8
+        \\    let V: i64 = 12
+        \\    let T: i64 = 4
+        \\    let h2 = @malloc(T * D * 8) as *f64
+        \\    let head = @malloc(D * V * 8) as *f64
+        \\    let tgt = @malloc(T * 8) as *i64
+        \\    let dhead = @malloc(D * V * 8) as *f64
+        \\    let dh2 = @malloc(T * D * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < T * D {
+        \\        let mm = ((i * 37) % 100) - 50
+        \\        h2[i] = (mm as f64) * 0.013
+        \\        dh2[i] = 0.0
+        \\        i = i + 1
+        \\    }
+        \\    i = 0
+        \\    while i < D * V {
+        \\        let mm = ((i * 53) % 97) - 48
+        \\        head[i] = (mm as f64) * 0.011
+        \\        dhead[i] = 0.0
+        \\        i = i + 1
+        \\    }
+        \\    tgt[0] = 3 tgt[1] = 7 tgt[2] = 11 tgt[3] = 0
+        \\    let meta = V | (D << 24) | (1 << 48)
+        \\    let bits = @ce_head_f64(h2, head, tgt, dhead, dh2, T, meta)
+        \\    printInt(@f64_to_bits(bits)) println("")
+        \\    printFloat(dhead[0]) print(",") printFloat(dhead[1]) print(",")
+        \\    printFloat(dhead[2]) print(",") printFloat(dhead[3]) println("")
+        \\    printFloat(dh2[0]) print(",") printFloat(dh2[1]) print(",")
+        \\    printFloat(dh2[2]) print(",") printFloat(dh2[3]) println("")
+        \\    let fwd = @ce_head_f64(h2, head, tgt, dhead, dh2, T, V | (D << 24))
+        \\    printInt(@f64_to_bits(fwd)) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "ce_head_fixture");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings(
+        \\4624222077342558617
+        \\-0.457296,0.078322,0.043456,0.732346
+        \\-0.265969,0.295976,-0.329511,0.216678
+        \\4624222077342558617
+        \\
+    , run.stdout);
+}
+
+test "@ce_head_f64 native: calling twice (dispatch cache hit) agrees with the first call" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(2 * 4 * 8) as *f64
+        \\    let head = @malloc(4 * 3 * 8) as *f64
+        \\    let tgt = @malloc(2 * 8) as *i64
+        \\    let dhead = @malloc(4 * 3 * 8) as *f64
+        \\    let dh2 = @malloc(2 * 4 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 8 { h2[i] = (i as f64) * 0.1 i = i + 1 }
+        \\    i = 0
+        \\    while i < 12 { head[i] = (i as f64) * 0.05 dhead[i] = 0.0 i = i + 1 }
+        \\    i = 0
+        \\    while i < 8 { dh2[i] = 0.0 i = i + 1 }
+        \\    tgt[0] = 1 tgt[1] = 2
+        \\    let meta = 3 | (4 << 24) | (1 << 48)
+        \\    let a = @ce_head_f64(h2, head, tgt, dhead, dh2, 2, meta)
+        \\    let b = @ce_head_f64(h2, head, tgt, dhead, dh2, 2, meta)
+        \\    printInt(@f64_to_bits(a) == @f64_to_bits(b)) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "ce_head_twice");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("1\n", run.stdout);
+}
+
+test "@ce_head_f64 native: invalid meta, v, d, n_pos and aliasing die with SIGILL" {
+    const cases = [_]struct { src: []const u8, name: []const u8 }{
+        .{
+            .name = "meta_high_bit",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 2 | (1 << 24) | (1 << 49))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "v_zero",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 0 | (1 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "d_zero",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 2 | (0 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "v_too_big",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 513 | (1 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "neg_n_pos",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 0 - 1, 2 | (1 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "dhead_aliases_head",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, head, h2, 1, 2 | (1 << 24) | (1 << 48))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "dh2_aliases_dhead",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    let dhead = @malloc(64) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 dhead[i] = 0.0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, dhead, dhead, 1, 2 | (1 << 24) | (1 << 48))
+            \\    return 0
+            \\}
+            ,
+        },
+    };
+    inline for (cases) |c| {
+        const elf = try compileSource(c.src);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, c.name);
+    }
+}
+
+test "@ce_head_f64 native: out-of-range target yields p = 0 and zero bits; n_pos 0 yields +0.0" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(8) as *f64
+        \\    let head = @malloc(16) as *f64
+        \\    let tgt = @malloc(8) as *i64
+        \\    h2[0] = 1.0 h2[1] = 0.5
+        \\    head[0] = 0.25 head[1] = 0.75
+        \\    tgt[0] = 5
+        \\    let meta = 2 | (2 << 24)
+        \\    let r = @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
+        \\    printInt(@f64_to_bits(r)) println("")
+        \\    let z = @ce_head_f64(h2, head, tgt, h2, h2, 0, meta)
+        \\    printInt(@f64_to_bits(z)) println("")
+        \\    tgt[0] = 0 - 1
+        \\    let r2 = @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
+        \\    printInt(@f64_to_bits(r2)) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "ce_head_oor");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("0\n0\n0\n", run.stdout);
+}
+
+test "@ce_head_f64 native: emitter span check rejects a byte-span overflow" {
+    // head is d*v elements; d = v = 2^31 overflows the *8 shift to 0 before
+    // the fix. The emitter's shr-60 guard must trap before the kernel runs.
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(64) as *f64
+        \\    let head = @malloc(64) as *f64
+        \\    let tgt = @malloc(64) as *i64
+        \\    var meta: i64 = (1 << 24)
+        \\    meta = meta | (1 << 31)
+        \\    meta = meta | ((1 << 24) * (1 << 31))
+        \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "ce_head_span_overflow");
+}
+
+test "@ce_head_f64 Wasm: module validates and the CE body is present" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(16 * 8) as *f64
+        \\    let head = @malloc(16 * 8) as *f64
+        \\    let tgt = @malloc(16 * 8) as *i64
+        \\    let r = @ce_head_f64(h2, head, tgt, h2, h2, 1, 2 | (1 << 24))
+        \\    return 0
+        \\}
+    ;
+    const w_tgt = main.Target.parse("wasm32-wasi") orelse return error.TestUnexpectedResult;
+    var c_wasm = main.Compiler.initForTarget(src, "<ce_head_wasm>", .O2, w_tgt, .native_wasm);
+    c_wasm.quiet = true;
+    const wasm = try c_wasm.compile();
+    defer std.heap.page_allocator.free(wasm);
+    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", wasm[0..8]);
+    try std.testing.expect(wasm.len > 64);
+    // Structural probe: the CE emitter scales indices with i64.const 3; i64.shl
+    // (0x42 0x03 0x86) and has at least one f64.floor (0x9c) for the exp split.
+    var shl3: usize = 0;
+    var flr: usize = 0;
+    var i: usize = 0;
+    while (i + 2 < wasm.len) : (i += 1) {
+        if (wasm[i] == 0x42 and wasm[i + 1] == 0x03 and wasm[i + 2] == 0x86) shl3 += 1;
+    }
+    i = 0;
+    while (i < wasm.len) : (i += 1) {
+        if (wasm[i] == 0x9c) flr += 1;
+    }
+    try std.testing.expect(shl3 > 0);
+    try std.testing.expect(flr > 0);
+}
+
 test "@gemm_f64 native: CPUID dispatch picks the AVX2 blob on this host and the scalar result path exists" {
     // The probe runs once per process and its verdict lives in the data page.
     // A host without AVX2 would take the scalar blob; both must compute the

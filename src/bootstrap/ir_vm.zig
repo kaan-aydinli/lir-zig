@@ -504,6 +504,171 @@ pub const VMState = struct {
         return 0;
     }
 
+    /// 2^k as f64, exact exponent-field construction; mirrors `mt_pow2_int`.
+    fn vmPow2Int(k: i64) f64 {
+        if (k >= 1024) return @bitCast(@as(u64, 0x7FEFFFFFFFFFFFFF));
+        if (k < -1074) return 0.0;
+        if (k == -1074) return @bitCast(@as(u64, 0x1));
+        if (k <= -1022) {
+            const sh: u6 = @intCast(k + 1074);
+            return @bitCast(@as(u64, 1) << sh);
+        }
+        const e: u64 = @intCast(k + 1023);
+        return @bitCast(e << 52);
+    }
+
+    /// exp(x): clamp +-700, k = floor(x/ln2), 14-term Taylor in y = x - k*ln2.
+    /// Mirrors `mt4_exp` and the kernel blob's `expScalar`.
+    fn vmExp(x: f64) f64 {
+        var xc = x;
+        if (xc > 700.0) xc = 700.0;
+        if (xc < -700.0) xc = -700.0;
+        const t = xc * @as(f64, @bitCast(@as(u64, 0x3FF71547652B82FE)));
+        const lo = @floor(t);
+        const frac = t - lo;
+        const y = frac * @as(f64, @bitCast(@as(u64, 0x3FE62E42FEFA39EF)));
+        var term: f64 = 1.0;
+        var s: f64 = 1.0;
+        var k: i64 = 1;
+        while (k <= 14) : (k += 1) {
+            term = term * y / @as(f64, @as(f64, @floatFromInt(k)));
+            s = s + term;
+        }
+        return s * vmPow2Int(@intFromFloat(lo));
+    }
+
+    /// log2(x) for x > 0: exponent field + 3-term series in z = (m-1)/(m+1).
+    /// Mirrors `mt_log2_f` and the kernel blob's `log2Scalar`.
+    fn vmLog2(x: f64) f64 {
+        if (x <= 0.0) return 0.0;
+        const b: u64 = @bitCast(x);
+        var e: i64 = @as(i64, @intCast((b >> 52) & 2047)) - 1023;
+        var m = x * vmPow2Int(0 - e);
+        if (m < 1.0) {
+            m = m * 2.0;
+            e = e - 1;
+        }
+        const z = (m - 1.0) / (m + 1.0);
+        const z2 = z * z;
+        const c3: f64 = @bitCast(@as(u64, 0x3FD5555555555555));
+        const c5: f64 = @bitCast(@as(u64, 0x3FC999999999999A));
+        const c7: f64 = @bitCast(@as(u64, 0x3FC2492492492492));
+        const inv_ln2: f64 = @bitCast(@as(u64, 0x3FF71547652B82FE));
+        const l = 2.0 * z * (1.0 + z2 * c3 + z2 * z2 * c5 + z2 * z2 * z2 * c7) * inv_ln2;
+        return @as(f64, @floatFromInt(e)) + l;
+    }
+
+    /// @ce_head_f64 reference implementation: row-by-row scalar softmax
+    /// cross-entropy over `n_pos` rows with optional backward gradients.
+    /// Same validation, same traps, same aliasing rules and the same 14-term
+    /// exp / 3-term log2 series as the native kernel blob, so the VM defines
+    /// the semantics the other backends reproduce.
+    fn ceHeadF64(
+        self: *VMState,
+        h2: u64,
+        head: u64,
+        targets: u64,
+        dhead: u64,
+        dh2: u64,
+        n_pos_in: i64,
+        meta: u64,
+    ) VMError!u64 {
+        if ((meta >> 49) != 0) return error.Trap;
+        const v64: u64 = meta & 0xFFFFFF;
+        const d64: u64 = (meta >> 24) & 0xFFFFFF;
+        const backward = ((meta >> 48) & 1) != 0;
+        if (v64 == 0 or d64 == 0 or v64 > 512) return error.Trap;
+        if (n_pos_in < 0) return error.Trap;
+        const n_pos: usize = @intCast(n_pos_in);
+        const d: usize = @intCast(d64);
+        const v: usize = @intCast(v64);
+
+        const h2_elems = std.math.mul(usize, n_pos, d) catch return error.Trap;
+        const head_elems = std.math.mul(usize, d, v) catch return error.Trap;
+        if (h2_elems > (std.math.maxInt(usize) >> 3) or
+            head_elems > (std.math.maxInt(usize) >> 3) or
+            n_pos > (std.math.maxInt(usize) >> 3)) return error.Trap;
+        const h2_bytes = h2_elems * 8;
+        const head_bytes = head_elems * 8;
+        const tgt_bytes = n_pos * 8;
+
+        if (h2_bytes != 0 and h2 > std.math.maxInt(u64) - h2_bytes) return error.Trap;
+        if (head_bytes != 0 and head > std.math.maxInt(u64) - head_bytes) return error.Trap;
+        if (tgt_bytes != 0 and targets > std.math.maxInt(u64) - tgt_bytes) return error.Trap;
+
+        if (backward) {
+            if (head_bytes != 0 and dhead > std.math.maxInt(u64) - head_bytes) return error.Trap;
+            if (h2_bytes != 0 and dh2 > std.math.maxInt(u64) - h2_bytes) return error.Trap;
+            if (head_bytes != 0) {
+                if (h2_bytes != 0 and rangesOverlap(dhead, head_bytes, h2, h2_bytes)) return error.Trap;
+                if (rangesOverlap(dhead, head_bytes, head, head_bytes)) return error.Trap;
+                if (tgt_bytes != 0 and rangesOverlap(dhead, head_bytes, targets, tgt_bytes)) return error.Trap;
+                if (h2_bytes != 0 and rangesOverlap(dhead, head_bytes, dh2, h2_bytes)) return error.Trap;
+            }
+            if (h2_bytes != 0) {
+                if (rangesOverlap(dh2, h2_bytes, h2, h2_bytes)) return error.Trap;
+                if (head_bytes != 0 and rangesOverlap(dh2, h2_bytes, head, head_bytes)) return error.Trap;
+                if (tgt_bytes != 0 and rangesOverlap(dh2, h2_bytes, targets, tgt_bytes)) return error.Trap;
+            }
+        }
+
+        if (n_pos == 0) return @bitCast(@as(f64, 0.0));
+
+        var logits: [512]f64 = undefined;
+        var drow: [512]f64 = undefined;
+        var total: f64 = 0.0;
+        var t: usize = 0;
+        while (t < n_pos) : (t += 1) {
+            var j: usize = 0;
+            while (j < v) : (j += 1) {
+                var a: f64 = 0.0;
+                var i: usize = 0;
+                while (i < d) : (i += 1) {
+                    a += try self.loadF64(h2, t * d + i) * try self.loadF64(head, i * v + j);
+                }
+                logits[j] = a;
+            }
+            var mx: f64 = -1000000000.0;
+            j = 0;
+            while (j < v) : (j += 1) {
+                if (logits[j] > mx) mx = logits[j];
+            }
+            var den: f64 = 0.0;
+            j = 0;
+            while (j < v) : (j += 1) {
+                const e = vmExp(logits[j] - mx);
+                logits[j] = e;
+                den += e;
+            }
+            if (den <= 0.0) den = 1.0;
+            const sym = @as(i64, @bitCast(try self.readU64(targets + t * 8)));
+            const in_range = sym >= 0 and @as(u64, @intCast(sym)) < v64;
+            var p_sym: f64 = 0.0;
+            if (in_range) p_sym = logits[@intCast(sym)] / den;
+            if (p_sym > 0.0) total += 0.0 - vmLog2(p_sym);
+            if (backward) {
+                j = 0;
+                while (j < v) : (j += 1) drow[j] = logits[j] / den;
+                if (in_range) drow[@intCast(sym)] -= 1.0;
+                var i: usize = 0;
+                while (i < d) : (i += 1) {
+                    const hv = try self.loadF64(h2, t * d + i);
+                    var s: f64 = 0.0;
+                    j = 0;
+                    while (j < v) : (j += 1) {
+                        const hv_j = try self.loadF64(head, i * v + j);
+                        s += drow[j] * hv_j;
+                        const cur = try self.loadF64(dhead, i * v + j);
+                        try self.storeF64(dhead, i * v + j, cur + hv * drow[j]);
+                    }
+                    const cur2 = try self.loadF64(dh2, t * d + i);
+                    try self.storeF64(dh2, t * d + i, cur2 + s);
+                }
+            }
+        }
+        return @bitCast(total);
+    }
+
     fn rangesOverlap(x: u64, x_len: usize, y: u64, y_len: usize) bool {
         const x_hi = x +% @as(u64, @intCast(x_len));
         const y_hi = y +% @as(u64, @intCast(y_len));
@@ -741,6 +906,16 @@ pub const VMState = struct {
                         vregs[inst.args[2]],
                         @bitCast(vregs[inst.args[3]]),
                         @bitCast(vregs[inst.args[4]]),
+                        @bitCast(vregs[inst.args[5]]),
+                        vregs[inst.args[6]],
+                    ),
+                    // @ce_head_f64: reference implementation (see ceHeadF64).
+                    .ce_head_f64 => vregs[inst.dest] = try self.ceHeadF64(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        vregs[inst.args[2]],
+                        vregs[inst.args[3]],
+                        vregs[inst.args[4]],
                         @bitCast(vregs[inst.args[5]]),
                         vregs[inst.args[6]],
                     ),

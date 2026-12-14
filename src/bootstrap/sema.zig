@@ -444,6 +444,7 @@ pub const builtins = [_]BuiltinSpec{
     .{ .name = "@register_region", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@unregister_region", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@gemm_f64", .min_args = 7, .max_args = 7, .ret = SemaType.i64_t },
+    .{ .name = "@ce_head_f64", .min_args = 7, .max_args = 7, .ret = SemaType.f64_t },
     .{ .name = "@const_time_eq", .min_args = 3, .max_args = 3, .ret = .bool },
     .{ .name = "@checked_add", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@checked_sub", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },

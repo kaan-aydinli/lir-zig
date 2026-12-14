@@ -36,7 +36,17 @@ ZIG = os.environ.get("ZIG", "zig")
 KERNELS = [
     ("gemm_avx2_native.zig", "x86_64_v3", "gemm_avx2_text.bin"),
     ("gemm_scalar_native.zig", "x86_64", "gemm_scalar_text.bin"),
+    ("ce_head_avx2_native.zig", "x86_64_v3", "ce_head_avx2_text.bin"),
+    ("ce_head_scalar_native.zig", "x86_64", "ce_head_scalar_text.bin"),
 ]
+
+# (blob file in src/bootstrap, zig module that pins its length)
+LEN_MODULE = {
+    "gemm_avx2_text.bin": "gemm_blob.zig",
+    "gemm_scalar_text.bin": "gemm_blob.zig",
+    "ce_head_avx2_text.bin": "ce_head_blob.zig",
+    "ce_head_scalar_text.bin": "ce_head_blob.zig",
+}
 
 
 def run(argv):
@@ -82,14 +92,17 @@ def main() -> int:
         print(f"ok   {src:<26} cpu={cpu:<10} relocs={n_rel} -> {out} ({sizes[out]} bytes)")
         os.remove(obj)
 
-    # Pin the lengths in gemm_blob.zig.
-    blob_zig = os.path.join(ROOT, "src", "bootstrap", "gemm_blob.zig")
-    text = open(blob_zig).read()
-    for out, n in sizes.items():
-        ident = out.replace("_text.bin", "")
-        text = re.sub(rf"pub const {ident}_len: usize = \d+;",
-                      f"pub const {ident}_len: usize = {n};", text)
-    open(blob_zig, "w").write(text)
+    # Pin the lengths in the module that embeds each blob.
+    for mod in sorted(set(LEN_MODULE.values())):
+        blob_zig = os.path.join(ROOT, "src", "bootstrap", mod)
+        text = open(blob_zig).read()
+        for out, n in sizes.items():
+            if LEN_MODULE.get(out) != mod:
+                continue
+            ident = out.replace("_text.bin", "")
+            text = re.sub(rf"pub const {ident}_len: usize = \d+;",
+                          f"pub const {ident}_len: usize = {n};", text)
+        open(blob_zig, "w").write(text)
     return 0 if ok else 1
 
 

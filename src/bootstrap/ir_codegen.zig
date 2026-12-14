@@ -48,6 +48,7 @@ const util = @import("util.zig");
 const ir_mod = @import("ir.zig");
 const sha256_blob = @import("sha256_blob.zig");
 const gemm_blob = @import("gemm_blob.zig");
+const ce_head_blob = @import("ce_head_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -152,6 +153,7 @@ const TargetKind = enum(u8) {
     register_region_fn,
     unregister_region_fn,
     gemm_f64_fn,
+    ce_head_f64_fn,
     split_fn,
     array_new_fn,
     array_push_fn,
@@ -289,6 +291,8 @@ pub const IRCodegen = struct {
     chk_ptr_n_offset: u32 = 0,
     gemm_f64_offset: u32 = 0,
     uses_gemm_f64: bool = false,
+    ce_head_f64_offset: u32 = 0,
+    uses_ce_head_f64: bool = false,
     chk_cfi_offset: u32 = 0,
     cfi_table_rodata_off: u32 = 0,
     cfi_targets: [ir_mod.MAX_FNS]u32 = .{0} ** ir_mod.MAX_FNS,
@@ -577,6 +581,8 @@ pub const IRCodegen = struct {
         self.chk_ptr_n_offset = 0;
         self.gemm_f64_offset = 0;
         self.uses_gemm_f64 = false;
+        self.ce_head_f64_offset = 0;
+        self.uses_ce_head_f64 = false;
         self.register_region_offset = 0;
         self.unregister_region_offset = 0;
         self.chk_cfi_offset = 0;
@@ -4637,6 +4643,9 @@ pub const IRCodegen = struct {
                     if (scan_b.insts[scan_ii].op == .gemm_f64) {
                         self.uses_gemm_f64 = true;
                     }
+                    if (scan_b.insts[scan_ii].op == .ce_head_f64) {
+                        self.uses_ce_head_f64 = true;
+                    }
                 }
                 if (self.uses_popcount) break;
             }
@@ -4672,6 +4681,7 @@ pub const IRCodegen = struct {
         self.emitChanRoutines();
         self.emitAssertFailRoutine();
         if (self.uses_gemm_f64) self.emitGemmBlobRoutine();
+        if (self.uses_ce_head_f64) self.emitCeHeadBlobRoutine();
         self.reserveCfiTable();
         self.emitCfiRoutine();
 
@@ -9580,6 +9590,31 @@ pub const IRCodegen = struct {
                 self.addRspImm(16);
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
+            // @ce_head_f64: fused cross-entropy head. Same shape as @gemm_f64
+            // (validation first, then a 7-argument SysV call through the
+            // dispatched blob) but the dimensions come packed in `meta` rather
+            // than as separate operands, and the result is f64 bits in rax.
+            //
+            // The kernel validates meta, dimensions and aliasing itself; the
+            // emitter additionally proves the five byte spans are live memory
+            // via __lir_chk_ptr_n before any unchecked kernel load or store.
+            .ce_head_f64 => {
+                self.emitCeHeadValidation(&inst.args);
+                self.subRspImm(8);
+                self.loadVregToReg(inst.args[6], 0);
+                self.pushReg(0);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.ce_head_f64_fn, 0);
+                self.addRspImm(16);
+                // The kernel returns the f64 in xmm0 (SysV); the IR carries
+                // f64 as bits in a GPR, so move it across before storing.
+                self.emit8(0x66);
+                self.emit8(0x48);
+                self.emit8(0x0F);
+                self.emit8(0x7E);
+                self.emit8(0xC0); // movq rax, xmm0
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
             .register_region, .unregister_region => {
                 self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
                 self.emitCallReloc(if (inst.op == .register_region) .register_region_fn else .unregister_region_fn, 0);
@@ -10464,6 +10499,153 @@ pub const IRCodegen = struct {
         self.emit8(3); // shl rax, 3
         self.movRegReg(6, 0); // rsi = len
         self.emitCheckPtrLenRegs(7, 6);
+    }
+
+    /// shr r64<reg>, imm8 (REX.W C1 /5 ib)
+    fn emitShrImmReg(self: *IRCodegen, reg: u8, sh: u8) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE8 | (reg & 7));
+        self.emit8(sh);
+    }
+
+    /// and r64<reg>, imm32 sign-extended (REX.W 81 /4 id)
+    fn emitAndImmReg(self: *IRCodegen, reg: u8, imm: u32) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0x81);
+        self.emit8(0xE0 | (reg & 7));
+        self.emit32(imm);
+    }
+
+    /// Trap (ud2) when the previous compare/test satisfied `cc`. The jump
+    /// skips the ud2 on the inverted condition; `cc` is the condition that
+    /// means "invalid", e.g. 0x4 = jz for "is zero".
+    fn emitTrapIf(self: *IRCodegen, cc: u8) void {
+        const ok = self.emitJccReloc(cc ^ 1, .code_offset, 0, 0);
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.relocs[ok].target_id = self.code_len;
+    }
+
+    /// Span-check one `@ce_head_f64` buffer. The length (in elements) is one of
+    ///   .n_times_d  n_pos * d       (h2, dh2)
+    ///   .n          n_pos           (targets)
+    ///   .d_times_v  d * v           (head, dhead)
+    /// with d and v saved on the stack by emitCeHeadValidation at [rsp+8] and
+    /// [rsp+16], and n_pos reloaded from its vreg on every check because
+    /// __lir_chk_ptr_n clobbers every caller-saved GPR.
+    const CeSpanMode = enum { n_times_d, n, d_times_v };
+
+    fn emitCeHeadSpanCheck(self: *IRCodegen, args: []const u16, ptr_v: u16, mode: CeSpanMode) void {
+        self.loadVregToReg(ptr_v, 7); // rdi = ptr
+        switch (mode) {
+            .n_times_d => {
+                self.loadVregToReg(args[5], 0); // rax = n_pos
+                self.emitMemLoadDisp(2, 4, 8); // rdx = d
+                self.emitImulRegReg(0, 2);
+            },
+            .n => {
+                self.loadVregToReg(args[5], 0);
+            },
+            .d_times_v => {
+                self.emitMemLoadDisp(0, 4, 8); // rax = d (pushed first)
+                self.emitMemLoadDisp(2, 4, 0); // rdx = v (pushed last)
+                self.emitImulRegReg(0, 2);
+            },
+        }
+        // A wrapped product is not a length.
+        const span_ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.relocs[span_ok].target_id = self.code_len;
+        // `imul` + `jno` does not bound the `* 8` shift: elems >= 2^60 would
+        // wrap the byte span. Reject before the shift.
+        self.movRegReg(2, 0); // rdx = rax
+        self.emitShrImmReg(2, 60);
+        self.emitRex(2, 2);
+        self.emit8(0x85);
+        self.emitModRM(3, 2, 2); // test rdx, rdx
+        self.emitTrapIf(0x5); // jnz -> trap
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3); // shl rax, 3
+        self.movRegReg(6, 0); // rsi = len
+        self.emitCheckPtrLenRegs(7, 6);
+    }
+
+    /// Validate a @ce_head_f64 call's meta and prove every touched byte span
+    /// is live memory. Leaves the stack exactly as it found it.
+    ///
+    /// meta = v | d<<24 | backward<<48; any bit above 48, v==0, d==0, v>512 or
+    /// n_pos<0 traps. When the backward bit is set, dhead and dh2 are also
+    /// span-checked (the kernel traps on aliasing with inputs or each other).
+    ///
+    /// d and v are pushed on the stack because __lir_chk_ptr_n clobbers every
+    /// caller-saved GPR; the vregs stay in memory, so n_pos, the meta and the
+    /// pointers are reloaded from their vregs for each check.
+    fn emitCeHeadValidation(self: *IRCodegen, args: []const u16) void {
+        // meta >> 49 != 0 -> trap
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 49);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x5); // jnz -> trap
+
+        // d = (meta >> 24) & 0xFFFFFF -> r1 ; v = meta & 0xFFFFFF -> r2
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 24);
+        self.emitAndImmReg(1, 0xFFFFFF);
+        self.movRegReg(2, 0);
+        self.emitAndImmReg(2, 0xFFFFFF);
+
+        // v == 0 -> trap
+        self.emitRex(2, 2);
+        self.emit8(0x85);
+        self.emitModRM(3, 2, 2);
+        self.emitTrapIf(0x4); // jz
+        // d == 0 -> trap
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // jz
+        // v > 512 -> trap (unsigned above)
+        self.emitCmpRegImm32(2, 512);
+        self.emitTrapIf(0x7); // ja
+        // n_pos < 0 -> trap
+        self.loadVregToReg(args[5], 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0x8); // js
+
+        // Keep d and v across the span checks: [rsp+8] = d, [rsp+16] = v.
+        self.pushReg(1);
+        self.pushReg(2);
+
+        // Forward inputs: h2 (n*d), targets (n), head (d*v).
+        self.emitCeHeadSpanCheck(args, args[0], .n_times_d);
+        self.emitCeHeadSpanCheck(args, args[2], .n);
+        self.emitCeHeadSpanCheck(args, args[1], .d_times_v);
+
+        // Backward outputs only when the backward bit is set: dhead (d*v),
+        // dh2 (n*d).
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 48);
+        self.emitAndImmReg(1, 1);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        const skip_bwd = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz -> skip
+        self.emitCeHeadSpanCheck(args, args[3], .d_times_v);
+        self.emitCeHeadSpanCheck(args, args[4], .n_times_d);
+        self.relocs[skip_bwd].target_id = self.code_len;
+
+        self.popReg(2);
+        self.popReg(1);
     }
 
     fn emitCheckPtrLenRegs(self: *IRCodegen, ptr_reg: u8, len_reg: u8) void {
@@ -14575,7 +14757,22 @@ pub const IRCodegen = struct {
     /// two points inside this routine is stable across short-jump relaxation
     /// because there are no relaxable relocations in the region.
     fn emitGemmBlobRoutine(self: *IRCodegen) void {
-        self.gemm_f64_offset = self.code_len;
+        self.emitAvx2DispatchRoutine(gemm_blob.gemm_avx2_text, gemm_blob.gemm_scalar_text, &self.gemm_f64_offset);
+    }
+
+    /// __lir_ce_head_f64 — the AVX2/scalar dispatcher for `@ce_head_f64`.
+    /// Shares the cached CPU probe and the same two-blob split as @gemm_f64.
+    fn emitCeHeadBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(ce_head_blob.ce_head_avx2_text, ce_head_blob.ce_head_scalar_text, &self.ce_head_f64_offset);
+    }
+
+    /// Emit a CPUID+XGETBV-probing dispatcher that tail-jumps into the AVX2
+    /// blob or the SSE2-baseline blob. Both blobs must be position-independent
+    /// with 0 `.text` relocations; the probe verdict is cached in
+    /// `DATA_VADDR + GEMM_CPU_CACHE_SLOT`, shared by every kernel family since
+    /// the four CPU features it tests are the same for all of them.
+    fn emitAvx2DispatchRoutine(self: *IRCodegen, comptime avx2_blob: []const u8, comptime scalar_blob: []const u8, offset_out: *u32) void {
+        offset_out.* = self.code_len;
 
         // Pending 32-bit displacements to patch after the blobs are laid out:
         // jz probe, je avx2 (cached), jmp scalar (cached), and the jz/jne
@@ -14701,9 +14898,9 @@ pub const IRCodegen = struct {
 
         // ── the two blobs ───────────────────────────────────────────────
         const avx2_target = self.code_len;
-        for (gemm_blob.gemm_avx2_text) |b| self.emit8(b);
+        for (avx2_blob) |b| self.emit8(b);
         const scalar_target = self.code_len;
-        for (gemm_blob.gemm_scalar_text) |b| self.emit8(b);
+        for (scalar_blob) |b| self.emit8(b);
 
         // ── patch every relative jump ───────────────────────────────────
         for (0..patch_n) |i| self.patchRel32(patch_pos[i], patch_to[i]);
@@ -14840,6 +15037,7 @@ pub const IRCodegen = struct {
             .register_region_fn => self.register_region_offset,
             .unregister_region_fn => self.unregister_region_offset,
             .gemm_f64_fn => self.gemm_f64_offset,
+            .ce_head_f64_fn => self.ce_head_f64_offset,
             .split_fn => self.split_offset,
             .array_new_fn => self.array_new_offset,
             .array_push_fn => self.array_push_offset,
@@ -14970,6 +15168,7 @@ pub const IRCodegen = struct {
             self.register_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.register_region_offset);
             self.unregister_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.unregister_region_offset);
             self.gemm_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.gemm_f64_offset);
+            self.ce_head_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.ce_head_f64_offset);
             self.split_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.split_offset);
             self.array_new_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_new_offset);
             self.array_push_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_push_offset);

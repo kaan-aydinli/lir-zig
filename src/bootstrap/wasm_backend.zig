@@ -763,7 +763,11 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
     // slot that the kernel had written as an f64.
     const gemm_scratch_base: u32 = phi_tmp_base + n_phi_tmps;
     const n_gemm_scratch: u32 = 8;
-    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch;
+    // @ce_head_f64 needs more temporaries than the gemm loop (the two 512-entry
+    // row buffers are malloc'd, everything else is a local).
+    const ce_scratch_base: u32 = gemm_scratch_base + n_gemm_scratch;
+    const n_ce_scratch: u32 = 32;
+    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch + n_ce_scratch;
 
     const i32_base: u32 = pcount + total_extra_i64;
     const l_pc: u32 = i32_base + 0;
@@ -1626,6 +1630,7 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                 // computes. It must be listed explicitly: the `else` arm would
                 // emit `unreachable` and the module would trap on load.
                 .gemm_f64 => try emitGemmF64(&b, vreg_base, inst, gemm_scratch_base),
+                .ce_head_f64 => try emitCeHeadF64(&b, vreg_base, inst, ce_scratch_base),
                 else => try b.b(OP_UNREACHABLE),
             }
         }
@@ -1925,6 +1930,740 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
 }
 
 /// Trap when [c, c + m*n*8) overlaps [x, x + elems(x)*8).
+
+// ── @ce_head_f64 for Wasm ───────────────────────────────────────────────
+//
+// The reference arithmetic the VM and C backends run, with the same
+// validation and the same traps. Wasm has no libm import, so exp and log2 are
+// the same series the native kernel blob uses; the libc `floor` is not
+// available either, but `f64.floor` is a Wasm opcode.
+//
+// Scratch locals (all i64), `sc` = scratch + i:
+//   0 v    1 d    2 back  3 t    4 j    5 i    6 total(bits)
+//   7 logits  8 drow  9 mx(bits)  10 den(bits)  11 sym  12 in_range
+//  13 tf0 14 tf1 15 tf2 16 addr 17 ti0 18 ti1 19 ti2 20 ti3
+//  21 e0 22 e1 23 e2 24 e3 25 e4 26 e5 27 e6 28 e7
+//
+// logits and drow are v doubles each, malloc'd for the call and freed at the
+// end; Wasm is the portability backend, not the measured one.
+inline fn wf64Addr(b: *Buf, base_l: u32, idx_l: u32) !void {
+    try b.lget(base_l);
+    try b.lget(idx_l);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+}
+
+inline fn wf64Load(b: *Buf, addr_l: u32, out_bits: u32) !void {
+    try b.lget(addr_l);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.lset(out_bits);
+}
+
+inline fn wf64Store(b: *Buf, addr_l: u32, val_bits: u32) !void {
+    try b.lget(addr_l);
+    try b.b(OP_I32_WRAP_I64);
+    try b.lget(val_bits);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.memop(OP_F64_STORE, 3, 0);
+}
+
+
+/// Convert an i64 value already on the stack into an i32 condition
+/// (i64.ne 0), which is what Wasm `if` and `br_if` require.
+inline fn wCond(b: *Buf) !void {
+    try b.i64c(0);
+    try b.b(OP_I64_NE);
+}
+
+/// push the f64-bits local `val` as an f64 value
+inline fn wf64(b: *Buf, val: u32) !void {
+    try b.lget(val);
+    try b.b(OP_F64_REINTERPRET_I64);
+}
+
+/// pop an f64 on the stack into the bits local `dst`
+inline fn wf64StoreLocal(b: *Buf, dst: u32) !void {
+    try b.b(OP_I64_REINTERPRET_F64);
+    try b.lset(dst);
+}
+
+/// a plain i64 local = local + imm
+inline fn waddImm(b: *Buf, loc: u32, imm: i64) !void {
+    try b.lget(loc);
+    try b.i64c(imm);
+    try b.b(OP_I64_ADD);
+    try b.lset(loc);
+}
+
+/// loop condition: if loc >= lim jump past the loop (br_if 1 from inside a
+/// `block { loop { ... } }`). `loc` and `lim` are i64 locals; the comparison
+/// already yields an i32 condition.
+inline fn wloopBreakGe(b: *Buf, loc: u32, lim: u32) !void {
+    try b.lget(loc);
+    try b.lget(lim);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(1);
+}
+
+/// Inline exp(x) on f64 bits: xin -> xout. clobbers e0..e4.
+fn emitWasmCeExp(b: *Buf, xin: u32, xout: u32, e0: u32, e1: u32, e2: u32, e3: u32, e4: u32) !void {
+    // clamp x to [-700, 700]: e0 = xc
+    try b.lget(xin);
+    try b.b(OP_F64_REINTERPRET_I64);
+    try b.f64Const(700.0);
+    try b.b(OP_F64_GT);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.i64c(@bitCast(@as(u64, 0x4085E00000000000)));
+    try b.b(OP_ELSE);
+    try b.lget(xin);
+    try b.b(OP_END);
+    try b.lset(e0);
+    try wf64(b, e0);
+    try b.f64Const(-700.0);
+    try b.b(OP_F64_LT);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.i64c(@bitCast(@as(u64, 0xC085E00000000000)));
+    try b.b(OP_ELSE);
+    try b.lget(e0);
+    try b.b(OP_END);
+    try b.lset(e0);
+
+    // t = xc * invln2 -> e1 ; lo = floor(t) -> e2 ; frac = t - lo -> e3
+    try wf64(b, e0);
+    try b.f64Const(@bitCast(@as(u64, 0x3FF71547652B82FE)));
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e1);
+    try wf64(b, e1);
+    try b.b(OP_F64_FLOOR);
+    try wf64StoreLocal(b, e2);
+    try wf64(b, e1);
+    try wf64(b, e2);
+    try b.b(OP_F64_SUB);
+    try b.f64Const(@bitCast(@as(u64, 0x3FE62E42FEFA39EF)));
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e3); // y
+
+    // term = 1, sum = 1 -> e4=term, xout=sum (temporarily)
+    try b.i64c(@bitCast(@as(u64, 0x3FF0000000000000)));
+    try b.lset(e4);
+    try b.i64c(@bitCast(@as(u64, 0x3FF0000000000000)));
+    try b.lset(xout);
+    try b.i64c(1);
+    try b.lset(e0); // k
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try b.lget(e0);
+    try b.i64c(14);
+    try b.b(OP_I64_GT_S);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(1);
+    // term = term * y / f64(k)
+    try wf64(b, e4);
+    try wf64(b, e3);
+    try b.b(OP_F64_MUL);
+    try b.lget(e0);
+    try b.b(OP_F64_CONVERT_I64_S);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, e4);
+    // sum = sum + term
+    try wf64(b, xout);
+    try wf64(b, e4);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, xout);
+    try waddImm(b, e0, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // scale by 2^lo: lo_i = trunc(lo)
+    try wf64(b, e2);
+    try b.b(OP_I64_TRUNC_F64_S);
+    try b.lset(e1); // lo_i
+    // if lo_i >= 1024 -> DBL_MAX ; if lo_i < -1074 -> 0 ; if lo_i == -1074 -> min subnormal
+    // else 2^lo_i built from the exponent field, then multiply.
+    try b.lget(e1);
+    try b.i64c(1024);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.i64c(@bitCast(@as(u64, 0x7FEFFFFFFFFFFFFF)));
+    try b.b(OP_ELSE);
+    try b.lget(e1);
+    try b.i64c(-1074);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.i64c(0);
+    try b.b(OP_ELSE);
+    try b.lget(e1);
+    try b.i64c(-1074);
+    try b.b(OP_I64_EQ);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.i64c(1);
+    try b.b(OP_ELSE);
+    try b.lget(e1);
+    try b.i64c(-1022);
+    try b.b(OP_I64_LE_S);
+    try b.b(OP_IF);
+    try b.b(T_I64);
+    try b.i64c(1);
+    try b.lget(e1);
+    try b.i64c(1074);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_ELSE);
+    try b.lget(e1);
+    try b.i64c(1023);
+    try b.b(OP_I64_ADD);
+    try b.i64c(52);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.lset(e2); // 2^lo bits (or 0 / DBL_MAX)
+
+    try wf64(b, xout);
+    try wf64(b, e2);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, xout);
+}
+
+/// Inline log2(x) for x > 0: xin -> xout. clobbers e0..e4, ti0.
+fn emitWasmCeLog2(b: *Buf, xin: u32, xout: u32, e0: u32, e1: u32, e2: u32, e3: u32, e4: u32) !void {
+    // e0 = biased exponent = (x >> 52) & 2047
+    try b.lget(xin);
+    try b.i64c(52);
+    try b.b(OP_I64_SHR_U);
+    try b.i64c(2047);
+    try b.b(OP_I64_AND);
+    try b.lset(e0);
+    // e1 = e = biased - 1023
+    try b.lget(e0);
+    try b.i64c(1023);
+    try b.b(OP_I64_SUB);
+    try b.lset(e1);
+    // m bits = (x & 0xFFFFFFFFFFFFF) | 0x3FF0000000000000 -> e2
+    try b.lget(xin);
+    try b.i64c(0x000FFFFFFFFFFFFF);
+    try b.b(OP_I64_AND);
+    try b.i64c(0x3FF0000000000000);
+    try b.b(OP_I64_OR);
+    try b.lset(e2);
+    // z = (m - 1) / (m + 1) -> e3
+    try wf64(b, e2);
+    try b.f64Const(1.0);
+    try b.b(OP_F64_SUB);
+    try wf64(b, e2);
+    try b.f64Const(1.0);
+    try b.b(OP_F64_ADD);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, e3);
+    // z2 -> e4
+    try wf64(b, e3);
+    try wf64(b, e3);
+    try b.b(OP_F64_MUL);
+    try wf64StoreLocal(b, e4);
+    // p = z*(1 + z2*(1/3 + z2*(1/5 + z2*(1/7)))) -> xout via Horner:
+    // acc = 1/7
+    try b.i64c(@bitCast(@as(u64, 0x3FC2492492492492)));
+    try b.lset(xout);
+    // acc = acc*z2 + 1/5
+    try wf64(b, xout);
+    try wf64(b, e4);
+    try b.b(OP_F64_MUL);
+    try b.f64Const(@bitCast(@as(u64, 0x3FC999999999999A)));
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, xout);
+    // acc = acc*z2 + 1/3
+    try wf64(b, xout);
+    try wf64(b, e4);
+    try b.b(OP_F64_MUL);
+    try b.f64Const(@bitCast(@as(u64, 0x3FD5555555555555)));
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, xout);
+    // acc = acc*z2 + 1
+    try wf64(b, xout);
+    try wf64(b, e4);
+    try b.b(OP_F64_MUL);
+    try b.f64Const(1.0);
+    try b.b(OP_F64_ADD);
+    // p = z * acc
+    try wf64(b, e3);
+    try b.b(OP_F64_MUL);
+    // * 2/ln2
+    try b.f64Const(@bitCast(@as(u64, 0x40071547652B82FE)));
+    try b.b(OP_F64_MUL);
+    // + f64(e)
+    try b.lget(e1);
+    try b.b(OP_F64_CONVERT_I64_S);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, xout);
+}
+
+fn emitCeHeadF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const h2_p = vbase + inst.args[0];
+    const head_p = vbase + inst.args[1];
+    const tgt_p = vbase + inst.args[2];
+    const dhead_p = vbase + inst.args[3];
+    const dh2_p = vbase + inst.args[4];
+    const n_pos = vbase + inst.args[5];
+    const meta = vbase + inst.args[6];
+
+    const l_v = sc + 0;
+    const l_d = sc + 1;
+    const l_back = sc + 2;
+    const l_t = sc + 3;
+    const l_j = sc + 4;
+    const l_i = sc + 5;
+    const l_total = sc + 6;
+    const l_logits = sc + 7;
+    const l_drow = sc + 8;
+    const l_mx = sc + 9;
+    const l_den = sc + 10;
+    const l_sym = sc + 11;
+    const l_inr = sc + 12;
+    const l_tf0 = sc + 13;
+    const l_tf1 = sc + 14;
+    const l_tf2 = sc + 15;
+    const l_addr = sc + 16;
+    const l_ti0 = sc + 17;
+    const l_e0 = sc + 20;
+    const l_e1 = sc + 21;
+    const l_e2 = sc + 22;
+    const l_e3 = sc + 23;
+    const l_e4 = sc + 24;
+
+    // outer block: br 0 leaves with l_total set
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+
+    // meta >> 49 != 0 -> trap
+    try b.lget(meta);
+    try b.i64c(49);
+    try b.b(OP_I64_SHR_U);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+
+    // v, d, backward
+    try b.lget(meta);
+    try b.i64c(0xFFFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_v);
+    try b.lget(meta);
+    try b.i64c(24);
+    try b.b(OP_I64_SHR_U);
+    try b.i64c(0xFFFFFF);
+    try b.b(OP_I64_AND);
+    try b.lset(l_d);
+    try b.lget(meta);
+    try b.i64c(48);
+    try b.b(OP_I64_SHR_U);
+    try b.i64c(1);
+    try b.b(OP_I64_AND);
+    try b.lset(l_back);
+
+    // v == 0 || d == 0 || v > 512 || n_pos < 0 -> trap
+    try b.lget(l_v);
+    try b.b(OP_I64_EQZ);
+    try b.lget(l_d);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_I32_OR);
+    try b.lget(l_v);
+    try b.i64c(512);
+    try b.b(OP_I64_GT_S);
+    try b.b(OP_I32_OR);
+    try b.lget(n_pos);
+    try b.i64c(0);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_I32_OR);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+
+    try b.i64c(0);
+    try b.lset(l_total);
+
+    // n_pos == 0 -> leave with total = 0.0
+    try b.lget(n_pos);
+    try b.b(OP_I64_EQZ);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(0);
+
+    // malloc logits, drow: v*8 bytes each
+    try b.lget(l_v);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.call(RT_MALLOC);
+    try b.lset(l_logits);
+    try b.lget(l_v);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.call(RT_MALLOC);
+    try b.lset(l_drow);
+
+    // ── t loop ─────────────────────────────────────────────────────────
+    try b.i64c(0);
+    try b.lset(l_t);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_t, n_pos);
+
+    // logits[j] = sum_i h2[t*d+i]*head[i*v+j]
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_v);
+    try b.i64c(0);
+    try b.lset(l_tf0); // acc
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_d);
+    // h2 addr = h2_p + (t*d + i)*8
+    try b.lget(h2_p);
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf1);
+    // head addr = head_p + (i*v + j)*8
+    try b.lget(head_p);
+    try b.lget(l_i);
+    try b.lget(l_v);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf2);
+    try wf64(b, l_tf0);
+    try wf64(b, l_tf1);
+    try wf64(b, l_tf2);
+    try b.b(OP_F64_MUL);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_tf0);
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    // logits[j] = acc
+    try wf64Addr(b, l_logits, l_j);
+    try b.lset(l_addr);
+    try wf64Store(b, l_addr, l_tf0);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // mx scan
+    try b.i64c(@bitCast(@as(u64, 0xC1CDCD6500000000)));
+    try b.lset(l_mx);
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_v);
+    try wf64Addr(b, l_logits, l_j);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf0);
+    try wf64(b, l_tf0);
+    try wf64(b, l_mx);
+    try b.b(OP_F64_GT);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(l_tf0);
+    try b.lset(l_mx);
+    try b.b(OP_END);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // exp pass + den
+    try b.i64c(0);
+    try b.lset(l_den);
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_v);
+    try wf64Addr(b, l_logits, l_j);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf0);
+    // x = logits[j] - mx -> tf0
+    try wf64(b, l_tf0);
+    try wf64(b, l_mx);
+    try b.b(OP_F64_SUB);
+    try wf64StoreLocal(b, l_tf0);
+    try emitWasmCeExp(b, l_tf0, l_tf1, l_e0, l_e1, l_e2, l_e3, l_e4);
+    try wf64Store(b, l_addr, l_tf1);
+    // den += e
+    try wf64(b, l_den);
+    try wf64(b, l_tf1);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_den);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // if den <= 0 -> den = 1.0
+    try wf64(b, l_den);
+    try b.f64Const(0.0);
+    try b.b(OP_F64_LE);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.i64c(@bitCast(@as(u64, 0x3FF0000000000000)));
+    try b.lset(l_den);
+    try b.b(OP_END);
+
+    // sym = targets[t]
+    try b.lget(tgt_p);
+    try b.lget(l_t);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD, 3, 0);
+    try b.lset(l_sym);
+
+    // in_range = sym >= 0 && sym < v
+    try b.lget(l_sym);
+    try b.i64c(0);
+    try b.b(OP_I64_GE_S);
+    try b.lget(l_sym);
+    try b.lget(l_v);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_I32_AND);
+    try b.b(OP_I64_EXTEND_I32_U);
+    try b.lset(l_inr);
+
+    // p_sym = in_range ? logits[sym]/den : 0
+    try b.i64c(0);
+    try b.lset(l_tf0);
+    try b.lget(l_inr);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try wf64Addr(b, l_logits, l_sym);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try wf64(b, l_den);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, l_tf0);
+    try b.b(OP_END);
+
+    // if p_sym > 0: total += -log2(p_sym)
+    try wf64(b, l_tf0);
+    try b.f64Const(0.0);
+    try b.b(OP_F64_GT);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try emitWasmCeLog2(b, l_tf0, l_tf1, l_e0, l_e1, l_e2, l_e3, l_e4);
+    try wf64(b, l_total);
+    try wf64(b, l_tf1);
+    try b.b(OP_F64_SUB);
+    try wf64StoreLocal(b, l_total);
+    try b.b(OP_END);
+
+    // ── backward ───────────────────────────────────────────────────────
+    try b.lget(l_back);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    // drow[j] = logits[j]/den
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_v);
+    try wf64Addr(b, l_logits, l_j);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try wf64(b, l_den);
+    try b.b(OP_F64_DIV);
+    try wf64StoreLocal(b, l_tf0);
+    try wf64Addr(b, l_drow, l_j);
+    try b.lset(l_addr);
+    try wf64Store(b, l_addr, l_tf0);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // if in_range: drow[sym] -= 1.0
+    try b.lget(l_inr);
+    try wCond(b);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try wf64Addr(b, l_drow, l_sym);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf0);
+    try wf64(b, l_tf0);
+    try b.f64Const(1.0);
+    try b.b(OP_F64_SUB);
+    try wf64StoreLocal(b, l_tf0);
+    try wf64Store(b, l_addr, l_tf0);
+    try b.b(OP_END);
+
+    // dhead / dh2 accumulation
+    try b.i64c(0);
+    try b.lset(l_i);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_i, l_d);
+    // h2 row index = t*d + i -> ti0
+    try b.lget(l_t);
+    try b.lget(l_d);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_i);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_ti0);
+    // hv = h2[t*d + i] -> tf1
+    try b.lget(h2_p);
+    try b.lget(l_ti0);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf1);
+    // s = 0 -> tf2
+    try b.i64c(0);
+    try b.lset(l_tf2);
+    try b.i64c(0);
+    try b.lset(l_j);
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try wloopBreakGe(b, l_j, l_v);
+    // dv = drow[j] -> tf0
+    try wf64Addr(b, l_drow, l_j);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_tf0);
+    // w = head[i*v + j] (on stack)
+    try b.lget(head_p);
+    try b.lget(l_i);
+    try b.lget(l_v);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_F64_LOAD, 3, 0);
+    try wf64(b, l_tf0);
+    try b.b(OP_F64_MUL); // dv*w
+    try wf64(b, l_tf2);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_tf2);
+    // dhead[i*v+j] += hv*dv
+    try b.lget(dhead_p);
+    try b.lget(l_i);
+    try b.lget(l_v);
+    try b.b(OP_I64_MUL);
+    try b.lget(l_j);
+    try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_e0);
+    try wf64(b, l_e0);
+    try wf64(b, l_tf1);
+    try wf64(b, l_tf0);
+    try b.b(OP_F64_MUL);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_e0);
+    try wf64Store(b, l_addr, l_e0);
+    try waddImm(b, l_j, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // dh2[t*d+i] += s
+    try b.lget(dh2_p);
+    try b.lget(l_ti0);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
+    try b.b(OP_I64_ADD);
+    try b.lset(l_addr);
+    try wf64Load(b, l_addr, l_e0);
+    try wf64(b, l_e0);
+    try wf64(b, l_tf2);
+    try b.b(OP_F64_ADD);
+    try wf64StoreLocal(b, l_e0);
+    try wf64Store(b, l_addr, l_e0);
+
+    try waddImm(b, l_i, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+    try b.b(OP_END); // end if(backward)
+
+    try waddImm(b, l_t, 1);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END);
+    try b.b(OP_END);
+
+    // free scratch
+    try b.lget(l_logits);
+    try b.call(RT_FREE);
+    try b.lget(l_drow);
+    try b.call(RT_FREE);
+
+    try b.b(OP_END); // outer block
+    try b.lget(l_total);
+    try b.lset(vbase + inst.dest);
+}
+
 fn emitGemmAliasCheck(b: *Buf, c_p: u32, m: u32, n: u32, x_p: u32, d1: u32, d2: u32, flags: u32, scratch: u32) !void {
     _ = flags;
     try b.lget(d1);
