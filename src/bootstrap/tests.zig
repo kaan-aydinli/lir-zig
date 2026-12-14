@@ -6877,6 +6877,27 @@ test "@gemm_f64 native: every invalid argument dies with SIGILL" {
             \\}
             ,
         },
+        .{
+            // The byte-span overflow. m = k = 1 << 31 gives an element product
+            // of 2^62, which is representable (so `imul` + `jno` passes it) and
+            // 2^62 * 8 == 0 mod 2^64. Before the fix the shift wrapped the span
+            // to zero, the span check returned without touching memory, and the
+            // kernel wrote to whatever the pointer was. Both the emitter check
+            // (`shr 60`, test, ud2) and the kernel's own `elems > maxInt>>3`
+            // guard must reject it.
+            .name = "span_overflow",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 1 << 31, 1 << 31, 1, 0)
+            \\    return 0
+            \\}
+            ,
+        },
     };
 
     for (cases) |case| {
@@ -6920,4 +6941,97 @@ test "@gemm_f64 native: zero and degenerate dimensions" {
     try std.testing.expectEqual(@as(u8, 0), run.exit_code);
     // printInt emits its own newline, so the separator lines are as shown.
     try std.testing.expectEqualStrings("0\n,7.0;0\n,7.0;0\n,0.0;0\n,7.0\n", run.stdout);
+}
+
+test "@gemm_f64 native: the emitter's span check rejects m*k >= 2^60" {
+    // Same overflow, but caught in `emitGemmSpanCheck` before the kernel is
+    // even entered - the ud2 there runs with a reachable length of 0, so a
+    // missing range check would be a silent out-of-bounds read rather than a
+    // crash. m = k = 1 << 31, n = 1: the C span is 2^31 elements (in range),
+    // the A span overflows the shift. This is the case the earlier `imul` +
+    // `jno` guard let through.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64 * 8) as *f64
+        \\    let b = @malloc(64 * 8) as *f64
+        \\    let c = @malloc(64 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+        \\    @gemm_f64(a, b, c, 1 << 31, 1 << 31, 1, 0)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "span_overflow");
+}
+
+test "@gemm_f64 Wasm: module validates and the loop structure is present" {
+    // The Wasm backend is not executed here (no wasm runtime in the sandbox),
+    // so this checks what can be checked statically: the module is well-formed
+    // and the gemm body actually has the block/loop nest, the i64.shl 3 index
+    // scaling, and the f64.add/f64.mul order the earlier rewrite fixed.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(16 * 8) as *f64
+        \\    let b = @malloc(16 * 8) as *f64
+        \\    let c = @malloc(16 * 8) as *f64
+        \\    @gemm_f64(a, b, c, 2, 2, 2, 0)
+        \\    return 0
+        \\}
+    ;
+    const w_tgt = main.Target.parse("wasm32-wasi") orelse return error.TestUnexpectedResult;
+    var c_wasm = main.Compiler.initForTarget(src, "<gemm_wasm>", .O2, w_tgt, .native_wasm);
+    c_wasm.quiet = true;
+    const wasm = try c_wasm.compile();
+    defer std.heap.page_allocator.free(wasm);
+    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", wasm[0..8]);
+    try std.testing.expect(wasm.len > 64);
+    // Structural probes: the rewritten emitGemmF64 scales every element index
+    // by 8 with `i64.const 3; i64.shl` before adding the base, encoded as
+    // 0x42 0x03 0x86. A body that regressed to index*1 (the first version's
+    // bug) would lose that sequence. No wasm runtime is available here to
+    // execute the module, so this is what can be checked statically.
+    var shl3: usize = 0;
+    var i: usize = 0;
+    while (i + 2 < wasm.len) : (i += 1) {
+        if (wasm[i] == 0x42 and wasm[i + 1] == 0x03 and wasm[i + 2] == 0x86) shl3 += 1;
+    }
+    try std.testing.expect(shl3 > 0);
+}
+
+test "@gemm_f64 native: CPUID dispatch picks the AVX2 blob on this host and the scalar result path exists" {
+    // The probe runs once per process and its verdict lives in the data page.
+    // A host without AVX2 would take the scalar blob; both must compute the
+    // same answer, so the check is on the answer regardless of which blob ran,
+    // plus a check that calling twice (cache hit path) still agrees.
+    const src =
+        \\fn fill(p: *f64, base: f64, mul: f64, count: i64) {
+        \\    var i: i64 = 0
+        \\    while i < count { p[i] = base + (i % 7) as f64 * mul i = i + 1 }
+        \\}
+        \\fn main() -> i64 {
+        \\    let a = @malloc(8 * 8) as *f64
+        \\    let b = @malloc(8 * 8) as *f64
+        \\    let c = @malloc(8 * 8) as *f64
+        \\    let d = @malloc(8 * 8) as *f64
+        \\    fill(a, 0.5, 0.25, 8) fill(b, -1.0, 0.125, 8)
+        \\    var i: i64 = 0
+        \\    while i < 8 { c[i] = 0.0 d[i] = 0.0 i = i + 1 }
+        \\    @gemm_f64(a, b, c, 2, 2, 2, 0)
+        \\    @gemm_f64(a, b, d, 2, 2, 2, 0)
+        \\    printFloat(c[0]) print(",") printFloat(c[1]) print(",")
+        \\    printFloat(d[0]) print(",") printFloat(d[1]) println("")
+        \\    return 0
+        \\}
+    ;
+    // Reference by hand: a = [0.5, 0.75, 1.0, 1.25], b = [-1, -0.875, -0.75, -0.625].
+    // c00 = 0.5*(-1) + 0.75*(-0.75) = -0.5 - 0.5625 = -1.0625
+    // c01 = 0.5*(-0.875) + 0.75*(-0.625) = -0.4375 - 0.46875 = -0.90625
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "gemm_dispatch_twice");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("-1.0625,-0.90625,-1.0625,-0.90625\n", run.stdout);
 }

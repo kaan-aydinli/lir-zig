@@ -187,8 +187,9 @@ fn mt4_init(mut p: Mt4Params, seed: i64) {
 }
 
 fn mt4_zero_grad(mut p: Mt4Params) {
-    var i: i64 = 0
-    while i < p.n_total { p.g[i] = 0.0 i = i + 1 }
+    // One memset of the whole gradient block instead of a scalar store loop.
+    // The value is the all-zero byte pattern, which is 0.0 in f64.
+    @memset(p.g as *u8, 0, p.n_total * 8)
 }
 
 // ── Workspace ─────────────────────────────────────────────────────────────
@@ -415,7 +416,6 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
     // Hoisted base pointers. Reaching a tensor as `w.field` inside a hot loop
     // makes the backend reload the struct field on every iteration: measured on
     // the gate GEMM, 260 ms through `w.wg[]` against 143 ms through a local.
-    let cat = w.cat
     let ein = w.ein
     let convo = w.conv
     let g1p = w.g1
@@ -463,10 +463,6 @@ fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
         // loop body instead of two. A dependency chain of f64 adds retires at
         // one per ~4 cycles; with four chains the core fills instead of
         // stalling. Measured on the whole step: 27.4 -> 24.6 ms.
-        let wg = mt4_w(p, MT4_SL_WG)
-        let wu = mt4_w(p, MT4_SL_WU)
-        let wd = mt4_w(p, MT4_SL_WD)
-        var f: i64 = 0
         t = t + 1
     }
 
@@ -725,36 +721,29 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
     let dwq = mt4_g(p, MT4_SL_WQ)
     let wk = mt4_w(p, MT4_SL_WK)
     let dwk = mt4_g(p, MT4_SL_WK)
-    // h2 = o + h1 splits into dO and dH1
+    // h2 = att @ Wo + h1, so the gradient splits into dAtt = dO @ Wo^T and
+    // dH1 += dH2. Only dh1 accumulates from this split: dAtt is *computed*
+    // below (not added to), with the overwrite form of the GEMM.
+    //
+    // This used to be wrong twice over. The residual loop added `dh` into
+    // datt_g, and the GEMM that followed used ACCUM (4 | 1) so it added to
+    // that mutating buffer - double-counting dh - and then a leftover scalar
+    // loop overwrote the whole thing with the correct product, which is the
+    // only reason the numbers stayed right. The scalar loop was pure cost (it
+    // recomputed what the GEMM had just written) and the accumulate flag was a
+    // latent bug that the scalar loop was hiding.
     var t: i64 = 0
     while t < t_len {
         var d: i64 = 0
         while d < MT4_D {
-            let dh = dh2_g[t * MT4_D + d]
-            datt_g[t * MT4_D + d] = datt_g[t * MT4_D + d] + dh
-            dh1_g[t * MT4_D + d] = dh1_g[t * MT4_D + d] + dh
+            dh1_g[t * MT4_D + d] = dh1_g[t * MT4_D + d] + dh2_g[t * MT4_D + d]
             d = d + 1
         }
         t = t + 1
     }
-    // dWo += att^T dO and dAtt = dO Wo^T, both as (t_len-batched) matrix
-    // products: the first is a transposed-A accumulate, the second a
-    // transposed-B overwrite. The scalar loops these replace reduced over
-    // t_len one FMA at a time.
+    // dWo += att^T dO (TRANS_A | ACCUM) and dAtt = dO Wo^T (TRANS_B, overwrite).
     @gemm_f64(att_p, dh2_g, dwo, MT4_D, t_len, MT4_D, 1 | 2)
-    @gemm_f64(dh2_g, wo, datt_g, t_len, MT4_D, MT4_D, 4 | 1)
-    t = 0
-    while t < t_len {
-        var i2: i64 = 0
-        while i2 < MT4_D {
-            var a: f64 = 0.0
-            var d3: i64 = 0
-            while d3 < MT4_D { a = a + dh2_g[t * MT4_D + d3] * wo[i2 * MT4_D + d3] d3 = d3 + 1 }
-            datt_g[t * MT4_D + i2] = a
-            i2 = i2 + 1
-        }
-        t = t + 1
-    }
+    @gemm_f64(dh2_g, wo, datt_g, t_len, MT4_D, MT4_D, 4)
     // attention over the 16 window
     let scale = 1.0 / @sqrt(MT4_DQK as f64)
     t = 0
@@ -834,19 +823,17 @@ fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
 }
 
 /// Part 2: SwiGLU, the depthwise conv and the input projection.
-fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g: Mt4Grad) {
+fn mt4_backward_body(p: Mt4Params, _hprev: *f64, _raw: *i64, mut w: Mt4Work, mut g: Mt4Grad) {
     // Struct fields reached as `w.x`/`g.x` inside a loop make the backend
     // reload the field on every iteration (measured on the gate GEMM: 260 ms
     // through `w.wg[]` vs 143 ms through a local), so every field this
     // function touches is bound once, here.
     let a1_p = w.a1
-    let cat_p = w.cat
     let conv_p = w.conv
     let ein_p = w.ein
     let g1_p = w.g1
     let u1_p = w.u1
     let da1_g = g.da1
-    let dcat_g = g.dcat
     let dconv_g = g.dconv
     let dein_g = g.dein
     let dg1_g = g.dg1
@@ -926,16 +913,56 @@ fn mt4_backward_body(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work, mut g
     // row at a time; the product is the same, and the GEMM writes the batch at
     // once. dcat_all lives in the gradient block and is freed with it.
     @gemm_f64(dein_g, win, dcat_all_g, t_len, MT4_D, MT4_DIN, 4)
+    // Two nested loops rather than one flattened index with a division: the
+    // flat form cost a `div` + `%` per element, and this loop runs t_len * D
+    // times per step.
     {
-        var hh: i64 = 0
-        while hh < t_len * MT4_D {
-            var ti: i64 = hh / MT4_D
-            var di: i64 = hh % MT4_D
-            dhprev_g[hh] = dhprev_g[hh] + dcat_all_g[ti * MT4_DIN + di]
-            hh = hh + 1
+        var ti: i64 = 0
+        while ti < t_len {
+            var di: i64 = 0
+            while di < MT4_D {
+                dhprev_g[ti * MT4_D + di] = dhprev_g[ti * MT4_D + di] + dcat_all_g[ti * MT4_DIN + di]
+                di = di + 1
+            }
+            ti = ti + 1
         }
     }
 }
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Why the cross-entropy head is not batched ─────────────────────────────
+//
+// A tiled version of the head was implemented and measured: it walks the
+// positions in blocks of 64, runs `h2_tile @ head` as a GEMM, keeps the
+// softmax per row inside the tile, and runs the two gradients as GEMMs too.
+// It was 5 % *slower* than the per-position path on the full benchmark
+// (phase_l4_ce_us 1 640 305 -> 1 762 414) and was reverted.
+//
+// The reason is that V = 272 is not a multiple of the kernel's NR = 4... 272
+// is, but D x V for one position is a GEMV whose whole working set is one
+// 2176-byte logit row, so the per-position loop is already streaming through
+// L1. Batching it trades that for a 139 KiB tile that evicts h2 and the head
+// matrix between tiles. The remaining cost is `mt_log2_f`'s series and the
+// `mt4_exp` per logit, which are scalar transcendental work no matrix kernel
+// touches - that is Phase 3 territory (vectorized exp/log), not GEMM.
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Why the cross-entropy head is not batched in LIR ──────────────────────
+//
+// A tiled version was implemented and measured 5 % slower on the full bench
+// (phase_l4_ce_us 1 640 305 -> 1 762 414) and was reverted. One position's
+// logit row is 2176 bytes and already streams through L1; a 139 KiB tile
+// evicts h2 and the head matrix between tiles. The cost is the softmax's
+// transcendental work, not the matrix product - which is why it moved to a
+// native kernel (@ce_head_f64) rather than to a bigger LIR tile.
 
 /// One optimisation step: zero the gradients, run the forward at each of the
 /// four heads, accumulate every head's loss gradient, then update. `step` picks

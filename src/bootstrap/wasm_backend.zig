@@ -1672,16 +1672,23 @@ fn emitCmpOp(b: *Buf, vbase: u32, inst: IRInst, op: u8) !void {
     try b.lset(vbase + inst.dest);
 }
 
-/// @gemm_f64 for Wasm: the same reference loop the VM and C backends run.
+/// @gemm_f64 for Wasm: the reference loop the VM and C backends also run.
 ///
-/// Wasm bounds-checks every load and store against the module's linear memory,
-/// so a bad pointer traps in the engine rather than here. What this validates
-/// is the argument contract the other backends also reject: unknown flag bits,
-/// negative dimensions, and an aliased C.
+/// Wasm bounds-checks every load and store against linear memory, so a bad
+/// pointer traps in the engine. This validates the argument contract the other
+/// backends also reject: unknown flag bits, negative dimensions, and an aliased
+/// C.
 ///
-/// Control flow uses one outer `block` and `br 0` to the success epilogue, so
-/// there is exactly one nesting level to reason about no matter how many
-/// early-exit conditions the contract grows.
+/// Loop shape: an outer `block` (the success exit) wrapping `loop`s for r, j
+/// and p. `br 0` inside a `loop` jumps to the *backedge*; `br 1` exits. The
+/// first version used `block` alone, where `br 0` jumps to the *end* of the
+/// block - so each loop ran at most one iteration or zero, and the module
+/// validated while computing nothing.
+///
+/// Memory addressing: every buffer index is an element count and must be
+/// shifted by 3 before it is added to the base address, which is a byte
+/// address. The first version omitted the shift, so it read and wrote at
+/// index*1.
 fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     const a_p = vbase + inst.args[0];
     const b_p = vbase + inst.args[1];
@@ -1691,7 +1698,7 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     const n = vbase + inst.args[5];
     const flags = vbase + inst.args[6];
 
-    // Locals: 10=r 11=j 12=p 13=acc 14=av 15=bv 16=idx 17=tmp
+    // scratch: 0=r 1=j 2=p 3=acc(bits) 4=av(bits) 5=bv(bits) 6=idx 7=tmp
     try b.b(OP_BLOCK);
     try b.b(T_VOID);
 
@@ -1706,7 +1713,6 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_UNREACHABLE);
     try b.b(OP_END);
 
-    // negative dimension -> trap
     inline for (.{ m, k, n }) |dim| {
         try b.lget(dim);
         try b.i64c(0);
@@ -1717,56 +1723,58 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
         try b.b(OP_END);
     }
 
-    // m == 0 or n == 0 -> success
+    // m == 0 or n == 0 -> success (leave the outer block).
     inline for (.{ m, n }) |dim| {
         try b.lget(dim);
         try b.b(OP_I64_EQZ);
         try b.b(OP_BR_IF);
-    try b.u32Leb(0);
+        try b.u32Leb(0);
     }
 
-    // Aliasing: [c, c + m*n*8) must not meet [x, x + x_elems*8).
     try emitGemmAliasCheck(b, c_p, m, n, a_p, m, k, flags, scratch);
     try emitGemmAliasCheck(b, c_p, m, n, b_p, k, n, flags, scratch);
 
-    // r = 0
+    // ── r loop ────────────────────────────────────────────────────────
     try b.i64c(0);
     try b.lset(scratch + 0);
-    try b.b(OP_BLOCK);
+    try b.b(OP_LOOP);
     try b.b(T_VOID);
     try b.lget(scratch + 0);
     try b.lget(m);
     try b.b(OP_I64_GE_S);
     try b.b(OP_BR_IF);
-    try b.u32Leb(0);
+    try b.u32Leb(1); // exit outer block
 
+    // ── j loop ────────────────────────────────────────────────────────
     try b.i64c(0);
     try b.lset(scratch + 1);
-    try b.b(OP_BLOCK);
+    try b.b(OP_LOOP);
     try b.b(T_VOID);
     try b.lget(scratch + 1);
     try b.lget(n);
     try b.b(OP_I64_GE_S);
     try b.b(OP_BR_IF);
-    try b.u32Leb(0);
+    try b.u32Leb(1);
 
-    try b.i64c(0); // acc = 0.0, as its bits
+    // acc = 0.0 (bits 0), p = 0
+    try b.i64c(0);
     try b.lset(scratch + 3);
     try b.i64c(0);
     try b.lset(scratch + 2);
-    try b.b(OP_BLOCK);
+
+    // ── p loop ────────────────────────────────────────────────────────
+    try b.b(OP_LOOP);
     try b.b(T_VOID);
     try b.lget(scratch + 2);
     try b.lget(k);
     try b.b(OP_I64_GE_S);
     try b.b(OP_BR_IF);
-    try b.u32Leb(0);
+    try b.u32Leb(1);
 
-    // av: trans_a ? a[p*m + r] : a[r*k + p]
+    // av = trans_a ? a[p*m + r] : a[r*k + p]
     try b.lget(flags);
     try b.i64c(2);
     try b.b(OP_I64_AND);
-    try b.b(OP_I32_WRAP_I64);
     try b.b(OP_IF);
     try b.b(T_F64);
     try b.lget(scratch + 2);
@@ -1774,6 +1782,8 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_I64_MUL);
     try b.lget(scratch + 0);
     try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL); // element index -> byte offset
     try b.lget(a_p);
     try b.b(OP_I64_ADD);
     try b.b(OP_I32_WRAP_I64);
@@ -1784,19 +1794,20 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_I64_MUL);
     try b.lget(scratch + 2);
     try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
     try b.lget(a_p);
     try b.b(OP_I64_ADD);
     try b.b(OP_I32_WRAP_I64);
     try b.memop(OP_F64_LOAD, 3, 0);
     try b.b(OP_END);
-    try b.b(OP_I64_REINTERPRET_F64); // every module local is i64
+    try b.b(OP_I64_REINTERPRET_F64);
     try b.lset(scratch + 4);
 
-    // bv: trans_b ? b[j*k + p] : b[p*n + j]
+    // bv = trans_b ? b[j*k + p] : b[p*n + j]
     try b.lget(flags);
     try b.i64c(4);
     try b.b(OP_I64_AND);
-    try b.b(OP_I32_WRAP_I64);
     try b.b(OP_IF);
     try b.b(T_F64);
     try b.lget(scratch + 1);
@@ -1804,6 +1815,8 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_I64_MUL);
     try b.lget(scratch + 2);
     try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
     try b.lget(b_p);
     try b.b(OP_I64_ADD);
     try b.b(OP_I32_WRAP_I64);
@@ -1814,6 +1827,8 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_I64_MUL);
     try b.lget(scratch + 1);
     try b.b(OP_I64_ADD);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
     try b.lget(b_p);
     try b.b(OP_I64_ADD);
     try b.b(OP_I32_WRAP_I64);
@@ -1822,24 +1837,29 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_I64_REINTERPRET_F64);
     try b.lset(scratch + 5);
 
+    // acc = acc + av * bv: push acc, then av, then bv, then mul-add.
+    // The first version pushed acc, av, bv and emitted f64.mul then f64.add,
+    // which computes acc * av + bv - a different expression that happens to
+    // type-check.
     try b.lget(scratch + 3);
     try b.b(OP_F64_REINTERPRET_I64);
     try b.lget(scratch + 4);
     try b.b(OP_F64_REINTERPRET_I64);
-    try b.b(OP_F64_MUL);
     try b.lget(scratch + 5);
     try b.b(OP_F64_REINTERPRET_I64);
+    try b.b(OP_F64_MUL);
     try b.b(OP_F64_ADD);
     try b.b(OP_I64_REINTERPRET_F64);
     try b.lset(scratch + 3);
 
+    // p += 1 ; continue p loop (depth 0 is the loop's backedge)
     try b.lget(scratch + 2);
     try b.i64c(1);
     try b.b(OP_I64_ADD);
     try b.lset(scratch + 2);
     try b.b(OP_BR);
     try b.u32Leb(0);
-    try b.b(OP_END); // end p
+    try b.b(OP_END); // end p loop
 
     // idx = r*n + j; c[idx] = accum ? acc + c[idx] : acc
     try b.lget(scratch + 0);
@@ -1852,12 +1872,13 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.lget(flags);
     try b.i64c(1);
     try b.b(OP_I64_AND);
-    try b.b(OP_I32_WRAP_I64);
     try b.b(OP_IF);
     try b.b(T_I64);
     try b.lget(scratch + 3);
     try b.b(OP_F64_REINTERPRET_I64);
     try b.lget(scratch + 6);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
     try b.lget(c_p);
     try b.b(OP_I64_ADD);
     try b.b(OP_I32_WRAP_I64);
@@ -1870,6 +1891,8 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.lset(scratch + 7);
 
     try b.lget(scratch + 6);
+    try b.i64c(3);
+    try b.b(OP_I64_SHL);
     try b.lget(c_p);
     try b.b(OP_I64_ADD);
     try b.b(OP_I32_WRAP_I64);
@@ -1877,36 +1900,33 @@ fn emitGemmF64(b: *Buf, vbase: u32, inst: IRInst, scratch: u32) !void {
     try b.b(OP_F64_REINTERPRET_I64);
     try b.memop(OP_F64_STORE, 3, 0);
 
+    // j += 1 ; continue j loop (depth 0 = j backedge)
     try b.lget(scratch + 1);
     try b.i64c(1);
     try b.b(OP_I64_ADD);
     try b.lset(scratch + 1);
     try b.b(OP_BR);
     try b.u32Leb(0);
-    try b.b(OP_END); // end j
+    try b.b(OP_END); // end j loop
 
+    // r += 1 ; continue r loop
     try b.lget(scratch + 0);
     try b.i64c(1);
     try b.b(OP_I64_ADD);
     try b.lset(scratch + 0);
     try b.b(OP_BR);
     try b.u32Leb(0);
-    try b.b(OP_END); // end r
+    try b.b(OP_END); // end r loop
 
-    try b.b(OP_END); // end outer block: success path lands here
+    try b.b(OP_END); // end outer block
 
     try b.i64c(0);
     try b.lset(vbase + inst.dest);
 }
 
 /// Trap when [c, c + m*n*8) overlaps [x, x + elems(x)*8).
-/// `x` is A or B; `trans_bit` in `flags` decides which dimension pair sizes it,
-/// and both orders of a product are the same product, so the caller passes the
-/// flag word and the two dimensions.
 fn emitGemmAliasCheck(b: *Buf, c_p: u32, m: u32, n: u32, x_p: u32, d1: u32, d2: u32, flags: u32, scratch: u32) !void {
     _ = flags;
-    // x_bytes = d1*d2*8 ; c_bytes = m*n*8   (products are commutative, so the
-    // transposed and non-transposed forms size the buffer the same way)
     try b.lget(d1);
     try b.lget(d2);
     try b.b(OP_I64_MUL);
@@ -1920,20 +1940,16 @@ fn emitGemmAliasCheck(b: *Buf, c_p: u32, m: u32, n: u32, x_p: u32, d1: u32, d2: 
     try b.b(OP_I64_SHL);
     try b.lset(scratch + 5);
 
-    // Skip the comparison when either range is empty: an empty range cannot
-    // overlap anything. One `if` with no blocks needed.
     try b.lget(scratch + 4);
     try b.b(OP_I64_EQZ);
     try b.b(OP_IF);
     try b.b(T_VOID);
-    // else-arm does the check; invert so the check body is the else
     try b.b(OP_ELSE);
     try b.lget(scratch + 5);
     try b.b(OP_I64_EQZ);
     try b.b(OP_IF);
     try b.b(T_VOID);
     try b.b(OP_ELSE);
-    // overlap iff c_lo < x_hi and x_lo < c_hi, both unsigned
     try b.lget(c_p);
     try b.lget(x_p);
     try b.lget(scratch + 4);

@@ -10439,6 +10439,25 @@ pub const IRCodegen = struct {
         self.emit8(0x0F);
         self.emit8(0x0B); // ud2
         self.relocs[span_ok].target_id = self.code_len;
+        // `imul` + `jno` does NOT bound the `* 8` shift: m = k = 1 << 31 gives
+        // a product of 2^62, which is representable (OF=0), and `shl rax, 3`
+        // then wraps it to exactly 0. A zero length passes the span check and
+        // the kernel reads nothing. Reject any element count that would wrap
+        // the byte span before the shift: elems >= 2^60 -> ud2.
+        self.emit8(0x48); // mov rdx, rax
+        self.emit8(0x89);
+        self.emit8(0xC2);
+        self.emit8(0x48); // shr rdx, 60
+        self.emit8(0xC1);
+        self.emit8(0xEA);
+        self.emit8(60);
+        self.emit8(0x48); // test rdx, rdx
+        self.emit8(0x85);
+        self.emit8(0xD2);
+        self.emit8(0x74); // jz +2 (skip the ud2)
+        self.emit8(0x02);
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
         self.emit8(0x48);
         self.emit8(0xC1);
         self.emit8(0xE0);
@@ -14516,18 +14535,206 @@ pub const IRCodegen = struct {
         self.emit8(0xC3);
     }
 
-    /// __lir_gemm_f64 — copies the precompiled AT&T-free AVX2/scalar kernel
-    /// blob (see `gemm_blob.zig`) into the runtime section and fixes its
-    /// address for the `.gemm_f64_fn` relocations.
+    /// Data-page slot caching the CPU probe for `@gemm_f64`:
+    /// 0 = not probed yet, 1 = AVX2 + FMA usable, 2 = use the scalar blob.
+    /// Must not be one of the inline chunk-cache slots (0xC0..0xF8, 8 words,
+    /// rewritten on every heap verification) or region_lock (0xA8) or
+    /// free_ring_cursor (0xB0) — an earlier version put it at 0xD0 and the
+    /// first chunk-cache verify overwrote the verdict with -1, silently
+    /// forcing every call after the first onto the scalar blob.
+    const GEMM_CPU_CACHE_SLOT: u64 = 0xB8;
+
+    /// __lir_gemm_f64 — the AVX2/scalar dispatcher for `@gemm_f64`.
     ///
-    /// The blob is position-independent and has zero `.text` relocations, so
-    /// copying it verbatim is the whole job. The kernel does its own argument,
-    /// overflow, aliasing and CPUID checks internally; the call site does only
-    /// the three span verifications, because those need the region directory,
-    /// which lives in this binary's data page rather than in the blob.
+    /// Two precompiled kernel blobs ship (see `gemm_blob.zig`): an AVX2+FMA
+    /// build and an SSE2 baseline build with zero VEX instructions. The CPUID
+    /// check lives *here* in the emitter and not inside a blob, because a
+    /// single blob carrying both paths behind a CPUID branch is not portable:
+    /// LLVM emits VEX instructions in the prologue and for register moves even
+    /// at `-mcpu=x86_64` (measured: 1141 VEX instructions before the first
+    /// `cpuid` in the earlier single-blob version).
+    ///
+    /// The probe runs once and its verdict is cached in the data page at
+    /// `DATA_VADDR + GEMM_CPU_CACHE_SLOT`. It checks all four things that must
+    /// hold before `vfmadd231pd` may execute: CPUID leaf 1 ECX bit 27
+    /// (OSXSAVE), bit 28 (AVX), XGETBV(0) XCR0 bits 1+2 (the OS enabled XMM
+    /// and YMM state — easy to forget and a #UD when missed), leaf 1 ECX bit
+    /// 12 (FMA), and leaf 7 subleaf 0 EBX bit 5 (AVX2).
+    ///
+    /// On the cold path the six argument registers and rbx are saved across
+    /// CPUID (which clobbers rax, rbx, rcx, rdx) and restored before the
+    /// tail-jump, so the blob sees the caller's arguments exactly as the call
+    /// site left them: rdi, rsi, rdx, rcx, r8, r9, with `flags` still at
+    /// [rsp + 8]. The routine touches only volatile registers otherwise (r10,
+    /// r11) and leaves rsp untouched, so `jmp` into a blob has the same frame
+    /// layout a direct `call` would have.
+    ///
+    /// Both blobs are position-independent with zero `.text` relocations, so
+    /// copying them verbatim is the whole job; the dispatcher reaches each by
+    /// a relative jump patched after both are emitted. A displacement between
+    /// two points inside this routine is stable across short-jump relaxation
+    /// because there are no relaxable relocations in the region.
     fn emitGemmBlobRoutine(self: *IRCodegen) void {
         self.gemm_f64_offset = self.code_len;
-        for (gemm_blob.gemm_code) |b| self.emit8(b);
+
+        // Pending 32-bit displacements to patch after the blobs are laid out:
+        // jz probe, je avx2 (cached), jmp scalar (cached), and the jz/jne
+        // probe failures to probe_done.
+        var patch_pos: [16]u32 = undefined;
+        var patch_to: [16]u32 = undefined;
+        var patch_n: usize = 0;
+        const add_patch = struct {
+            fn add(p: *[16]u32, t: *[16]u32, n: *usize, pos: u32, target: u32) void {
+                p[n.*] = pos;
+                t[n.*] = target;
+                n.* += 1;
+            }
+        }.add;
+
+        // ── fast path: cache hit? ───────────────────────────────────────
+        self.mov64imm(10, DATA_VADDR + GEMM_CPU_CACHE_SLOT);
+        self.emitMemLoadDisp(11, 10, 0); // r11 = cache slot
+        self.emitRex(11, 11);
+        self.emit8(0x85); // test r11, r11
+        self.emitModRM(3, 11, 11);
+        const jz_probe_pos = self.emitJcc32Fixed(0x4); // jz → probe
+        self.emit8(0x49); // cmp r11, 1
+        self.emit8(0x83);
+        self.emitModRM(3, 7, 11);
+        self.emit8(1);
+        const je_avx2_cached_pos = self.emitJcc32Fixed(0x4); // je → avx2
+        const jmp_scalar_cached_pos = self.emitJmp32Fixed();
+
+        // ── cold path: probe once ───────────────────────────────────────
+        const probe = self.code_len;
+        add_patch(&patch_pos, &patch_to, &patch_n, jz_probe_pos, probe);
+
+        self.pushReg(7); // rdi
+        self.pushReg(6); // rsi
+        self.pushReg(2); // rdx
+        self.pushReg(1); // rcx
+        self.pushReg(8); // r8
+        self.pushReg(9); // r9
+        self.pushReg(3); // rbx — cpuid clobbers it
+
+        // Default verdict: scalar (2).
+        self.mov64imm(11, 2);
+
+        // CPUID leaf 0 -> EAX = i.  on the highest basic leaf. Leaf 7 does not
+        // exist on anything older, and asking for it anyway returns the data
+        // of the highest leaf the CPU knows - which can have bit 5 of EBX set
+        // by coincidence and falsely enable AVX2.
+        self.xorReg(0, 0);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0x83); // cmp eax, 7
+        self.emit8(0xF8);
+        self.emit8(7);
+        const fail0 = self.emitJcc32Fixed(0x2); // jb -> done (scalar)
+
+        // CPUID leaf 1: OSXSAVE (27) | AVX (28) in ECX.
+        self.mov64imm(0, 1);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0x89); // mov eax, ecx
+        self.emit8(0xC8);
+        self.emit8(0x25); // and eax, 0x18000000
+        self.emit32(0x18000000);
+        self.emit8(0x3D); // cmp eax, 0x18000000
+        self.emit32(0x18000000);
+        const fail1 = self.emitJcc32Fixed(0x5); // jne → done
+
+        // XGETBV(0) → XCR0 in EDX:EAX; need XMM | YMM = 0x6.
+        self.xorReg(1, 1);
+        self.emitXgetbv();
+        self.emit8(0x25); // and eax, 6
+        self.emit32(6);
+        self.emit8(0x3D); // cmp eax, 6
+        self.emit32(6);
+        const fail2 = self.emitJcc32Fixed(0x5); // jne → done
+
+        // FMA: leaf 1 ECX bit 12.
+        self.mov64imm(0, 1);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0xF7); // test ecx, 0x1000
+        self.emit8(0xC1);
+        self.emit32(0x00001000);
+        const fail3 = self.emitJcc32Fixed(0x4); // jz → done
+
+        // AVX2: leaf 7 subleaf 0 EBX bit 5.
+        self.mov64imm(0, 7);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0xF7); // test ebx, 0x20
+        self.emit8(0xC3);
+        self.emit32(0x00000020);
+        const fail4 = self.emitJcc32Fixed(0x4); // jz → done
+
+        // All four present: AVX2 (1).
+        self.mov64imm(11, 1);
+
+        const probe_done = self.code_len;
+        add_patch(&patch_pos, &patch_to, &patch_n, fail0, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail1, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail2, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail3, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail4, probe_done);
+
+        // Store the verdict and restore the argument registers.
+        self.emitMemStoreDisp(10, 11, 0); // mov [r10], r11 (r10 still the slot)
+        self.popReg(3);
+        self.popReg(9);
+        self.popReg(8);
+        self.popReg(1);
+        self.popReg(2);
+        self.popReg(6);
+        self.popReg(7);
+
+        // Dispatch on the verdict.
+        self.emit8(0x49); // cmp r11, 1
+        self.emit8(0x83);
+        self.emitModRM(3, 7, 11);
+        self.emit8(1);
+        const je_avx2_probed_pos = self.emitJcc32Fixed(0x4); // je → avx2
+        const jmp_scalar_probed_pos = self.emitJmp32Fixed();
+
+        // ── the two blobs ───────────────────────────────────────────────
+        const avx2_target = self.code_len;
+        for (gemm_blob.gemm_avx2_text) |b| self.emit8(b);
+        const scalar_target = self.code_len;
+        for (gemm_blob.gemm_scalar_text) |b| self.emit8(b);
+
+        // ── patch every relative jump ───────────────────────────────────
+        for (0..patch_n) |i| self.patchRel32(patch_pos[i], patch_to[i]);
+        self.patchRel32(je_avx2_cached_pos, avx2_target);
+        self.patchRel32(jmp_scalar_cached_pos, scalar_target);
+        self.patchRel32(je_avx2_probed_pos, avx2_target);
+        self.patchRel32(jmp_scalar_probed_pos, scalar_target);
+    }
+
+    /// Emit `0F 8x rel32` and return the position of the displacement field.
+    /// Not registered in the reloc table: used only inside routines whose
+    /// targets are patched by hand right after emission.
+    fn emitJcc32Fixed(self: *IRCodegen, cc: u8) u32 {
+        self.emit8(0x0F);
+        self.emit8(0x80 | (cc & 0x0F));
+        const pos = self.code_len;
+        self.emit32(0);
+        return pos;
+    }
+
+    /// Emit `E9 rel32` and return the position of the displacement field.
+    fn emitJmp32Fixed(self: *IRCodegen) u32 {
+        self.emit8(0xE9);
+        const pos = self.code_len;
+        self.emit32(0);
+        return pos;
+    }
+
+    fn patchRel32(self: *IRCodegen, disp_pos: u32, target: u32) void {
+        const disp: i32 = @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(disp_pos + 4)));
+        std.mem.writeInt(i32, self.code[disp_pos..][0..4], disp, .little);
     }
 
     fn emitAssertFailRoutine(self: *IRCodegen) void {

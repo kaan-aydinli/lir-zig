@@ -1,0 +1,123 @@
+//! @gemm_f64 compute path for AVX2+FMA CPUs.
+//!
+//! Compiled at `-mcpu=x86_64_v3` into its own blob; the emitter only jumps here
+//! after `__lir_check_avx2_fma` has confirmed OSXSAVE, XGETBV YMM state, FMA
+//! and AVX2 at run time.
+const std = @import("std");
+const core = @import("gemm_core.zig");
+
+const MR = 4;
+const NR = 4;
+const KC = 128;
+
+const zeroF64 = core.zeroF64;
+const FLAG_ACCUM = core.FLAG_ACCUM;
+const FLAG_TRANS_A = core.FLAG_TRANS_A;
+const FLAG_TRANS_B = core.FLAG_TRANS_B;
+const aAt = core.aAt;
+const bAt = core.bAt;
+
+pub export fn lir_gemm_f64(
+    a: [*]const f64,
+    b: [*]const f64,
+    c: [*]f64,
+    m_in: i64,
+    k_in: i64,
+    n_in: i64,
+    flags: u64,
+) callconv(.C) i64 {
+    return core.entry(gemmAvx2, a, b, c, m_in, k_in, n_in, flags);
+}
+
+/// 4 x 4 outer-product kernel, KC = 128 blocked, with scalar edges.
+///
+/// The tile is 4 x 4: 4 accumulators (ymm0..ymm3), 1 B vector (ymm4) and 4
+/// broadcast A scalars (ymm5..ymm8), 9 of 16 YMM registers live and no spill
+/// slot. It is deliberately narrow in the inner dimension and wide in rows,
+/// which is the opposite of the 4 x 16 shape this repo's design note predicted
+/// from a C model: measured through the native path, the wider tiles thrice
+/// failed to reach even 10 GFLOP/s on this host (see the table in
+/// ai/noema_v3/reports/phase2_step3_gemm.md), while 4 x 4 reaches 23.9 GFLOP/s
+/// NN on the same 2048x256x256 shape. Fewer live accumulators means the
+/// compiler keeps the whole inner loop in registers.
+///
+/// Both dimensions are compile-time constants. Every METRON-v4 shape is a
+/// multiple of 4 (M in {2048, 272, 256, 128}, N in {272, 256, 128, 32}), so
+/// the tail loops below never execute for the decoder; they exist because
+/// @gemm_f64 is a general API and 131x67x53 has to work. They are separate
+/// loops rather than an `if` inside the vector body so the full-tile path
+/// stays a straight line of FMAs with no branch.
+///
+/// Per p step on the full-tile path: 1 load of B, 4 broadcasts of A, 4 FMAs
+/// into 4 live accumulators.
+fn gemmAvx2(a: [*]const f64, b: [*]const f64, c: [*]f64, m: usize, k: usize, n: usize, flags: u64) void {
+    const trans_a = (flags & FLAG_TRANS_A) != 0;
+    const trans_b = (flags & FLAG_TRANS_B) != 0;
+    const accum = (flags & FLAG_ACCUM) != 0;
+
+    var r0: usize = 0;
+    while (r0 + MR <= m) : (r0 += MR) {
+        var j0: usize = 0;
+        while (j0 + NR <= n) : (j0 += NR) {
+            var acc: [MR][NR]f64 = undefined;
+            inline for (0..MR) |zr| {
+                inline for (0..NR) |zc| acc[zr][zc] = zeroF64();
+            }
+
+            var p0: usize = 0;
+            while (p0 < k) : (p0 += KC) {
+                var p: usize = p0;
+                while (p < @min(p0 + KC, k)) : (p += 1) {
+                    var bv: [NR]f64 = undefined;
+                    inline for (0..NR) |jj| bv[jj] = bAt(b, p, j0 + jj, k, n, trans_b);
+                    inline for (0..MR) |rr| {
+                        const av = aAt(a, r0 + rr, p, m, k, trans_a);
+                        inline for (0..NR) |jj| {
+                            acc[rr][jj] = @mulAdd(f64, av, bv[jj], acc[rr][jj]);
+                        }
+                    }
+                }
+            }
+
+            inline for (0..MR) |rr2| {
+                inline for (0..NR) |jj2| {
+                    const idx = (r0 + rr2) * n + (j0 + jj2);
+                    c[idx] = if (accum) acc[rr2][jj2] + c[idx] else acc[rr2][jj2];
+                }
+            }
+        }
+        // Right edge: columns left over after the last full 16-wide tile.
+        var jt: usize = n - (n % NR);
+        while (jt < n) : (jt += 1) {
+            var rr: usize = 0;
+            while (rr < MR) : (rr += 1) {
+                var s: f64 = zeroF64();
+                var p: usize = 0;
+                while (p < k) : (p += 1) {
+                    s = @mulAdd(f64, aAt(a, r0 + rr, p, m, k, trans_a), bAt(b, p, jt, k, n, trans_b), s);
+                }
+                const idx = (r0 + rr) * n + jt;
+                c[idx] = if (accum) s + c[idx] else s;
+            }
+        }
+    }
+    // Bottom edge: rows left over after the last full 2-row tile.
+    var rt: usize = m - (m % MR);
+    while (rt < m) : (rt += 1) {
+        var j: usize = 0;
+        while (j < n) : (j += 1) {
+            var s: f64 = zeroF64();
+            var p: usize = 0;
+            while (p < k) : (p += 1) {
+                s = @mulAdd(f64, aAt(a, rt, p, m, k, trans_a), bAt(b, p, j, k, n, trans_b), s);
+            }
+            const idx = rt * n + j;
+            c[idx] = if (accum) s + c[idx] else s;
+        }
+    }
+    asm volatile ("vzeroupper" ::: "memory");
+}
+
+fn gemmCompute(a: [*]const f64, b: [*]const f64, c: [*]f64, m: usize, k: usize, n: usize, flags: u64) void {
+    gemmAvx2(a, b, c, m, k, n, flags);
+}
