@@ -20,6 +20,7 @@ bin/
 *.ilk
 *.bin
 !ai/noema_v3/**/*.bin
+!src/bootstrap/*.bin
 !ai/noema_v3/**/*.npg3
 !ai/noema_v3/**/*.nv3g
 
