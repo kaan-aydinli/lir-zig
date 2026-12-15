@@ -82,6 +82,33 @@ fn nv3_haib_seq_step_fwd(seq: Nv3HaibSeq, t: i64, m_prev: *f64, m_zero: *f64, m_
     }
 }
 
+// Exact-order scaled dot used by the HAIB write backward. Keeping scale * a[i]
+// as the first multiplication lets native O2 SIMD the independent products while
+// accumulating them serially in the same order as the original scalar loop.
+fn nv3_dot_scaled(a: *f64, b: *f64, scale: f64, n: i64) -> f64 {
+    var sum: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let scaled = scale * a[i]
+        let product = scaled * b[i]
+        sum = sum + product
+        i = i + 1
+    }
+    return sum
+}
+
+// Exact-order scaled AXPY used by the HAIB write backward. It keeps the two
+// source multiplications explicit so native O2 can vectorize the update without
+// changing its scalar rounding order.
+fn nv3_axpy_scaled(dst: *f64, src: *f64, scale1: f64, scale2: f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        let first = scale1 * src[i]
+        dst[i] = dst[i] + first * scale2
+        i = i + 1
+    }
+}
+
 // Backward one causal step t given m_in_eff (already zeroed if reset_seq[t] != 0) and m_t.
 // Updates grad arrays at t and writes recurrent gradient for M_{t-1} into dm_rec (zeroed if reset_seq[t] != 0).
 fn nv3_haib_seq_step_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad, t: i64,
@@ -107,12 +134,12 @@ fn nv3_haib_seq_step_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad,
     while i < d_v {
         let dri = drt[i]
         let base = i * d_k
-        var j: i64 = 0
-        while j < d_k {
-            dm_work[base + j] = dm_rec[base + j] + dri * qt[j]
-            dqt[j] = dqt[j] + dri * m_t[base + j]
-            j = j + 1
-        }
+        let dm_work_row = @ptr_add(dm_work as *u8, base * 8) as *f64
+        let dm_rec_row = @ptr_add(dm_rec as *u8, base * 8) as *f64
+        let mt_row = @ptr_add(m_t as *u8, base * 8) as *f64
+        nv3_copy(dm_work_row, dm_rec_row, d_k)
+        nv3_axpy(dm_work_row, dri, qt, d_k)
+        nv3_axpy(dqt, dri, mt_row, d_k)
         i = i + 1
     }
 
@@ -126,38 +153,32 @@ fn nv3_haib_seq_step_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad,
     i = 0
     while i < d_v {
         let base = i * d_k
-        var v_old_i: f64 = 0.0
-        var j: i64 = 0
-        while j < d_k {
-            v_old_i = v_old_i + gamma * m_in_eff[base + j] * kt[j]
-            j = j + 1
-        }
+        let dm_work_row = @ptr_add(dm_work as *u8, base * 8) as *f64
+        let dm_rec_row = @ptr_add(dm_rec as *u8, base * 8) as *f64
+        let mi_row = @ptr_add(m_in_eff as *u8, base * 8) as *f64
+        let v_old_i = nv3_dot_scaled(mi_row, kt, gamma, d_k)
         let delta_i = eta * (vt[i] - v_old_i)
 
         var ddelta_i: f64 = 0.0
-        j = 0
+        var j: i64 = 0
         while j < d_k {
-            ddelta_i = ddelta_i + dm_work[base + j] * kt[j]
+            ddelta_i = ddelta_i + dm_work_row[j] * kt[j]
             j = j + 1
         }
-        j = 0
-        while j < d_k {
-            dkt[j] = dkt[j] + dm_work[base + j] * delta_i
-            j = j + 1
-        }
+        nv3_axpy(dkt, delta_i, dm_work_row, d_k)
 
         deta = deta + ddelta_i * (vt[i] - v_old_i)
         dvt[i] = dvt[i] + eta * ddelta_i
         let dv_old_i = 0.0 - eta * ddelta_i
 
+        nv3_axpy(dm_work_row, dv_old_i, kt, d_k)
         j = 0
         while j < d_k {
-            let dm_tilde_ij = dm_work[base + j] + dv_old_i * kt[j]
-            dm_rec[base + j] = dm_rec[base + j] + gamma * dm_tilde_ij
-            dgamma = dgamma + dm_tilde_ij * m_in_eff[base + j]
-            dkt[j] = dkt[j] + gamma * m_in_eff[base + j] * dv_old_i
+            dgamma = dgamma + dm_work_row[j] * mi_row[j]
             j = j + 1
         }
+        nv3_axpy_scaled(dkt, mi_row, gamma, dv_old_i, d_k)
+        nv3_axpy(dm_rec_row, gamma, dm_work_row, d_k)
         i = i + 1
     }
 
@@ -279,6 +300,130 @@ fn nv3_haib_seq_fwd_only(seq: Nv3HaibSeq, coarse_len: i64, use_fp32_ckpt: i64) {
     @free(m_cur as *u8)
 }
 
+// Full-state backward for small sequences. The ordinary checkpoint path recomputes
+// the recurrent forward state twice during backward; for a short window, storing all
+// states is cheaper and preserves the exact checkpoint semantics: f32 mode quantizes
+// every post-step state after emitting the read, just as nv3_haib_seq_fwd_snap does.
+fn nv3_haib_seq_full_fwd_bwd_quantized(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad,
+                                      use_fp32_ckpt: i64) {
+    var grad = grad_in
+    let t_len = seq.t_len
+    let mn = seq.d_v * seq.d_k
+    let states = @malloc((t_len + 1) * mn * 8) as *f64
+    let m_zero = @malloc(mn * 8) as *f64
+    let dm_rec = @malloc(mn * 8) as *f64
+    let dm_work = @malloc(mn * 8) as *f64
+    nv3_zero(m_zero, mn)
+    nv3_zero(dm_rec, mn)
+    nv3_copy(states, seq.m0, mn)
+    // The checkpoint path round-trips the initial boundary through f32 before
+    // the first step, so mirror that boundary conversion in the full-state path.
+    if use_fp32_ckpt != 0 {
+        var q0: i64 = 0
+        while q0 < mn {
+            states[q0] = ((states[q0] as f32) as f64)
+            q0 = q0 + 1
+        }
+    }
+
+    var t: i64 = 0
+    while t < t_len {
+        let m_prev = @ptr_add(states as *u8, t * mn * 8) as *f64
+        let m_next = @ptr_add(states as *u8, (t + 1) * mn * 8) as *f64
+        // Reads are emitted from the unquantized M_t; only the state carried into
+        // the next recurrent step (and consumed by backward) is rounded to f32.
+        nv3_haib_seq_step_fwd(seq, t, m_prev, m_zero, m_next, 1)
+        if use_fp32_ckpt != 0 {
+            var q_i: i64 = 0
+            while q_i < mn {
+                m_next[q_i] = ((m_next[q_i] as f32) as f64)
+                q_i = q_i + 1
+            }
+        }
+        t = t + 1
+    }
+
+    t = t_len - 1
+    while t >= 0 {
+        let m_prev = @ptr_add(states as *u8, t * mn * 8) as *f64
+        let m_curr = @ptr_add(states as *u8, (t + 1) * mn * 8) as *f64
+        var m_in_eff = m_prev
+        if seq.reset_seq[t] != 0 { m_in_eff = m_zero }
+        nv3_haib_seq_step_bwd(seq, dr_seq, grad, t, m_in_eff, m_curr, dm_rec, dm_work)
+        t = t - 1
+    }
+    nv3_copy(grad.dm0, dm_rec, mn)
+
+    @free(states as *u8)
+    @free(m_zero as *u8)
+    @free(dm_rec as *u8)
+    @free(dm_work as *u8)
+}
+
+// Training can retain this per-level state sequence from the causal forward pass
+// and feed it directly to backward, avoiding a second projection and HAIB forward.
+// This follows the same quantization point as the full-state reference: emit each
+// read from the unquantized next state, then round the carried state to f32.
+fn nv3_haib_seq_fwd_store_states(seq: Nv3HaibSeq, states: *f64, use_fp32_ckpt: i64) {
+    let t_len = seq.t_len
+    let mn = seq.d_v * seq.d_k
+    let m_zero = @malloc(mn * 8) as *f64
+    nv3_zero(m_zero, mn)
+    nv3_copy(states, seq.m0, mn)
+    if use_fp32_ckpt != 0 {
+        var q0: i64 = 0
+        while q0 < mn {
+            states[q0] = ((states[q0] as f32) as f64)
+            q0 = q0 + 1
+        }
+    }
+
+    var t: i64 = 0
+    while t < t_len {
+        let m_prev = @ptr_add(states as *u8, t * mn * 8) as *f64
+        let m_next = @ptr_add(states as *u8, (t + 1) * mn * 8) as *f64
+        nv3_haib_seq_step_fwd(seq, t, m_prev, m_zero, m_next, 1)
+        if use_fp32_ckpt != 0 {
+            var q_i: i64 = 0
+            while q_i < mn {
+                m_next[q_i] = ((m_next[q_i] as f32) as f64)
+                q_i = q_i + 1
+            }
+        }
+        t = t + 1
+    }
+    @free(m_zero as *u8)
+}
+
+// Reverse the retained, quantized state sequence. All gradient arithmetic and
+// accumulation order stays in nv3_haib_seq_step_bwd; only the duplicate forward
+// sweep is elided.
+fn nv3_haib_seq_bwd_from_states(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad, states: *f64) {
+    var grad = grad_in
+    let t_len = seq.t_len
+    let mn = seq.d_v * seq.d_k
+    let m_zero = @malloc(mn * 8) as *f64
+    let dm_rec = @malloc(mn * 8) as *f64
+    let dm_work = @malloc(mn * 8) as *f64
+    nv3_zero(m_zero, mn)
+    nv3_zero(dm_rec, mn)
+
+    var t = t_len - 1
+    while t >= 0 {
+        let m_prev = @ptr_add(states as *u8, t * mn * 8) as *f64
+        let m_curr = @ptr_add(states as *u8, (t + 1) * mn * 8) as *f64
+        var m_in_eff = m_prev
+        if seq.reset_seq[t] != 0 { m_in_eff = m_zero }
+        nv3_haib_seq_step_bwd(seq, dr_seq, grad, t, m_in_eff, m_curr, dm_rec, dm_work)
+        t = t - 1
+    }
+    nv3_copy(grad.dm0, dm_rec, mn)
+
+    @free(m_zero as *u8)
+    @free(dm_rec as *u8)
+    @free(dm_work as *u8)
+}
+
 // Two-level segment-checkpointed forward+backward.
 //   coarse_len: Level-1 macro-segment length C1
 //   fine_len:   Level-2 micro-segment length C2
@@ -289,6 +434,13 @@ fn nv3_haib_seq_two_level_fwd_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3Hai
     var grad = grad_in
     let t_len = seq.t_len
     let mn = seq.d_v * seq.d_k
+    // Training uses 256-row windows with a very small state matrix. Bound the
+    // fast path to 16 MiB so larger/general-purpose sequences retain bounded
+    // two-level checkpoint memory.
+    if t_len > 0 and mn > 0 and t_len < 2097152 / mn {
+        nv3_haib_seq_full_fwd_bwd_quantized(seq, dr_seq, grad, use_fp32_ckpt)
+        return
+    }
     let n_coarse = nv3_div_ceil(t_len, coarse_len)
     let n_fine_max = nv3_div_ceil(coarse_len, fine_len)
 

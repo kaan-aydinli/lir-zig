@@ -1,0 +1,33 @@
+// Repeated 64-bit read-modify-write through ordinary pointer indexing.
+// Expected output: 50512. The benchmark's `update` function checks the same
+// element twice per iteration at -O0; -O2 can reuse the read's bounds proof for
+// the store without changing the memory access or arithmetic.
+fn update(p: *i64, n: i64, reps: i64) -> i64 {
+    var k: i64 = 0
+    while k < reps {
+        var i: i64 = 0
+        while i < n {
+            p[i] = p[i] + 1
+            i += 1
+        }
+        k += 1
+    }
+    return p[n / 2]
+}
+
+fn main() -> i64 {
+    let n: i64 = 1024
+    let reps: i64 = 50000
+    let p = @malloc(n * 8) as *i64
+    if p == 0 as *i64 { return 1 }
+    var i: i64 = 0
+    while i < n {
+        p[i] = i
+        i += 1
+    }
+    let result = update(p, n, reps)
+    @free(p as *u8)
+    if result != 50512 { return 2 }
+    printInt(result)
+    return 0
+}

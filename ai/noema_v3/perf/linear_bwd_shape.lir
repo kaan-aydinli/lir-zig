@@ -2,15 +2,18 @@
 //
 // It exists because the 2026-11 diagnosis of the training step found that the
 // single biggest kernel was not floating-point bound at all: in the 4x unrolled
-// inner loop the disassembly held 496 instructions per 4 output elements, of
-// which only 16 were mulsd/addsd. 34% were spill stores and reloads and 19%
-// were heap-bounds ladders. The cause was the access shape: `grad.dw[idx]`
-// re-loads the struct field on every access, so the codegen address fold
-// (emitFoldedMemAccess, keyed on a stable base vreg) refuses and each element
-// pays a 20-instruction checked access instead of a 7-instruction one.
+// inner loop the pre-fold disassembly held 496 instructions per 4 output
+// elements, of which only 16 were mulsd/addsd. 34% were spill stores and
+// reloads and 19% were heap-bounds ladders. Direct indexing such as
+// `grad.dw[idx]` lowers to `.add` plus `.deref_load/store`; the original native
+// address fold only handled builtin memory calls, so those pointer temporaries
+// stayed materialized. The fold now handles ordinary dereferences too, but it
+// deliberately does not CSE the repeated struct-field pointer loads.
 //
-// Hoisting the pointers into locals once per call removes that, and this file
-// pins the two properties that make the change acceptable:
+// Hoisting pointers into locals is still a useful comparison: it removes the
+// repeated field loads, while both shapes benefit from folding the element
+// address. This file pins correctness and reports both timings so the ratio
+// must be interpreted alongside a same-compiler, no-fold baseline:
 //
 //   SHAPE_MISMATCH=0  the hoisted form is bit-identical to the struct form,
 //                     element by element, over dw (in_dim*out_dim) and dx.

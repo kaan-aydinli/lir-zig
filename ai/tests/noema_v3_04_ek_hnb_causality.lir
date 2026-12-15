@@ -204,14 +204,18 @@ fn test_fwd_only_level_reads(use_fp32: i64) -> i64 {
 
     let sp_a = Nv3LevelSpec {
         sl_wk: NV3_SL_L0_WK, sl_wv: NV3_SL_L0_WV, sl_wq: NV3_SL_L0_WQ,
-        gam_seq: gam, eta_seq: eta, reset_seq: rst, r_out: r_a
+        gam_seq: gam, eta_seq: eta, reset_seq: rst, r_out: r_a,
+        cache_level: -1, cache_k_raw: 0 as *f64, cache_k_norm: 0 as *f64,
+        cache_v_seq: 0 as *f64, cache_q_seq: 0 as *f64, cache_states: 0 as *f64
     }
     let gs_noop = Nv3LevelGradSpec { dr_seq: dummy, dx_acc: dummy, dgam_out: dums, deta_out: dums }
     nv3_ek_hnb_level_run(m, x_seq, t_len, sp_a, gs_noop, 0)
 
     let sp_b = Nv3LevelSpec {
         sl_wk: NV3_SL_L0_WK, sl_wv: NV3_SL_L0_WV, sl_wq: NV3_SL_L0_WQ,
-        gam_seq: gam, eta_seq: eta, reset_seq: rst, r_out: r_b
+        gam_seq: gam, eta_seq: eta, reset_seq: rst, r_out: r_b,
+        cache_level: -1, cache_k_raw: 0 as *f64, cache_k_norm: 0 as *f64,
+        cache_v_seq: 0 as *f64, cache_q_seq: 0 as *f64, cache_states: 0 as *f64
     }
     let gs_real = Nv3LevelGradSpec { dr_seq: dr, dx_acc: dxa, dgam_out: dgam, deta_out: deta }
     nv3_ek_hnb_level_run(m, x_seq, t_len, sp_b, gs_real, 1)

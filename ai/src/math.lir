@@ -100,21 +100,45 @@ fn fpow(base: i64, exp: i64) -> i64 {
 }
 
 /// Tek adımlı Q32.32 matris çarpımı, n×n (satır-majör, düz bellek).
-/// c = a · b.  Tümü Q32.32.
+/// c = a · b. Dört sütunluk kayıt bloğu b satırını bitişik okur; her çıktı
+/// hücresinin k birikim sırası ve doygun-aritmetik sonucu değişmez.
 fn matmul(a: *u8, b: *u8, c: *u8, n: i64) {
     var r: i64 = 0
     while r < n {
+        let a_row = @ptr_add(a, r * n * 8)
+        let c_row = @ptr_add(c, r * n * 8)
         var col: i64 = 0
+        while col + 4 <= n {
+            var acc0: i64 = 0
+            var acc1: i64 = 0
+            var acc2: i64 = 0
+            var acc3: i64 = 0
+            var k: i64 = 0
+            while k < n {
+                let av = @read_u64(@ptr_add(a_row, k * 8)) as i64
+                let b4 = @ptr_add(b, (k * n + col) * 8)
+                acc0 = sat_add(acc0, mul(av, @read_u64(b4) as i64))
+                acc1 = sat_add(acc1, mul(av, @read_u64(@ptr_add(b4, 8)) as i64))
+                acc2 = sat_add(acc2, mul(av, @read_u64(@ptr_add(b4, 16)) as i64))
+                acc3 = sat_add(acc3, mul(av, @read_u64(@ptr_add(b4, 24)) as i64))
+                k = k + 1
+            }
+            @write_u64(@ptr_add(c_row, col * 8), acc0 as u64)
+            @write_u64(@ptr_add(c_row, (col + 1) * 8), acc1 as u64)
+            @write_u64(@ptr_add(c_row, (col + 2) * 8), acc2 as u64)
+            @write_u64(@ptr_add(c_row, (col + 3) * 8), acc3 as u64)
+            col = col + 4
+        }
         while col < n {
             var acc: i64 = 0
-            var kk: i64 = 0
-            while kk < n {
-                let av = @read_u64(@ptr_add(a, (r * n + kk) * 8)) as i64
-                let bv = @read_u64(@ptr_add(b, (kk * n + col) * 8)) as i64
+            var k: i64 = 0
+            while k < n {
+                let av = @read_u64(@ptr_add(a_row, k * 8)) as i64
+                let bv = @read_u64(@ptr_add(b, (k * n + col) * 8)) as i64
                 acc = sat_add(acc, mul(av, bv))
-                kk = kk + 1
+                k = k + 1
             }
-            @write_u64(@ptr_add(c, (r * n + col) * 8), acc as u64)
+            @write_u64(@ptr_add(c_row, col * 8), acc as u64)
             col = col + 1
         }
         r = r + 1

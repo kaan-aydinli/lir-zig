@@ -1,0 +1,145 @@
+// Compare the vectorized linear-backward path with its original scalar ordering.
+// Cases cover disjoint buffers and the overlap cases that must retain interleaving.
+import "../../src/noema_v3/noema_v3_kernels.lir"
+
+const IN_DIM: i64 = 2
+const OUT_DIM: i64 = 40
+const ALLOC: i64 = 81
+
+fn reference(dy: *f64, x: *f64, w: *f64, dw: *f64, db: *f64, dx: *f64, in_dim: i64, out_dim: i64) {
+    var ob: i64 = 0
+    while (ob + 4) <= out_dim {
+        db[ob] = db[ob] + dy[ob]
+        db[ob + 1] = db[ob + 1] + dy[ob + 1]
+        db[ob + 2] = db[ob + 2] + dy[ob + 2]
+        db[ob + 3] = db[ob + 3] + dy[ob + 3]
+        ob = ob + 4
+    }
+    while ob < out_dim {
+        db[ob] = db[ob] + dy[ob]
+        ob = ob + 1
+    }
+    var i: i64 = 0
+    while i < in_dim {
+        let xi = x[i]
+        let row = i * out_dim
+        var d0: f64 = 0.0
+        var d1: f64 = 0.0
+        var d2: f64 = 0.0
+        var d3: f64 = 0.0
+        var o: i64 = 0
+        while (o + 4) <= out_dim {
+            let g0 = dy[o]
+            let g1 = dy[o + 1]
+            let g2 = dy[o + 2]
+            let g3 = dy[o + 3]
+            let idx = row + o
+            dw[idx] = dw[idx] + g0 * xi
+            dw[idx + 1] = dw[idx + 1] + g1 * xi
+            dw[idx + 2] = dw[idx + 2] + g2 * xi
+            dw[idx + 3] = dw[idx + 3] + g3 * xi
+            d0 = d0 + g0 * w[idx]
+            d1 = d1 + g1 * w[idx + 1]
+            d2 = d2 + g2 * w[idx + 2]
+            d3 = d3 + g3 * w[idx + 3]
+            o = o + 4
+        }
+        var d_tail = (d0 + d1) + (d2 + d3)
+        while o < out_dim {
+            let go = dy[o]
+            let idx = row + o
+            dw[idx] = dw[idx] + go * xi
+            d_tail = d_tail + go * w[idx]
+            o = o + 1
+        }
+        dx[i] = d_tail
+        i = i + 1
+    }
+}
+
+fn run_case(alias_mode: i64) -> i64 {
+    let xa = @malloc(IN_DIM * 8) as *f64
+    let xr = @malloc(IN_DIM * 8) as *f64
+    let wa = @malloc(ALLOC * 8) as *f64
+    let wr = @malloc(ALLOC * 8) as *f64
+    let da = @malloc(ALLOC * 8) as *f64
+    let dr = @malloc(ALLOC * 8) as *f64
+    let ya = @malloc(ALLOC * 8) as *f64
+    let yr = @malloc(ALLOC * 8) as *f64
+    let dba = @malloc(OUT_DIM * 8) as *f64
+    let dbr = @malloc(OUT_DIM * 8) as *f64
+    let dxa = @malloc(IN_DIM * 8) as *f64
+    let dxr = @malloc(IN_DIM * 8) as *f64
+
+    var i: i64 = 0
+    while i < IN_DIM {
+        xa[i] = (i as f64) * 0.25 - 0.1
+        xr[i] = xa[i]
+        dxa[i] = 0.0
+        dxr[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < ALLOC {
+        wa[i] = (i as f64) * 0.003 - 0.11
+        wr[i] = wa[i]
+        da[i] = (i as f64) * 0.001 + 0.02
+        dr[i] = da[i]
+        ya[i] = (i as f64) * 0.002 - 0.05
+        yr[i] = ya[i]
+        i = i + 1
+    }
+    i = 0
+    while i < OUT_DIM {
+        dba[i] = (i as f64) * 0.004
+        dbr[i] = dba[i]
+        i = i + 1
+    }
+
+    var dw_a = da
+    var dw_r = dr
+    var dy_a = ya
+    var dy_r = yr
+    if alias_mode == 1 { dw_a = wa dw_r = wr }
+    if alias_mode == 2 { dw_a = ya dw_r = yr dy_a = ya dy_r = yr }
+    if alias_mode == 3 {
+        dw_a = @ptr_add(wa as *u8, 8) as *f64
+        dw_r = @ptr_add(wr as *u8, 8) as *f64
+    }
+
+    reference(dy_r, xr, wr, dw_r, dbr, dxr, IN_DIM, OUT_DIM)
+    nv3_linear_backward(dy_a, xa, wa, Nv3LinearGrad { dx: dxa, dw: dw_a, db: dba }, IN_DIM, OUT_DIM)
+
+    var bad: i64 = 0
+    i = 0
+    while i < IN_DIM {
+        if dxa[i] != dxr[i] { bad = bad + 1 }
+        if xa[i] != xr[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < OUT_DIM {
+        if dba[i] != dbr[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < ALLOC {
+        if wa[i] != wr[i] { bad = bad + 1 }
+        if da[i] != dr[i] { bad = bad + 1 }
+        if ya[i] != yr[i] { bad = bad + 1 }
+        i = i + 1
+    }
+
+    @free(xa as *u8) @free(xr as *u8) @free(wa as *u8) @free(wr as *u8)
+    @free(da as *u8) @free(dr as *u8) @free(ya as *u8) @free(yr as *u8)
+    @free(dba as *u8) @free(dbr as *u8) @free(dxa as *u8) @free(dxr as *u8)
+    return bad
+}
+
+fn main() -> i64 {
+    var bad = run_case(0) + run_case(1) + run_case(2) + run_case(3)
+    print("LINEAR_BACKWARD_MISMATCH=")
+    printInt(bad)
+    println("")
+    return if bad == 0 { 0 } else { 1 }
+}

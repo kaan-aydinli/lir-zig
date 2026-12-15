@@ -11,13 +11,11 @@ fn nv3_abs(x: f64) -> f64 {
 }
 
 fn nv3_max(a: f64, b: f64) -> f64 {
-    if a > b { return a }
-    return b
+    return @fmax(a, b)
 }
 
 fn nv3_min(a: f64, b: f64) -> f64 {
-    if a < b { return a }
-    return b
+    return @fmin(a, b)
 }
 
 fn nv3_is_nan(x: f64) -> i64 {
@@ -182,17 +180,24 @@ fn nv3_norm_sq(a: *f64, n: i64) -> f64 {
 }
 
 fn nv3_zero(out: *f64, n: i64) {
-    var i: i64 = 0
-    while i < n { out[i] = 0.0 i = i + 1 }
+    if n <= 0 { return }
+    @memset(out as *u8, 0, n * 8)
 }
 
 fn nv3_copy(dst: *f64, src: *f64, n: i64) {
-    var i: i64 = 0
-    while i < n { dst[i] = src[i] i = i + 1 }
+    if n <= 0 { return }
+    @memcpy(dst as *u8, src as *u8, n * 8)
 }
 
 fn nv3_scale_inplace(dst: *f64, s: f64, n: i64) {
     var i: i64 = 0
+    while (i + 4) <= n {
+        dst[i] = dst[i] * s
+        dst[i + 1] = dst[i + 1] * s
+        dst[i + 2] = dst[i + 2] * s
+        dst[i + 3] = dst[i + 3] * s
+        i = i + 4
+    }
     while i < n { dst[i] = dst[i] * s i = i + 1 }
 }
 

@@ -1,0 +1,58 @@
+// Compare the 256-output vector path to the original scalar evaluation order.
+// Includes disjoint and overlapping weight/output buffers, and fallback shapes.
+import "../../src/noema_v3/noema_v3_kernels.lir"
+
+fn reference(x: *f64, w: *f64, b: *f64, y: *f64, in_dim: i64, out_dim: i64) {
+    var o: i64 = 0
+    while o < out_dim { y[o] = b[o] o = o + 1 }
+    var i: i64 = 0
+    while i < in_dim {
+        let xi = x[i]
+        o = 0
+        while o < out_dim {
+            y[o] = y[o] + xi * w[i * out_dim + o]
+            o = o + 1
+        }
+        i = i + 1
+    }
+}
+
+fn main() -> i64 {
+    let x = @malloc(4 * 8) as *f64
+    let b = @malloc(256 * 8) as *f64
+    let wa = @malloc(2048 * 8) as *f64
+    let wb = @malloc(2048 * 8) as *f64
+    let ya = @malloc(256 * 8) as *f64
+    let yb = @malloc(256 * 8) as *f64
+    var bad: i64 = 0
+    var scenario: i64 = 0
+    while scenario < 6 {
+        var i: i64 = 0
+        while i < 4 { x[i] = ((i as f64) - 1.3) * 0.25 i = i + 1 }
+        i = 0
+        while i < 256 { b[i] = ((i % 19) as f64) * 0.03125 - 0.2 i = i + 1 }
+        i = 0
+        while i < 2048 {
+            wa[i] = ((i % 37) as f64) * 0.01 - 0.13
+            wb[i] = wa[i]
+            i = i + 1
+        }
+        let n = if scenario == 0 { 0 } else { if scenario == 1 { 7 } else { if scenario == 2 { 255 } else { 256 } } }
+        var ap = ya
+        var bp = yb
+        if scenario == 4 { ap = @ptr_add(wa as *u8, 8) as *f64 bp = @ptr_add(wb as *u8, 8) as *f64 }
+        if scenario == 5 { ap = wa bp = wb }
+        reference(x, wa, b, ap, 4, n)
+        nv3_linear_forward(x, wb, b, bp, 4, n)
+        i = 0
+        while i < n { if ap[i] != bp[i] { bad = bad + 1 } i = i + 1 }
+        i = 0
+        while i < 2048 { if wa[i] != wb[i] { bad = bad + 1 } i = i + 1 }
+        scenario = scenario + 1
+    }
+    print("LINEAR_FORWARD_MISMATCH=") printInt(bad) println("")
+    @free(x as *u8) @free(b as *u8) @free(wa as *u8) @free(wb as *u8)
+    @free(ya as *u8) @free(yb as *u8)
+    if bad != 0 { return 1 }
+    return 0
+}

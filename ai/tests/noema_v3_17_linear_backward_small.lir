@@ -1,0 +1,160 @@
+// Regression coverage for the low-output-width linear backward fast path.
+// Production HAIB/SwiGLU projections use out_dim 8, 12, and 20; verify that
+// splitting the independent weight-gradient SAXPY preserves exact results and
+// that overlapping gradient/input buffers keep the original interleaved path.
+import "../src/noema_v3/noema_v3_kernels.lir"
+
+fn linear_bwd_test_gate(cond: i64) -> i64 {
+    if cond != 0 { println("LINEAR_BACKWARD_SMALL pass=1") return 0 }
+    println("LINEAR_BACKWARD_SMALL pass=0")
+    return 1
+}
+
+// Original interleaved accumulation order used as the exact reference.
+fn linear_bwd_reference(dy: *f64, x: *f64, w: *f64, dxp: *f64, dwp: *f64, dbp: *f64,
+                        in_dim: i64, out_dim: i64) {
+    var ob: i64 = 0
+    while (ob + 4) <= out_dim {
+        dbp[ob] = dbp[ob] + dy[ob]
+        dbp[ob + 1] = dbp[ob + 1] + dy[ob + 1]
+        dbp[ob + 2] = dbp[ob + 2] + dy[ob + 2]
+        dbp[ob + 3] = dbp[ob + 3] + dy[ob + 3]
+        ob = ob + 4
+    }
+    while ob < out_dim {
+        dbp[ob] = dbp[ob] + dy[ob]
+        ob = ob + 1
+    }
+    var i: i64 = 0
+    while i < in_dim {
+        let xi = x[i]
+        let row = i * out_dim
+        var d0: f64 = 0.0
+        var d1: f64 = 0.0
+        var d2: f64 = 0.0
+        var d3: f64 = 0.0
+        var o: i64 = 0
+        while (o + 4) <= out_dim {
+            let g0 = dy[o]
+            let g1 = dy[o + 1]
+            let g2 = dy[o + 2]
+            let g3 = dy[o + 3]
+            let idx = row + o
+            dwp[idx] = dwp[idx] + g0 * xi
+            dwp[idx + 1] = dwp[idx + 1] + g1 * xi
+            dwp[idx + 2] = dwp[idx + 2] + g2 * xi
+            dwp[idx + 3] = dwp[idx + 3] + g3 * xi
+            d0 = d0 + g0 * w[idx]
+            d1 = d1 + g1 * w[idx + 1]
+            d2 = d2 + g2 * w[idx + 2]
+            d3 = d3 + g3 * w[idx + 3]
+            o = o + 4
+        }
+        var d_tail = (d0 + d1) + (d2 + d3)
+        while o < out_dim {
+            let go = dy[o]
+            let idx = row + o
+            dwp[idx] = dwp[idx] + go * xi
+            d_tail = d_tail + go * w[idx]
+            o = o + 1
+        }
+        dxp[i] = d_tail
+        i = i + 1
+    }
+}
+
+fn linear_bwd_test_case(in_dim: i64, out_dim: i64, alias_mode: i64) -> i64 {
+    let n = in_dim * out_dim
+    let alloc = n + 1
+    let xa = @malloc(in_dim * 8) as *f64
+    let xr = @malloc(in_dim * 8) as *f64
+    let wa = @malloc(alloc * 8) as *f64
+    let wr = @malloc(alloc * 8) as *f64
+    let da = @malloc(alloc * 8) as *f64
+    let dr = @malloc(alloc * 8) as *f64
+    let ya = @malloc(alloc * 8) as *f64
+    let yr = @malloc(alloc * 8) as *f64
+    let dba = @malloc(out_dim * 8) as *f64
+    let dbr = @malloc(out_dim * 8) as *f64
+    let dxa = @malloc(in_dim * 8) as *f64
+    let dxr = @malloc(in_dim * 8) as *f64
+
+    var i: i64 = 0
+    while i < in_dim {
+        xa[i] = (i as f64) * 0.25 - 0.1
+        xr[i] = xa[i]
+        dxa[i] = (i as f64) * 0.003
+        dxr[i] = dxa[i]
+        i = i + 1
+    }
+    i = 0
+    while i < alloc {
+        wa[i] = (i as f64) * 0.003 - 0.11
+        wr[i] = wa[i]
+        da[i] = (i as f64) * 0.001 + 0.02
+        dr[i] = da[i]
+        ya[i] = (i as f64) * 0.002 - 0.05
+        yr[i] = ya[i]
+        i = i + 1
+    }
+    i = 0
+    while i < out_dim {
+        dba[i] = (i as f64) * 0.004
+        dbr[i] = dba[i]
+        i = i + 1
+    }
+
+    var dw_a = da
+    var dw_r = dr
+    var dy_a = ya
+    var dy_r = yr
+    if alias_mode == 1 { dw_a = wa dw_r = wr }
+    if alias_mode == 2 { dw_a = ya dw_r = yr }
+    if alias_mode == 3 {
+        dw_a = @ptr_add(wa as *u8, 8) as *f64
+        dw_r = @ptr_add(wr as *u8, 8) as *f64
+    }
+
+    linear_bwd_reference(dy_r, xr, wr, dxr, dw_r, dbr, in_dim, out_dim)
+    nv3_linear_backward(dy_a, xa, wa,
+        Nv3LinearGrad { dx: dxa, dw: dw_a, db: dba }, in_dim, out_dim)
+
+    var bad: i64 = 0
+    i = 0
+    while i < in_dim {
+        if dxa[i] != dxr[i] { bad = bad + 1 }
+        if xa[i] != xr[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < alloc {
+        if wa[i] != wr[i] { bad = bad + 1 }
+        if da[i] != dr[i] { bad = bad + 1 }
+        if ya[i] != yr[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < out_dim {
+        if dba[i] != dbr[i] { bad = bad + 1 }
+        i = i + 1
+    }
+
+    @free(xa as *u8) @free(xr as *u8) @free(wa as *u8) @free(wr as *u8)
+    @free(da as *u8) @free(dr as *u8) @free(ya as *u8) @free(yr as *u8)
+    @free(dba as *u8) @free(dbr as *u8) @free(dxa as *u8) @free(dxr as *u8)
+    return bad
+}
+
+fn main() -> i64 {
+    var bad: i64 = 0
+    bad = bad + linear_bwd_test_case(3, 8, 0)
+    bad = bad + linear_bwd_test_case(3, 12, 0)
+    bad = bad + linear_bwd_test_case(3, 20, 0)
+    bad = bad + linear_bwd_test_case(3, 9, 0)
+    bad = bad + linear_bwd_test_case(3, 7, 0)
+    bad = bad + linear_bwd_test_case(3, 8, 1)
+    bad = bad + linear_bwd_test_case(3, 12, 2)
+    bad = bad + linear_bwd_test_case(3, 20, 3)
+    print("LINEAR_BACKWARD_SMALL_MISMATCH=") printInt(bad) println("")
+    return linear_bwd_test_gate(if bad == 0 { 1 } else { 0 })
+}

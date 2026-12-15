@@ -329,14 +329,28 @@ fn main() -> i64 {
     }
     let tr = nv3_trainer_create(tcfg)
 
-    let tr_init = nv3_trainer_run_soa(tr, train_dir, 0, 0.0, 1.0)
-    let dv_init = nv3_trainer_run_soa(tr, dev_dir, 0, 0.0, 1.0)
+    // Load the train and dev shards ONCE and reuse them across every step and
+    // eval that touches them. The shard is read-only during a run (the model
+    // reads stream/prov/reset/weights; only the trainer's params/grads mutate),
+    // so reuse is bit-identical to reloading per call while eliminating the
+    // per-step disk read + per-byte validation + FNV-1a checksum + ~10 malloc
+    // traffic that dominated the small-shard training loop.
+    let train_shard = nv3_soa_load_ptr(train_dir, 1048576)
+    let dev_shard = nv3_soa_load_ptr(dev_dir, 1048576)
+    // nv3_soa_load_ptr always returns a non-null heap pointer (a struct with
+    // ok=0 and the error details on failure), so load failures surface through
+    // the prepared core's returned metrics (tr_init.ok / dv_init.ok) below.
+
+    let tr_init = nv3_trainer_run_soa_prepared(tr, train_shard, 0, 0.0, 1.0)
+    let dv_init = nv3_trainer_run_soa_prepared(tr, dev_shard, 0, 0.0, 1.0)
     let bpb_box = @malloc(8) as *f64
     let ece_init = nv3_trainer_eval_soa_ece(tr, test_dir, 10, bpb_box)
     let te_bpb_init = bpb_box[0]
 
     if tr_init.ok != 1 or dv_init.ok != 1 or te_bpb_init > 900.0 {
         @free(bpb_box as *u8)
+        nv3_soa_free_ptr(train_shard)
+        nv3_soa_free_ptr(dev_shard)
         nv3_trainer_free(tr)
         println("NOEMA_V3_TRAIN_REPORT_V1")
         println("ok=0")
@@ -347,9 +361,11 @@ fn main() -> i64 {
     var step: i64 = 1
     while step <= pre_steps {
         let lr = nv3_preopt_lr(step, 3, total_sched, 0.035, 0.004)
-        let st = nv3_trainer_run_soa(tr, train_dir, 1, lr, 2.0)
+        let st = nv3_trainer_run_soa_prepared(tr, train_shard, 1, lr, 2.0)
         if st.ok != 1 {
             @free(bpb_box as *u8)
+            nv3_soa_free_ptr(train_shard)
+            nv3_soa_free_ptr(dev_shard)
             nv3_trainer_free(tr)
             println("NOEMA_V3_TRAIN_REPORT_V1")
             println("ok=0")
@@ -364,28 +380,39 @@ fn main() -> i64 {
     if sp_ok != 1 {
         @free(sp_counts as *u8)
         @free(bpb_box as *u8)
+        nv3_soa_free_ptr(train_shard)
+        nv3_soa_free_ptr(dev_shard)
         nv3_trainer_free(tr)
         println("NOEMA_V3_TRAIN_REPORT_V1")
         println("ok=0")
         return 1
     }
 
+    // Load the self-play shard once and reuse it for every self-play step.
+    // nv3_soa_load_ptr always returns a non-null heap pointer; a load failure
+    // surfaces as ok=0 metrics from the prepared core (s_ok read from the
+    // shard's first field), which the self-play loop's callers observe.
+    let sp_shard = nv3_soa_load_ptr(sp_dir, 1048576)
+
     var sp_i: i64 = 1
     while sp_i <= sp_steps {
         let s1 = pre_steps + (sp_i - 1) * 2 + 1
         let lr1 = nv3_preopt_lr(s1, 3, total_sched, 0.035, 0.004)
-        let _r1 = nv3_trainer_run_soa(tr, sp_dir, 1, lr1, 2.0)
+        let _r1 = nv3_trainer_run_soa_prepared(tr, sp_shard, 1, lr1, 2.0)
         let lr2 = nv3_preopt_lr(s1 + 1, 3, total_sched, 0.035, 0.004)
-        let _r2 = nv3_trainer_run_soa(tr, train_dir, 1, lr2, 2.0)
+        let _r2 = nv3_trainer_run_soa_prepared(tr, train_shard, 1, lr2, 2.0)
         sp_i = sp_i + 1
     }
 
     // Save NPG-v3 binary checkpoint and reload into a fresh instance to verify serialized artifact
     let saved = nv3_trainer_save_npg(tr, ckpt_path, NV3_NPG_DTYPE_F64)
     nv3_trainer_free(tr)
+    nv3_soa_free_ptr(sp_shard)
     if saved != 1 {
         @free(sp_counts as *u8)
         @free(bpb_box as *u8)
+        nv3_soa_free_ptr(train_shard)
+        nv3_soa_free_ptr(dev_shard)
         println("NOEMA_V3_TRAIN_REPORT_V1")
         println("ok=0")
         return 1
@@ -401,13 +428,15 @@ fn main() -> i64 {
         nv3_trainer_free(tr_eval)
         @free(sp_counts as *u8)
         @free(bpb_box as *u8)
+        nv3_soa_free_ptr(train_shard)
+        nv3_soa_free_ptr(dev_shard)
         println("NOEMA_V3_TRAIN_REPORT_V1")
         println("ok=0")
         return 1
     }
 
-    let tr_final = nv3_trainer_run_soa(tr_eval, train_dir, 0, 0.0, 1.0)
-    let dv_final = nv3_trainer_run_soa(tr_eval, dev_dir, 0, 0.0, 1.0)
+    let tr_final = nv3_trainer_run_soa_prepared(tr_eval, train_shard, 0, 0.0, 1.0)
+    let dv_final = nv3_trainer_run_soa_prepared(tr_eval, dev_shard, 0, 0.0, 1.0)
     let ece_final = nv3_trainer_eval_soa_ece(tr_eval, test_dir, 10, bpb_box)
     let te_bpb_final = bpb_box[0]
 
@@ -471,5 +500,7 @@ fn main() -> i64 {
     @free(q_init as *u8) @free(q_final as *u8) @free(q_thresh as *u8) @free(fgate as *u8)
     @free(sp_counts as *u8) @free(bpb_box as *u8)
     nv3_trainer_free(tr_eval)
+    nv3_soa_free_ptr(train_shard)
+    nv3_soa_free_ptr(dev_shard)
     return exit_ok
 }

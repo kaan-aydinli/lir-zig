@@ -14,6 +14,7 @@ const optimizer_mod = @import("optimizer.zig");
 const ir_mod = @import("ir.zig");
 const ir_gen_mod = @import("ir_gen.zig");
 const ir_opt_mod = @import("ir_opt.zig");
+const ir_native_vectorizer = @import("ir_native_vectorizer.zig");
 const ir_verify_mod = @import("ir_verify.zig");
 const target_mod = @import("target.zig");
 const backend_mod = @import("backend.zig");
@@ -74,6 +75,9 @@ pub const Compiler = struct {
     /// `--cpu=baseline` asks for a portable artifact; the default samples the
     /// host CPUID and emits a fail-closed startup check for anything it uses.
     cpu_mode: backend_mod.CpuMode = .host,
+    /// Opt-in native arithmetic that permits FMA and reordered dot reductions.
+    /// It is numerically close but not bit-identical to the default exact mode.
+    fast_math: bool = false,
     test_mode: bool = false,
     /// VM-only budgets (`lir run --backend=vm --max-steps=N --timeout-ms=M`).
     /// Non-zero defaults; the VM normalizes 0 back to the default at run time.
@@ -359,6 +363,7 @@ pub const Compiler = struct {
     }
 
     pub fn compileToIR(self: *Compiler, ir_module: *ir_mod.IRModule) !void {
+        if (self.fast_math) return error.FastMathRequiresNativeO2;
         const alloc = std.heap.page_allocator;
         ir_module.init();
         var loaded = LoadedSources{};
@@ -395,6 +400,7 @@ pub const Compiler = struct {
     }
 
     pub fn compileToC(self: *Compiler) ![]u8 {
+        if (self.fast_math) return error.FastMathRequiresNativeO2;
         const alloc = std.heap.page_allocator;
         const ir_module = alloc.create(ir_mod.IRModule) catch return error.OutOfMemory;
         defer alloc.destroy(ir_module);
@@ -421,6 +427,7 @@ pub const Compiler = struct {
     }
 
     pub fn runInVM(self: *Compiler, prog_args: []const []const u8, capture_io: bool) !backend_mod.VMResult {
+        if (self.fast_math) return error.FastMathRequiresNativeO2;
         const alloc = std.heap.page_allocator;
         const ir_module = alloc.create(ir_mod.IRModule) catch return error.OutOfMemory;
         defer alloc.destroy(ir_module);
@@ -450,6 +457,12 @@ pub const Compiler = struct {
     }
 
     pub fn compile(self: *Compiler) ![]const u8 {
+        if (self.fast_math and (self.opt_level != .O2 or self.emit_c or self.cpu_mode != .host or
+            self.target.arch != .x86_64 or self.target.os != .linux or
+            self.target.resolveBackend(self.backend_kind) != .native_elf))
+        {
+            return error.FastMathRequiresNativeO2;
+        }
         const alloc = std.heap.page_allocator;
         const ir_module = alloc.create(ir_mod.IRModule) catch return error.OutOfMemory;
         defer alloc.destroy(ir_module);
@@ -467,6 +480,18 @@ pub const Compiler = struct {
 
         if (diag.count > 0) {
             self.emitDiag(&diag, &loaded);
+        }
+
+        // Run target-specific loop vectorization only for the native x86-64
+        // ELF backend. VM, C, WASM, and IR-only compilation keep the portable
+        // scalar form. Default AXPY/dot retain exact rounding; --fast-math opts
+        // into FMA and reassociated dot reductions on eligible loops.
+        if (!self.emit_c and self.opt_level == .O2 and
+            self.target.arch == .x86_64 and self.target.os == .linux and
+            self.target.resolveBackend(self.backend_kind) == .native_elf)
+        {
+            _ = ir_native_vectorizer.vectorizeNativeWithFastMath(ir_module, self.fast_math);
+            try ir_verify_mod.verify(ir_module, self.source);
         }
 
         if (self.emit_ir) {

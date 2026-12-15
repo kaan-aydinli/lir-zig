@@ -78,9 +78,23 @@ zig build -Doptimize=ReleaseFast
 # builds are serialized on purpose - two concurrent `lir build` runs peak around
 # 1.5 GB resident each and were OOM-killed on a 3.9 GB host.
 ./zig-out/bin/lir build ai/noema_v3_chat_backend.lir -o zig-out/bin/noema_v3_chat_backend
-./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -o zig-out/bin/noema_v3_upload_trainer
+# The measured trainer speed path is native x86-64 Linux only.
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  ./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -O2 --backend=native --cpu=host --fast-math -o zig-out/bin/noema_v3_upload_trainer
+else
+  ./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -o zig-out/bin/noema_v3_upload_trainer
+fi
 node apps/noema-chat/server.mjs
 ```
+
+When no prebuilt trainer is present, the server applies those native flags to its
+Linux x86-64 fallback build automatically. A prebuilt binary (including one
+selected with `NOEMA_V3_TRAINER_BIN`) is used as-is, so rebuild it with the
+command above to enable this path. `--fast-math` is trainer-only here: it gave a
+small full-corpus speedup but changes floating-point rounding and is not
+bit-identical; the inference backend and other LIR builds keep their normal
+arithmetic. See `training_runs/noema_1mbs_20261204/fastmath_enable_current/summary.md`
+for timings and numeric telemetry.
 
 The `noema_v3` models work against the committed production graph
 (`ai/noema_v3/checkpoints/noema_v3_prod.nv3g`) and need no training step. The

@@ -45,11 +45,13 @@ fn noema_tensor_set(t: NoemaTensor, row: i64, col: i64, value: f64) -> i64 {
     t_data[row * t.cols + col] = value
     return 1
 }
-fn noema_tensor_add(dst: NoemaTensor, a: NoemaTensor, b: NoemaTensor) -> i64 {
-    var dst_data = dst.data
-    if dst.rows != a.rows or dst.cols != a.cols or a.rows != b.rows or a.cols != b.cols { return 0 }
+fn noema_tensor_add_kernel(dst: *f64, a: *f64, b: *f64, count: i64) {
     var i: i64 = 0
-    while i < dst.rows * dst.cols { dst_data[i] = a.data[i] + b.data[i] i = i + 1 }
+    while i < count { dst[i] = a[i] + b[i] i = i + 1 }
+}
+fn noema_tensor_add(dst: NoemaTensor, a: NoemaTensor, b: NoemaTensor) -> i64 {
+    if dst.rows != a.rows or dst.cols != a.cols or a.rows != b.rows or a.cols != b.cols { return 0 }
+    noema_tensor_add_kernel(dst.data, a.data, b.data, dst.rows * dst.cols)
     return 1
 }
 fn noema_tensor_scale(dst: NoemaTensor, src: NoemaTensor, scalar: f64) -> i64 {

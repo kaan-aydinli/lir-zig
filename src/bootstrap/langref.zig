@@ -148,7 +148,7 @@ pub const features = [_]Feature{
         .category = .declaration,
         .status = .supported,
         .syntax = "struct Name { field: T }",
-        .notes = "Fields are newline separated, not comma separated. Field declarations may not name another struct type (use a pointer to it). Layout is 8-byte slots with documented offsets (lir ast shows them). Maximum 32 fields.",
+        .notes = "Fields are newline separated, not comma separated. Field declarations may not name another struct type (use a pointer to it). Layout is 8-byte slots with documented offsets (lir ast shows them). Maximum 32 fields. Struct literals allocate storage; at -O1/-O2 the compiler may release a literal when it proves that its aliases do not escape and a safe release point exists. Other literals may remain allocated until process exit, and -O0 does not run this optimization. Avoid creating escaping literals repeatedly in long-running loops.",
         .example =
         \\struct Point {
         \\    x: i64

@@ -125,17 +125,26 @@ fn nv3_linear_forward(x: *f64, w: *f64, b: *f64, y: *f64, in_dim: i64, out_dim: 
     while i < in_dim {
         let xi = x[i]
         let row = i * out_dim
-        var k: i64 = 0
-        while (k + 4) <= out_dim {
-            y[k] = y[k] + xi * w[row + k]
-            y[k + 1] = y[k + 1] + xi * w[row + k + 1]
-            y[k + 2] = y[k + 2] + xi * w[row + k + 2]
-            y[k + 3] = y[k + 3] + xi * w[row + k + 3]
-            k = k + 4
-        }
-        while k < out_dim {
-            y[k] = y[k] + xi * w[row + k]
-            k = k + 1
+        let wr = @ptr_add(w as *u8, row * 8) as *f64
+        if out_dim >= 8 {
+            // The helper stays scalar in the no-auto build; native O2 auto-
+            // vectorizes its unit-stride loop with separate mul/add rounding.
+            nv3_axpy(y, xi, wr, out_dim)
+        } else {
+            // Setup dominates these short rows. Keep their source loop scalar and
+            // amortize the small tail with four independent, order-preserving lanes.
+            var k: i64 = 0
+            while (k + 4) <= out_dim {
+                y[k] = y[k] + xi * wr[k]
+                y[k + 1] = y[k + 1] + xi * wr[k + 1]
+                y[k + 2] = y[k + 2] + xi * wr[k + 2]
+                y[k + 3] = y[k + 3] + xi * wr[k + 3]
+                k = k + 4
+            }
+            while k < out_dim {
+                y[k] = y[k] + xi * wr[k]
+                k = k + 1
+            }
         }
         i = i + 1
     }
@@ -145,6 +154,20 @@ struct Nv3LinearGrad {
     dx: *f64
     dw: *f64
     db: *f64
+}
+
+fn nv3_ranges_overlap_f64(a: *f64, a_count: i64, b: *f64, b_count: i64) -> i64 {
+    if a_count <= 0 or b_count <= 0 { return 0 }
+    // Fail closed on spans that cannot be represented safely in signed bytes.
+    if a_count > 144115188075855871 or b_count > 144115188075855871 { return 1 }
+    let a_start = a as i64
+    let b_start = b as i64
+    let a_bytes = a_count * 8
+    let b_bytes = b_count * 8
+    if a_start <= b_start {
+        return if b_start - a_start < a_bytes { 1 } else { 0 }
+    }
+    return if a_start - b_start < b_bytes { 1 } else { 0 }
 }
 
 fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_dim: i64, out_dim: i64) {
@@ -164,9 +187,110 @@ fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_di
         dbp[ob] = dbp[ob] + dy[ob]
         ob = ob + 1
     }
+    let max_elements: i64 = 144115188075855871
+    let element_count = if in_dim > 0 and out_dim > 0 and in_dim <= max_elements / out_dim { in_dim * out_dim } else { 0 }
+    // Keep the original interleaving if gradient storage aliases either operand
+    // used by the row reduction. For disjoint buffers, include the 8-wide HAIB
+    // projection rows: their independent weight-gradient SAXPY is reused across
+    // every sequence row and benefits from native auto-vectorization. Narrower
+    // rows retain the scalar interleaved path.
+    var split_dw: i64 = 0
+    if element_count > 0 and out_dim >= 8 {
+        if nv3_ranges_overlap_f64(dwp, element_count, w, element_count) == 0 {
+            if nv3_ranges_overlap_f64(dwp, element_count, dy, out_dim) == 0 { split_dw = 1 }
+        }
+    }
     var i: i64 = 0
     while i < in_dim {
         let xi = x[i]
+        let row = i * out_dim
+        if split_dw != 0 {
+            let dw_row = @ptr_add(dwp as *u8, row * 8) as *f64
+            nv3_axpy(dw_row, xi, dy, out_dim)
+            var d0: f64 = 0.0
+            var d1: f64 = 0.0
+            var d2: f64 = 0.0
+            var d3: f64 = 0.0
+            var o: i64 = 0
+            while (o + 4) <= out_dim {
+                let g0 = dy[o]
+                let g1 = dy[o + 1]
+                let g2 = dy[o + 2]
+                let g3 = dy[o + 3]
+                let idx = row + o
+                d0 = d0 + g0 * w[idx]
+                d1 = d1 + g1 * w[idx + 1]
+                d2 = d2 + g2 * w[idx + 2]
+                d3 = d3 + g3 * w[idx + 3]
+                o = o + 4
+            }
+            var d_tail = (d0 + d1) + (d2 + d3)
+            while o < out_dim {
+                let go = dy[o]
+                let idx = row + o
+                d_tail = d_tail + go * w[idx]
+                o = o + 1
+            }
+            dxp[i] = d_tail
+        } else {
+            var d0: f64 = 0.0
+            var d1: f64 = 0.0
+            var d2: f64 = 0.0
+            var d3: f64 = 0.0
+            var o: i64 = 0
+            while (o + 4) <= out_dim {
+                let g0 = dy[o]
+                let g1 = dy[o + 1]
+                let g2 = dy[o + 2]
+                let g3 = dy[o + 3]
+                let idx = row + o
+                dwp[idx] = dwp[idx] + g0 * xi
+                dwp[idx + 1] = dwp[idx + 1] + g1 * xi
+                dwp[idx + 2] = dwp[idx + 2] + g2 * xi
+                dwp[idx + 3] = dwp[idx + 3] + g3 * xi
+                d0 = d0 + g0 * w[idx]
+                d1 = d1 + g1 * w[idx + 1]
+                d2 = d2 + g2 * w[idx + 2]
+                d3 = d3 + g3 * w[idx + 3]
+                o = o + 4
+            }
+            var d_tail = (d0 + d1) + (d2 + d3)
+            while o < out_dim {
+                let go = dy[o]
+                let idx = row + o
+                dwp[idx] = dwp[idx] + go * xi
+                d_tail = d_tail + go * w[idx]
+                o = o + 1
+            }
+            dxp[i] = d_tail
+        }
+        i = i + 1
+    }
+}
+
+// Batch form for the output projection. The row-local dx/db work remains in
+// canonical row order. Weight-gradient accumulation is hoisted across rows so
+// each parameter row is loaded/stored once per batch rather than interleaved
+// with unrelated token work. Each individual accumulator still sees the same
+// sequence of multiply/add operations as nv3_linear_backward.
+// The implementation requires the input/output/gradient spans to be disjoint;
+// the trainer's decoder projection satisfies this and the scalar API remains the
+// alias-safe fallback for general callers.
+fn nv3_linear_backward_dx_db(dy: *f64, w: *f64, dx: *f64, db: *f64, in_dim: i64, out_dim: i64) {
+    var ob: i64 = 0
+    while (ob + 4) <= out_dim {
+        db[ob] = db[ob] + dy[ob]
+        db[ob + 1] = db[ob + 1] + dy[ob + 1]
+        db[ob + 2] = db[ob + 2] + dy[ob + 2]
+        db[ob + 3] = db[ob + 3] + dy[ob + 3]
+        ob = ob + 4
+    }
+    while ob < out_dim {
+        db[ob] = db[ob] + dy[ob]
+        ob = ob + 1
+    }
+    var i: i64 = 0
+    while i < in_dim {
         let row = i * out_dim
         var d0: f64 = 0.0
         var d1: f64 = 0.0
@@ -179,10 +303,6 @@ fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_di
             let g2 = dy[o + 2]
             let g3 = dy[o + 3]
             let idx = row + o
-            dwp[idx] = dwp[idx] + g0 * xi
-            dwp[idx + 1] = dwp[idx + 1] + g1 * xi
-            dwp[idx + 2] = dwp[idx + 2] + g2 * xi
-            dwp[idx + 3] = dwp[idx + 3] + g3 * xi
             d0 = d0 + g0 * w[idx]
             d1 = d1 + g1 * w[idx + 1]
             d2 = d2 + g2 * w[idx + 2]
@@ -192,14 +312,49 @@ fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_di
         var d_tail = (d0 + d1) + (d2 + d3)
         while o < out_dim {
             let go = dy[o]
-            let idx = row + o
-            dwp[idx] = dwp[idx] + go * xi
-            d_tail = d_tail + go * w[idx]
+            d_tail = d_tail + go * w[row + o]
             o = o + 1
         }
-        dxp[i] = d_tail
+        dx[i] = d_tail
         i = i + 1
     }
+}
+
+// Accumulate a sequence of independent linear-backward rows in one call. For a
+// given weight and bias cell, row updates retain the scalar kernel's original
+// order. This is used by the high-vocabulary decoder head; aliasing callers
+// must use nv3_linear_backward once per row instead.
+fn nv3_linear_backward_batch(dy_seq: *f64, x_seq: *f64, w: *f64, grad_in: Nv3LinearGrad,
+                             rows: i64, in_dim: i64, out_dim: i64) {
+    if rows <= 0 or in_dim <= 0 or out_dim <= 0 { return }
+    var grad = grad_in
+    let dxp = grad.dx
+    let dwp = grad.dw
+    let dbp = grad.db
+    var r: i64 = 0
+    while r < rows {
+        let dyt = @ptr_add(dy_seq as *u8, r * out_dim * 8) as *f64
+        let dxt = @ptr_add(dxp as *u8, r * in_dim * 8) as *f64
+        nv3_linear_backward_dx_db(dyt, w, dxt, dbp, in_dim, out_dim)
+        r = r + 1
+    }
+    let acc = @malloc(out_dim * 8) as *f64
+    var i: i64 = 0
+    while i < in_dim {
+        let off = i * out_dim
+        let dwrow = @ptr_add(dwp as *u8, off * 8) as *f64
+        nv3_copy(acc, dwrow, out_dim)
+        r = 0
+        while r < rows {
+            let dyt = @ptr_add(dy_seq as *u8, r * out_dim * 8) as *f64
+            let xt = @ptr_add(x_seq as *u8, r * in_dim * 8) as *f64
+            nv3_axpy(acc, xt[i], dyt, out_dim)
+            r = r + 1
+        }
+        nv3_copy(dwrow, acc, out_dim)
+        i = i + 1
+    }
+    @free(acc as *u8)
 }
 
 // -----------------------------
@@ -445,19 +600,31 @@ fn nv3_softmax_ce_backward(dloss: f64, logits: *f64, targets: *i64, loss_weights
     }
 }
 
+// Compute one shifted exponential row, store the values, and accumulate them
+// in source order. Keeping the scalar loop isolated lets native O2 vectorize the
+// independent exponentials while preserving the exact reduction sequence.
+fn nv3_exp_shift_store_sum(src: *f64, dst: *f64, shift: f64, n: i64) -> f64 {
+    var total: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let e = nv3_exp(src[i] - shift)
+        dst[i] = e
+        total = total + e
+        i = i + 1
+    }
+    return total
+}
+
 // Fused softmax cross-entropy: one sweep per row produces both the loss and
 // dlogits. Bit-identical to nv3_softmax_ce_forward followed by
 // nv3_softmax_ce_backward - same max pass, same nv3_exp values accumulated in
 // the same order into the same sum_exp, same lse, same normalisation - but the
 // exp pass runs once per row instead of twice and the backward's duplicate max
-// pass disappears. The exp values are parked in a vocab-sized scratch that is
-// reused across rows, so this costs O(vocab) memory instead of O(rows*vocab).
-// The backward used to write e into dlogits and read it back in the next loop;
-// that round trip was unobservable, so the scratch replaces it.
+// pass disappears. The exponentials are stored in dlogits, just as in the
+// separate backward pass, and normalized in place.
 fn nv3_softmax_ce_fwd_bwd(dloss: f64, logits: *f64, targets: *i64, loss_weights: *f64, dlogits: *f64, rows: i64, vocab: i64) -> f64 {
     if rows <= 0 or vocab <= 0 { return 0.0 }
     nv3_zero(dlogits, rows * vocab)
-    let ex = @malloc(vocab * 8) as *f64
     var total_loss: f64 = 0.0
     var r: i64 = 0
     while r < rows {
@@ -472,21 +639,16 @@ fn nv3_softmax_ce_fwd_bwd(dloss: f64, logits: *f64, targets: *i64, loss_weights:
                 if v > maxv { maxv = v }
                 c = c + 1
             }
-            var sum_exp: f64 = 0.0
-            c = 0
-            while c < vocab {
-                let e = nv3_exp(logits[base + c] - maxv)
-                ex[c] = e
-                sum_exp = sum_exp + e
-                c = c + 1
-            }
+            let row_logits = @ptr_add(logits as *u8, base * 8) as *f64
+            let row_dlogits = @ptr_add(dlogits as *u8, base * 8) as *f64
+            let sum_exp = nv3_exp_shift_store_sum(row_logits, row_dlogits, maxv, vocab)
             let lse = maxv + nv3_log(sum_exp)
             total_loss = total_loss + wt * (lse - logits[base + tgt])
             let inv_sum = 1.0 / sum_exp
             let scale = dloss * wt
             c = 0
             while c < vocab {
-                var grad_c = ex[c] * inv_sum
+                var grad_c = dlogits[base + c] * inv_sum
                 if c == tgt {
                     grad_c = grad_c - 1.0
                 }
@@ -496,7 +658,6 @@ fn nv3_softmax_ce_fwd_bwd(dloss: f64, logits: *f64, targets: *i64, loss_weights:
         }
         r = r + 1
     }
-    @free(ex as *u8)
     return total_loss
 }
 

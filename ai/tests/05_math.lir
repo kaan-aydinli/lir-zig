@@ -1,6 +1,42 @@
-// SEL test 05 — matematik araçları, bilinen değerlerle.
-// Beklenen: 6 12 445 4 1 0 120 27
+// SEL test 05 — matematik araçları ve Q32.32 matris çarpımı doğrulaması.
+// İlk sekiz değer bilinen sonuçlardır; son sekiz değer her matris şekli için başarı bayrağıdır.
 import "../src/math.lir"
+
+fn matmul_matches(n: i64, extreme: i64) -> i64 {
+    let bytes = n * n * 8
+    let a = @malloc(bytes)
+    let b = @malloc(bytes)
+    let c = @malloc(bytes)
+    var i: i64 = 0
+    while i < n * n {
+        let av = if extreme == 0 { from_int(i % 5 - 2) } else { MAXV }
+        let bv = if extreme == 0 { from_int(i % 7 - 3) } else { if extreme > 0 { ONE } else { 0 - ONE } }
+        @write_u64(@ptr_add(a, i * 8), av as u64)
+        @write_u64(@ptr_add(b, i * 8), bv as u64)
+        i = i + 1
+    }
+    matmul(a, b, c, n)
+    var ok: i64 = 1
+    var row: i64 = 0
+    while row < n {
+        var col: i64 = 0
+        while col < n {
+            var expected: i64 = 0
+            var k: i64 = 0
+            while k < n {
+                let av = @read_u64(@ptr_add(a, (row * n + k) * 8)) as i64
+                let bv = @read_u64(@ptr_add(b, (k * n + col) * 8)) as i64
+                expected = sat_add(expected, mul(av, bv))
+                k = k + 1
+            }
+            if @read_u64(@ptr_add(c, (row * n + col) * 8)) as i64 != expected { ok = 0 }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    @free(a) @free(b) @free(c)
+    return ok
+}
 
 fn main() -> i64 {
     printInt(gcd(24, 18))            // 6
@@ -12,5 +48,13 @@ fn main() -> i64 {
     printInt(to_int(fpow(from_int(2), 3)))  // 8 -> degil 2^3=8
     printInt(to_int(fpow(from_int(3), 3)))  // 27
     println("")
+    printInt(matmul_matches(1, 0))
+    printInt(matmul_matches(4, 0))
+    printInt(matmul_matches(5, 0))
+    printInt(matmul_matches(7, 0))
+    printInt(matmul_matches(8, 0))
+    printInt(matmul_matches(9, 0))
+    printInt(matmul_matches(5, 1))
+    printInt(matmul_matches(7, -1))
     return 0
 }

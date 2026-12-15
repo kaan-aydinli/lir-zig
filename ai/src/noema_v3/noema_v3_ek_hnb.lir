@@ -525,34 +525,38 @@ fn nv3_proj_kvq_forward(x_seq: *f64, p_in: Nv3ProjKvq, t_len: i64, d: i64, dk: i
 fn nv3_proj_kvq_backward(x_seq: *f64, p: Nv3ProjKvq, g_in: Nv3ProjKvqGrad, t_len: i64, d: i64, dk: i64) {
     var g = g_in
     let mdim = nv3_max_i64(d, dk)
-    let tmp_dx = @malloc(d * 8) as *f64
-    let tmp_dkr = @malloc(dk * 8) as *f64
+    let tmp_dkr_seq = @malloc(t_len * dk * 8) as *f64
+    let tmp_dx_seq = @malloc(t_len * d * 8) as *f64
     let dummy_b = @malloc(mdim * 8) as *f64
+    nv3_zero(dummy_b, mdim)
+
+    // Normalize every k-gradient row first; then use the batch linear kernel for
+    // k, v, and q. Each projection weight still accumulates rows in the same
+    // order, but dx is combined with three contiguous sequence-wide AXPYs rather
+    // than three tiny calls per token.
     var t: i64 = 0
     while t < t_len {
-        let xt = @ptr_add(x_seq as *u8, t * d * 8) as *f64
-        let dxt = @ptr_add(g.dx_seq as *u8, t * d * 8) as *f64
         let krt = @ptr_add(p.k_raw as *u8, t * dk * 8) as *f64
         let dknt = @ptr_add(g.dk_norm as *u8, t * dk * 8) as *f64
-        let dvt = @ptr_add(g.dv_seq as *u8, t * d * 8) as *f64
-        let dqt = @ptr_add(g.dq_seq as *u8, t * dk * 8) as *f64
-
-        nv3_l2norm_backward(dknt, krt, tmp_dkr, dk, 0.00001)
-        let gk = Nv3LinearGrad { dx: tmp_dx, dw: g.dwk, db: dummy_b }
-        nv3_linear_backward(tmp_dkr, xt, p.wk, gk, d, dk)
-        nv3_axpy(dxt, 1.0, tmp_dx, d)
-
-        let gv = Nv3LinearGrad { dx: tmp_dx, dw: g.dwv, db: dummy_b }
-        nv3_linear_backward(dvt, xt, p.wv, gv, d, d)
-        nv3_axpy(dxt, 1.0, tmp_dx, d)
-
-        let gq = Nv3LinearGrad { dx: tmp_dx, dw: g.dwq, db: dummy_b }
-        nv3_linear_backward(dqt, xt, p.wq, gq, d, dk)
-        nv3_axpy(dxt, 1.0, tmp_dx, d)
+        let dkr_t = @ptr_add(tmp_dkr_seq as *u8, t * dk * 8) as *f64
+        nv3_l2norm_backward(dknt, krt, dkr_t, dk, 0.00001)
         t = t + 1
     }
-    @free(tmp_dx as *u8)
-    @free(tmp_dkr as *u8)
+
+    let gk = Nv3LinearGrad { dx: tmp_dx_seq, dw: g.dwk, db: dummy_b }
+    nv3_linear_backward_batch(tmp_dkr_seq, x_seq, p.wk, gk, t_len, d, dk)
+    nv3_axpy(g.dx_seq, 1.0, tmp_dx_seq, t_len * d)
+
+    let gv = Nv3LinearGrad { dx: tmp_dx_seq, dw: g.dwv, db: dummy_b }
+    nv3_linear_backward_batch(g.dv_seq, x_seq, p.wv, gv, t_len, d, d)
+    nv3_axpy(g.dx_seq, 1.0, tmp_dx_seq, t_len * d)
+
+    let gq = Nv3LinearGrad { dx: tmp_dx_seq, dw: g.dwq, db: dummy_b }
+    nv3_linear_backward_batch(g.dq_seq, x_seq, p.wq, gq, t_len, d, dk)
+    nv3_axpy(g.dx_seq, 1.0, tmp_dx_seq, t_len * d)
+
+    @free(tmp_dkr_seq as *u8)
+    @free(tmp_dx_seq as *u8)
     @free(dummy_b as *u8)
 }
 
@@ -566,6 +570,15 @@ struct Nv3LevelSpec {
     eta_seq: *f64
     reset_seq: *i64
     r_out: *f64
+    // Optional flattened training cache. A negative level keeps the original
+    // bounded-memory/checkpoint path; otherwise each pointer addresses the base
+    // of an n-level array and this wrapper selects the requested level slice.
+    cache_level: i64
+    cache_k_raw: *f64
+    cache_k_norm: *f64
+    cache_v_seq: *f64
+    cache_q_seq: *f64
+    cache_states: *f64
 }
 
 struct Nv3LevelGradSpec {
@@ -583,18 +596,37 @@ fn nv3_ek_hnb_level_run(m: Nv3EkHnbModel, x_seq: *f64, t_len: i64, sp_in: Nv3Lev
     let dk = m.cfg.d_k
     let mn = d * dk
 
+    var using_cache: i64 = 0
+    var k_raw: *f64 = 0 as *f64
+    var k_hat: *f64 = 0 as *f64
+    var v_seq: *f64 = 0 as *f64
+    var q_seq: *f64 = 0 as *f64
+    var states: *f64 = 0 as *f64
+    if sp.cache_level >= 0 {
+        using_cache = 1
+        k_raw = @ptr_add(sp.cache_k_raw as *u8, sp.cache_level * t_len * dk * 8) as *f64
+        k_hat = @ptr_add(sp.cache_k_norm as *u8, sp.cache_level * t_len * dk * 8) as *f64
+        v_seq = @ptr_add(sp.cache_v_seq as *u8, sp.cache_level * t_len * d * 8) as *f64
+        q_seq = @ptr_add(sp.cache_q_seq as *u8, sp.cache_level * t_len * dk * 8) as *f64
+        states = @ptr_add(sp.cache_states as *u8, sp.cache_level * (t_len + 1) * mn * 8) as *f64
+    } else {
+        k_raw = @malloc(t_len * dk * 8) as *f64
+        k_hat = @malloc(t_len * dk * 8) as *f64
+        v_seq = @malloc(t_len * d * 8) as *f64
+        q_seq = @malloc(t_len * dk * 8) as *f64
+    }
+
     let m0 = @malloc(mn * 8) as *f64
     nv3_zero(m0, mn)
-    let k_raw = @malloc(t_len * dk * 8) as *f64
-    let k_hat = @malloc(t_len * dk * 8) as *f64
-    let v_seq = @malloc(t_len * d * 8) as *f64
-    let q_seq = @malloc(t_len * dk * 8) as *f64
-
     let pj = Nv3ProjKvq {
         wk: nv3_sl_p(m, sp.sl_wk), wv: nv3_sl_p(m, sp.sl_wv), wq: nv3_sl_p(m, sp.sl_wq),
         k_raw: k_raw, k_norm: k_hat, v_seq: v_seq, q_seq: q_seq
     }
-    nv3_proj_kvq_forward(x_seq, pj, t_len, d, dk)
+    // On the cached backward call, these projections are already live from the
+    // causal forward pass. Otherwise preserve the original projection path.
+    if do_bwd == 0 or using_cache == 0 {
+        nv3_proj_kvq_forward(x_seq, pj, t_len, d, dk)
+    }
 
     let seq = Nv3HaibSeq {
         t_len: t_len, d_v: d, d_k: dk, m0: m0,
@@ -602,15 +634,18 @@ fn nv3_ek_hnb_level_run(m: Nv3EkHnbModel, x_seq: *f64, t_len: i64, sp_in: Nv3Lev
         gamma_seq: sp.gam_seq, eta_seq: sp.eta_seq, reset_seq: sp.reset_seq, r_out: sp.r_out
     }
 
-    // A level that is not asked for gradients only needs its reads. Running the
-    // checkpointed backward for it recomputed the sequence twice more and walked it
-    // in reverse, all to fill buffers the caller throws away (three of the six level
-    // runs in a training step, and every level run in an evaluation pass, are exactly
-    // this case). The forward-only path runs the identical forward loop, so r_out is
-    // bit-identical; the backward buffers are not allocated at all.
+    // Forward-only evaluation keeps its bounded checkpoint path. During training,
+    // the first forward stores all post-step states for the later backward pass.
     if do_bwd == 0 {
-        nv3_haib_seq_fwd_only(seq, m.cfg.coarse_ckpt, m.cfg.use_fp32_ckpt)
-        @free(m0 as *u8) @free(k_raw as *u8) @free(k_hat as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
+        if using_cache != 0 {
+            nv3_haib_seq_fwd_store_states(seq, states, m.cfg.use_fp32_ckpt)
+        } else {
+            nv3_haib_seq_fwd_only(seq, m.cfg.coarse_ckpt, m.cfg.use_fp32_ckpt)
+        }
+        @free(m0 as *u8)
+        if using_cache == 0 {
+            @free(k_raw as *u8) @free(k_hat as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
+        }
         return
     }
 
@@ -624,7 +659,11 @@ fn nv3_ek_hnb_level_run(m: Nv3EkHnbModel, x_seq: *f64, t_len: i64, sp_in: Nv3Lev
         dm0: dm0, dk_seq: dk_s, dv_seq: dv_s, dq_seq: dq_s,
         dgamma_seq: gs.dgam_out, deta_seq: gs.deta_out
     }
-    nv3_haib_seq_two_level_fwd_bwd(seq, dr_use, hg, m.cfg.coarse_ckpt, m.cfg.fine_ckpt, m.cfg.use_fp32_ckpt)
+    if using_cache != 0 {
+        nv3_haib_seq_bwd_from_states(seq, dr_use, hg, states)
+    } else {
+        nv3_haib_seq_two_level_fwd_bwd(seq, dr_use, hg, m.cfg.coarse_ckpt, m.cfg.fine_ckpt, m.cfg.use_fp32_ckpt)
+    }
 
     let pg = Nv3ProjKvqGrad {
         dx_seq: gs.dx_acc,
@@ -633,7 +672,10 @@ fn nv3_ek_hnb_level_run(m: Nv3EkHnbModel, x_seq: *f64, t_len: i64, sp_in: Nv3Lev
     }
     nv3_proj_kvq_backward(x_seq, pj, pg, t_len, d, dk)
 
-    @free(m0 as *u8) @free(k_raw as *u8) @free(k_hat as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
+    @free(m0 as *u8)
+    if using_cache == 0 {
+        @free(k_raw as *u8) @free(k_hat as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
+    }
     @free(dm0 as *u8) @free(dk_s as *u8) @free(dv_s as *u8) @free(dq_s as *u8) @free(dr_use as *u8)
 }
 
@@ -748,6 +790,13 @@ fn nv3_ek_hnb_top_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch,
         let dnorm1_seq = @malloc(t_len * d * 8) as *f64
         loss_nats = nv3_softmax_ce_fwd_bwd(1.0, batch.logits_out, batch.tgt_bytes, batch.loss_weights, dlogits, t_len, NV3_VOCAB_UTF8)
 
+        // Decoder rows are independent at this point. Batch their exact-order
+        // head gradients: each W/b cell still accumulates rows in token order,
+        // while dW is kept hot in a compact accumulator instead of revisiting
+        // the parameter matrix between unrelated per-token decoder work.
+        let hgrad = Nv3LinearGrad { dx: dtop_seq, dw: nv3_sl_g(m, NV3_SL_HEAD_W), db: nv3_sl_g(m, NV3_SL_HEAD_B) }
+        nv3_linear_backward_batch(dlogits, top_seq, head_w, hgrad, t_len, d, NV3_VOCAB_UTF8)
+
         let s_dx = @malloc(d * 8) as *f64
         let s_dwg = @malloc(d * dh * 8) as *f64
         let s_dbg = @malloc(dh * 8) as *f64
@@ -758,12 +807,7 @@ fn nv3_ek_hnb_top_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch,
 
         t = 0
         while t < t_len {
-            let dl_t = @ptr_add(dlogits as *u8, t * NV3_VOCAB_UTF8 * 8) as *f64
-            let tout = @ptr_add(top_seq as *u8, t * d * 8) as *f64
             let dtop = @ptr_add(dtop_seq as *u8, t * d * 8) as *f64
-            let hgrad = Nv3LinearGrad { dx: dtop, dw: nv3_sl_g(m, NV3_SL_HEAD_W), db: nv3_sl_g(m, NV3_SL_HEAD_B) }
-            nv3_linear_backward(dl_t, tout, head_w, hgrad, d, NV3_VOCAB_UTF8)
-
             let nin = @ptr_add(norm1_seq as *u8, t * d * 8) as *f64
             let gt = @ptr_add(gate_sw as *u8, t * dh * 8) as *f64
             let ut = @ptr_add(up_sw as *u8, t * dh * 8) as *f64
@@ -817,6 +861,11 @@ struct Nv3HierBwdCtx {
     gate: *f64
     sig_seq: *f64
     dfuse_seq: *f64
+    cache_k_raw: *f64
+    cache_k_norm: *f64
+    cache_v_seq: *f64
+    cache_q_seq: *f64
+    cache_states: *f64
 }
 
 // Exact reverse topological order: Router2 -> Level1 -> Router1 -> Level0 -> Router0 -> Embed/Conv0
@@ -882,7 +931,13 @@ fn nv3_ek_hnb_hier_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, ctx_in: Nv3HierBw
     let eta_L = @ptr_add(ctx.eta_seq as *u8, L * t_len * 8) as *f64
     let dgam_L = @ptr_add(dgam as *u8, L * t_len * 8) as *f64
     let deta_L = @ptr_add(deta as *u8, L * t_len * 8) as *f64
-    let spL = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(L), sl_wv: nv3_sl_lvl_wv(L), sl_wq: nv3_sl_lvl_wq(L), gam_seq: gam_L, eta_seq: eta_L, reset_seq: batch.reset_seq, r_out: dummy_r }
+    let spL = Nv3LevelSpec {
+        sl_wk: nv3_sl_lvl_wk(L), sl_wv: nv3_sl_lvl_wv(L), sl_wq: nv3_sl_lvl_wq(L),
+        gam_seq: gam_L, eta_seq: eta_L, reset_seq: batch.reset_seq, r_out: dummy_r,
+        cache_level: if ctx.cache_states != (0 as *f64) { L } else { -1 },
+        cache_k_raw: ctx.cache_k_raw, cache_k_norm: ctx.cache_k_norm,
+        cache_v_seq: ctx.cache_v_seq, cache_q_seq: ctx.cache_q_seq, cache_states: ctx.cache_states
+    }
     let gsL = Nv3LevelGradSpec { dr_seq: dr_L, dx_acc: dxo_L, dgam_out: dgam_L, deta_out: deta_L }
     nv3_ek_hnb_level_run(m, x_L, t_len, spL, gsL, 1)
 
@@ -984,7 +1039,13 @@ fn nv3_ek_hnb_hier_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, ctx_in: Nv3HierBw
         let eta_Lx = @ptr_add(ctx.eta_seq as *u8, Lx * t_len * 8) as *f64
         let dgam_Lx = @ptr_add(dgam as *u8, Lx * t_len * 8) as *f64
         let deta_Lx = @ptr_add(deta as *u8, Lx * t_len * 8) as *f64
-        let spx = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(Lx), sl_wv: nv3_sl_lvl_wv(Lx), sl_wq: nv3_sl_lvl_wq(Lx), gam_seq: gam_Lx, eta_seq: eta_Lx, reset_seq: batch.reset_seq, r_out: dummy_r }
+        let spx = Nv3LevelSpec {
+            sl_wk: nv3_sl_lvl_wk(Lx), sl_wv: nv3_sl_lvl_wv(Lx), sl_wq: nv3_sl_lvl_wq(Lx),
+            gam_seq: gam_Lx, eta_seq: eta_Lx, reset_seq: batch.reset_seq, r_out: dummy_r,
+            cache_level: if ctx.cache_states != (0 as *f64) { Lx } else { -1 },
+            cache_k_raw: ctx.cache_k_raw, cache_k_norm: ctx.cache_k_norm,
+            cache_v_seq: ctx.cache_v_seq, cache_q_seq: ctx.cache_q_seq, cache_states: ctx.cache_states
+        }
         let gsx = Nv3LevelGradSpec { dr_seq: dr_Lx, dx_acc: dx_out, dgam_out: dgam_Lx, deta_out: deta_Lx }
         // Level 0's input is h0; seed dh0 from the final ds (grad s_seq) before
         // the level-0 HAIB backward accumulates the h0 grad into it.
@@ -1026,6 +1087,7 @@ fn nv3_ek_hnb_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i64) 
 fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i64, zero_grads: i64) -> Nv3FoldStats {
     let t_len = batch.t_len
     let d = m.cfg.d_model
+    let dk = m.cfg.d_k
     if t_len <= 0 or batch.prompt_len < 0 or batch.prompt_len > t_len {
         return Nv3FoldStats { ok: 0, byte_steps: 0, patch_folds: 0, event_folds: 0, mean_surprise: 0.0, loss_nats: 0.0, bpb: 0.0 }
     }
@@ -1057,6 +1119,26 @@ fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i
     nv3_compute_causal_surprise(batch.in_bytes, batch.reset_seq, t_len, surprise)
 
     let n = m.cfg.n_levels
+    var cache_level_enabled: i64 = 0
+    var cache_k_raw: *f64 = 0 as *f64
+    var cache_k_norm: *f64 = 0 as *f64
+    var cache_v_seq: *f64 = 0 as *f64
+    var cache_q_seq: *f64 = 0 as *f64
+    var cache_states: *f64 = 0 as *f64
+    // Keep the flattened forward cache bounded to 16 MiB. It includes the
+    // quantized recurrent state history plus the projections needed by backward;
+    // larger/general-purpose shapes retain the existing checkpoint/recompute path.
+    let cache_cells_per_level = (t_len + 1) * d * dk + t_len * (3 * dk + d)
+    if do_backward != 0 and t_len > 0 and n > 0 and d > 0 and dk > 0 {
+        if cache_cells_per_level > 0 and n <= 2097152 / cache_cells_per_level {
+            cache_level_enabled = 1
+            cache_k_raw = @malloc(n * t_len * dk * 8) as *f64
+            cache_k_norm = @malloc(n * t_len * dk * 8) as *f64
+            cache_v_seq = @malloc(n * t_len * d * 8) as *f64
+            cache_q_seq = @malloc(n * t_len * dk * 8) as *f64
+            cache_states = @malloc(n * (t_len + 1) * d * dk * 8) as *f64
+        }
+    }
     let rs = nv3_sl_p(m, nv3_sl_router_sc(n))
 
     // Per-level flat buffers: level j lives at gam_seq[j*t_len], eta_seq[j*t_len],
@@ -1093,7 +1175,13 @@ fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i
         eta_seq[t] = e0_base
         t = t + 1
     }
-    let sp0 = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(0), sl_wv: nv3_sl_lvl_wv(0), sl_wq: nv3_sl_lvl_wq(0), gam_seq: gam_seq, eta_seq: eta_seq, reset_seq: batch.reset_seq, r_out: r_seq }
+    let sp0 = Nv3LevelSpec {
+        sl_wk: nv3_sl_lvl_wk(0), sl_wv: nv3_sl_lvl_wv(0), sl_wq: nv3_sl_lvl_wq(0),
+        gam_seq: gam_seq, eta_seq: eta_seq, reset_seq: batch.reset_seq, r_out: r_seq,
+        cache_level: if cache_level_enabled != 0 { 0 } else { -1 },
+        cache_k_raw: cache_k_raw, cache_k_norm: cache_k_norm,
+        cache_v_seq: cache_v_seq, cache_q_seq: cache_q_seq, cache_states: cache_states
+    }
     nv3_ek_hnb_level_run(m, h0_seq, t_len, sp0, gs_noop, 0)
 
     // s_seq = h0 + r_0 feeds level 1 and is the base term of the final fusion.
@@ -1154,7 +1242,13 @@ fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i
             }
             t = t + 1
         }
-        let spj = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(j), sl_wv: nv3_sl_lvl_wv(j), sl_wq: nv3_sl_lvl_wq(j), gam_seq: gam_j, eta_seq: eta_j, reset_seq: batch.reset_seq, r_out: r_j }
+        let spj = Nv3LevelSpec {
+            sl_wk: nv3_sl_lvl_wk(j), sl_wv: nv3_sl_lvl_wv(j), sl_wq: nv3_sl_lvl_wq(j),
+            gam_seq: gam_j, eta_seq: eta_j, reset_seq: batch.reset_seq, r_out: r_j,
+            cache_level: if cache_level_enabled != 0 { j } else { -1 },
+            cache_k_raw: cache_k_raw, cache_k_norm: cache_k_norm,
+            cache_v_seq: cache_v_seq, cache_q_seq: cache_q_seq, cache_states: cache_states
+        }
         nv3_ek_hnb_level_run(m, xj, t_len, spj, gs_noop, 0)
         j = j + 1
     }
@@ -1225,9 +1319,15 @@ fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i
         let hctx = Nv3HierBwdCtx {
             n_levels: n, x_seq: x_seq, conv_out: conv_out, h0_seq: h0_seq, s_seq: s_seq,
             surprise: surprise, gam_seq: gam_seq, eta_seq: eta_seq, r_seq: r_seq,
-            gate: gate, sig_seq: sig_seq, dfuse_seq: dfuse_seq
+            gate: gate, sig_seq: sig_seq, dfuse_seq: dfuse_seq,
+            cache_k_raw: cache_k_raw, cache_k_norm: cache_k_norm, cache_v_seq: cache_v_seq,
+            cache_q_seq: cache_q_seq, cache_states: cache_states
         }
         nv3_ek_hnb_hier_bwd(m, batch, hctx)
+    }
+    if cache_level_enabled != 0 {
+        @free(cache_k_raw as *u8) @free(cache_k_norm as *u8) @free(cache_v_seq as *u8)
+        @free(cache_q_seq as *u8) @free(cache_states as *u8)
     }
 
     // The per-level names (gam0_seq .. r2_seq, gate1/2, sig2_seq) are interior
@@ -1328,7 +1428,12 @@ fn nv3_ek_hnb_rev_seq_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch,
         nv3_copy(last_dr, dr_last_in, d)
     }
 
-    let rsp = Nv3LevelSpec { sl_wk: NV3_SL_REV_WK, sl_wv: NV3_SL_REV_WV, sl_wq: NV3_SL_REV_WQ, gam_seq: rgam, eta_seq: reta, reset_seq: rrst, r_out: rr_seq }
+    let rsp = Nv3LevelSpec {
+        sl_wk: NV3_SL_REV_WK, sl_wv: NV3_SL_REV_WV, sl_wq: NV3_SL_REV_WQ,
+        gam_seq: rgam, eta_seq: reta, reset_seq: rrst, r_out: rr_seq,
+        cache_level: -1, cache_k_raw: 0 as *f64, cache_k_norm: 0 as *f64,
+        cache_v_seq: 0 as *f64, cache_q_seq: 0 as *f64, cache_states: 0 as *f64
+    }
     let rgs = Nv3LevelGradSpec { dr_seq: drr_seq, dx_acc: drx_seq, dgam_out: rdg, deta_out: rde }
     nv3_ek_hnb_level_run(m, rx_seq, p_len, rsp, rgs, do_bwd)
 
