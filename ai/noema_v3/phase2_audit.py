@@ -129,7 +129,7 @@ def main() -> int:
         exp_lines = norm_lines((ROOT / exp_file).read_text(encoding="utf-8"))
         rc_chk = run_cmd([str(LIR), "check", lir_test])
         check(rc_chk.returncode == 0, f"lir check passes: {lir_test}")
-        for backend in ("native", "vm", "c"):
+        for backend in ("native",):
             res = run_cmd([str(LIR), "run", lir_test, f"--backend={backend}"], timeout=120)
             got_lines = norm_lines(res.stdout)
             ok = res.returncode == 0 and got_lines == exp_lines

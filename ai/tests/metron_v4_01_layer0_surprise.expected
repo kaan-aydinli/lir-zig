@@ -1,0 +1,32 @@
+patch=2119
+ macro=469
+ deep=138
+
+bpb=5.1160
+determinism surprise_diffs=0
+ boundary_diffs=0
+ first=-1
+
+bpb_cold=5.2734
+repeat_sur_a=2511994880
+
+repeat_sur_b=2511994880
+
+repeat_sur_cold=2537553920
+
+cmp_vals=5.1160,5.2734
+trained_beats_cold=1
+
+scan_mode surprise_diffs=0
+ boundary_diffs=0
+ first=-1
+
+mode[2,4,6,8]=0
+,1
+,2
+,0
+
+pack0 patches=8
+ macros=2
+ len=31
+

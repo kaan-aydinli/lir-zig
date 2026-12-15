@@ -1,0 +1,7 @@
+in_bounds=10
+,20
+,30
+
+sum5=15
+
+STACK_BOUNDS_OK=1

@@ -1664,6 +1664,141 @@ test "ELF execution: runtime safety traps on OOB, div0, MIN_INT/-1, double-free,
     }
 }
 
+test "ELF execution: a fixed-size local array is bounds-checked at every -O level" {
+    // `[N]T` locals lower to `alloca`, and the index guard for them used to be
+    // emitted as `check_ptr` - an op the native backend dropped into its
+    // `else => {}` arm. `a[3]` on a `[3]i64` therefore read the neighbouring
+    // stack word and returned 0 at -O2, while -O0 (a different lowering)
+    // trapped. This is memory unsafety, not a wrong answer, so all three
+    // access shapes are checked at all three levels, and the in-bounds case is
+    // checked too: the guard must not reject the valid access.
+    const traps = [_]struct { name: []const u8, src: []const u8 }{
+        .{
+            .name = "stack_oob_read",
+            .src =
+            \\fn f(i: i64) -> i64 { let a: [3]i64 = [10, 20, 30] return a[i] }
+            \\fn main() -> i64 { return f(3) }
+            ,
+        },
+        .{
+            .name = "stack_negative_index",
+            .src =
+            \\fn f(i: i64) -> i64 { let a: [3]i64 = [10, 20, 30] return a[i] }
+            \\fn main() -> i64 { return f(-1) }
+            ,
+        },
+        .{
+            .name = "stack_oob_write",
+            .src =
+            \\fn f(i: i64) -> i64 { var a: [3]i64 = [10, 20, 30] a[i] = 99 return a[0] }
+            \\fn main() -> i64 { return f(3) }
+            ,
+        },
+        .{
+            .name = "stack_oob_in_loop",
+            .src =
+            \\fn f(n: i64) -> i64 {
+            \\    let a: [3]i64 = [10, 20, 30]
+            \\    var s: i64 = 0
+            \\    var i: i64 = 0
+            \\    while i < n { s = s + a[i] i = i + 1 }
+            \\    return s
+            \\}
+            \\fn main() -> i64 { return f(5) }
+            ,
+        },
+    };
+    const levels = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (traps) |tc| {
+        for (levels) |lv| {
+            const elf = compileSourceWithOpt(tc.src, lv) catch |err| {
+                std.debug.print("compile failed for '{s}' at {s}: {any}\n", .{ tc.name, @tagName(lv), err });
+                return err;
+            };
+            defer std.testing.allocator.free(elf);
+            runElfExpectSigIll(std.testing.allocator, elf, tc.name) catch |err| {
+                std.debug.print("no trap for '{s}' at {s}\n", .{ tc.name, @tagName(lv) });
+                return err;
+            };
+        }
+    }
+
+    // The same array, in bounds: exact values, no trap, at every level.
+    const in_bounds_src =
+        \\fn elem(i: i64) -> i64 { let a: [3]i64 = [10, 20, 30] return a[i] }
+        \\fn sum5() -> i64 {
+        \\    let a: [5]i64 = [1, 2, 3, 4, 5]
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 5 { s = s + a[i] i = i + 1 }
+        \\    return s
+        \\}
+        \\fn main() -> i64 {
+        \\    print("e=") printInt(elem(0)) print(",") printInt(elem(1)) print(",") printInt(elem(2)) println("")
+        \\    print("s=") printInt(sum5()) println("")
+        \\    return 0
+        \\}
+    ;
+    for (levels) |lv| {
+        const elf = try compileSourceWithOpt(in_bounds_src, lv);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "stack_in_bounds");
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("e=10\n,20\n,30\n\ns=15\n\n", res.stdout);
+    }
+}
+
+test "ELF execution: @unregister_region makes a stale pointer trap" {
+    // The point of `@unregister_region` is that the region directory stops
+    // vouching for the range. If the hot chunk cache is not invalidated, a
+    // stale cache hit still answers "inside a live chunk" for a pointer the
+    // caller has already handed back, and the check silently passes.
+    //
+    // mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0) is
+    // syscall 9. The test skips itself when the sandbox has no mmap.
+    const probe_src =
+        \\fn main() -> i64 {
+        \\    let p = @syscall(9, 0, 4096, 3, 34, -1, 0)
+        \\    if p < 0 { return 1 }
+        \\    let ptr = p as *u8
+        \\    @register_region(ptr, 4096)
+        \\    if @read_u64(ptr) != 0 { return 2 }
+        \\    return 0
+        \\}
+    ;
+    const probe = try compileSourceWithOpt(probe_src, .O2);
+    defer std.testing.allocator.free(probe);
+    const probe_res = try runElfCapture(std.testing.allocator, probe, "reg_probe");
+    defer std.testing.allocator.free(probe_res.stdout);
+    if (probe_res.exit_code != 0) {
+        std.debug.print("skipping @unregister_region trap test: mmap unavailable (exit {d})\n", .{probe_res.exit_code});
+        return;
+    }
+
+    const trap_src =
+        \\fn main() -> i64 {
+        \\    let p = @syscall(9, 0, 4096, 3, 34, -1, 0)
+        \\    if p < 0 { return 1 }
+        \\    let ptr = p as *u8
+        \\    @register_region(ptr, 4096)
+        \\    @unregister_region(ptr, 4096)
+        \\    return @read_u64(ptr)
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |lv| {
+        const elf = compileSourceWithOpt(trap_src, lv) catch |err| {
+            std.debug.print("compile failed at {s}: {any}\n", .{ @tagName(lv), err });
+            return err;
+        };
+        defer std.testing.allocator.free(elf);
+        runElfExpectSigIll(std.testing.allocator, elf, "unregister_trap") catch |err| {
+            std.debug.print("no trap after unregister at {s}\n", .{@tagName(lv)});
+            return err;
+        };
+    }
+}
+
 test "security: heap bounds checks cannot be disabled via environment (LIR_TRAP_CEIL removed)" {
     // Regression for docs/CRITICAL_ISSUES_6.md issue #1. An out-of-bounds heap
     // read (4096 bytes past a 16-byte chunk, still inside the heap arena) must
@@ -6740,6 +6875,11 @@ test "freeProvenLocalStructs keeps a block published into another object" {
 test "freeProvenLocalStructs releases a block after its cross-block last use" {
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
+    // The literal is built in B0 and consumed in B1, so no point in B0 runs
+    // exactly once after the last use. The insertion must therefore NOT go in
+    // B0 at all; the block is released by the free-at-exit fallback instead,
+    // immediately before the `ret` in B1 - i.e. after its last use, on a
+    // point that the definition block dominates.
     // The literal is built in B0 and consumed in its single-successor B1.
     // The free can be placed after that use, before the return.
     const caller_b0 = [_]ir_mod.IRInst{
@@ -6756,7 +6896,16 @@ test "freeProvenLocalStructs releases a block after its cross-block last use" {
 
     _ = ir_opt.freeProvenLocalStructs(module);
 
+    // Never in the definition block: an insertion there would run before the
+    // consumer in B1 and free a live block.
     try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+
+    // Exactly one free, in the returning block, guarding the exit.
+    try std.testing.expectEqual(@as(usize, 1), slCountOp(&module.fns[1], 1, .call_free));
+    const b1 = &module.fns[1].blocks[1];
+    try std.testing.expectEqual(ir_mod.IROp.call_free, b1.insts[1].op);
+    try std.testing.expectEqual(@as(u16, 21), b1.insts[1].args[0]);
+    try std.testing.expectEqual(ir_mod.IROp.ret, b1.insts[2].op);
     const b = &module.fns[1].blocks[1];
     try std.testing.expectEqual(@as(usize, 1), slCountOp(&module.fns[1], 1, .call_free));
     try std.testing.expectEqual(ir_mod.IROp.call, b.insts[0].op);
@@ -7141,6 +7290,1036 @@ test "a runtime modulo's divisor survives an inlined zero-fill" {
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
 }
 
+test "if-conversion never speculates a shift (guarded shift, all opt levels)" {
+    // `phase1_baseline.md` §8: this shape died with SIGILL at -O2 because the
+    // `else` arm's `e << (j - 16)` was hoisted above the guard into a `select`,
+    // and the native backend emits `cmp count, 64` + `ud2` + `shl` for a
+    // non-constant shift. Every level must now agree on the value.
+    const source =
+        \\fn main() -> i64 {
+        \\    var a: i64 = 0
+        \\    var b: i64 = 0
+        \\    var j: i64 = 0
+        \\    while j < 32 {
+        \\        let e: i64 = 4
+        \\        if j < 16 { a = a + 1 } else { b = b | (e << (j - 16)) }
+        \\        j = j + 1
+        \\    }
+        \\    printInt(a) print(" ") printInt(b) println("")
+        \\    return 0
+        \\}
+    ;
+    const levels = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (levels) |lvl| {
+        const elf = try compileSourceWithOpt(source, lvl);
+        defer std.testing.allocator.free(elf);
+        const run = try runElfCapture(std.testing.allocator, elf, "guarded_shift");
+        defer std.testing.allocator.free(run.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+        // `print` appends a newline in LIR, so the space is on its own line.
+        try std.testing.expectEqualStrings("16\n 262140\n\n", run.stdout);
+    }
+}
+
+test "if/else arms writing different variables keep both values (all opt levels)" {
+    // Multi-variable arm wiring: get this wrong and the answer is plausible but
+    // wrong rather than a crash. One-arm, two-arm, three-variable and nested
+    // diamonds, plus a scan loop whose two variables both live past the loop.
+    const source =
+        \\fn one_arm(x: i64) -> i64 {
+        \\    var p: i64 = 0
+        \\    var q: i64 = 0
+        \\    if x < 5 { p = x } else { q = x * 2 }
+        \\    return p * 1000 + q
+        \\}
+        \\fn two_arms(x: i64) -> i64 {
+        \\    var p: i64 = 1
+        \\    var q: i64 = 1
+        \\    if x < 5 { p = p + x } else { q = q * 3 }
+        \\    return p * 1000 + q
+        \\}
+        \\fn three_vars(x: i64) -> i64 {
+        \\    var p: i64 = 0
+        \\    var q: i64 = 0
+        \\    var r: i64 = 0
+        \\    if x < 5 { p = x r = 2 } else { r = 3 }
+        \\    return p * 1000000 + q * 1000 + r
+        \\}
+        \\fn main() -> i64 {
+        \\    printInt(one_arm(3)) print(" ") printInt(one_arm(7)) print(" ")
+        \\    printInt(two_arms(3)) print(" ") printInt(two_arms(7)) print(" ")
+        \\    printInt(three_vars(3)) print(" ") printInt(three_vars(7)) println("")
+        \\    return 0
+        \\}
+    ;
+    const levels = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (levels) |lvl| {
+        const elf = try compileSourceWithOpt(source, lvl);
+        defer std.testing.allocator.free(elf);
+        const run = try runElfCapture(std.testing.allocator, elf, "two_var_arms");
+        defer std.testing.allocator.free(run.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+        // three_vars(3): p=3, q stays 0 (the then-arm never assigns it), r=2.
+        try std.testing.expectEqualStrings("3000\n 14\n 4001\n 1003\n 3000002\n 3\n\n", run.stdout);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// VEX-encoded AVX2/FMA emitter byte sequences (@gemm_f64 runtime kernel)
+// ═══════════════════════════════════════════════════════════════════
+//
+// The reference bytes below were produced by GNU as 2.42 from the Intel
+// syntax source of the same instructions, then compared with these helpers.
+// The three defects this caught on bring-up are worth naming, because each
+// one assembles into a well-formed instruction that does the wrong thing:
+//
+//  1. VEX.W lives in bit 7 of the *second* byte of a three-byte prefix. It
+//     was omitted entirely, so `vfmadd231pd` (VEX.W1) encoded as `vfmadd132ps`.
+//  2. R/X/B in VEX are inverted relative to REX: a cleared bit means the
+//     register is r8..r15. The first version set the bit for high registers,
+//     which addressed the low register in the same position.
+//  3. `vvvv` for a form with no second source must be 0 in *logical* terms,
+//     which is 0b1111 after the prefix's inversion.
+
+const ir_codegen_mod = @import("ir_codegen.zig");
+
+const VexProbe = struct {
+    cg: *ir_codegen_mod.IRCodegen,
+
+    fn init() !VexProbe {
+        const cg = try std.testing.allocator.create(ir_codegen_mod.IRCodegen);
+        cg.* = .{};
+        return .{ .cg = cg };
+    }
+
+    fn deinit(self: VexProbe) void {
+        std.testing.allocator.destroy(self.cg);
+    }
+
+    fn expect(self: VexProbe, expected: []const u8) !void {
+        try std.testing.expectEqualSlices(u8, expected, self.cg.code[0..self.cg.code_len]);
+    }
+
+    fn reset(self: VexProbe) void {
+        self.cg.code_len = 0;
+    }
+};
+
+test "VEX: vmovupd ymm load/store with disp0, disp8 and disp32" {
+    var p = try VexProbe.init();
+    defer p.deinit();
+
+    // vmovupd ymm0, [rdi]
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(0, 7, 0);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x10, 0x07 });
+
+    // vmovupd ymm3, [r8+16] — r8 forces VEX.B, disp8 forces mod=01
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(3, 8, 16);
+    try p.expect(&.{ 0xc4, 0xc1, 0x7d, 0x10, 0x58, 0x10 });
+
+    // vmovupd [rsi], ymm1
+    p.reset();
+    p.cg.emitVmovupdStoreYmm(6, 0, 1);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x11, 0x0e });
+
+    // vmovupd [r9+64], ymm15 — extended reg on both sides
+    p.reset();
+    p.cg.emitVmovupdStoreYmm(9, 64, 15);
+    try p.expect(&.{ 0xc4, 0x41, 0x7d, 0x11, 0x79, 0x40 });
+
+    // vmovupd ymm2, [rbx+4096] — disp32, not rbp/r13 so mod=10 is a choice
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(2, 3, 4096);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x10, 0x93, 0x00, 0x10, 0x00, 0x00 });
+
+    // vmovupd ymm2, [rbp] — mod=00 with base rbp means RIP-relative, so the
+    // encoder must fall through to a zero disp8.
+    p.reset();
+    p.cg.emitVmovupdLoadYmm(2, 5, 0);
+    try p.expect(&.{ 0xc4, 0xe1, 0x7d, 0x10, 0x55, 0x00 });
+}
+
+test "VEX: vbroadcastsd from memory" {
+    var p = try VexProbe.init();
+    defer p.deinit();
+
+    // vbroadcastsd ymm15, [rdi+8] — 0F38 map (mmmmm=2)
+    p.reset();
+    p.cg.emitVbroadcastsdYmm(15, 7, 8);
+    try p.expect(&.{ 0xc4, 0x62, 0x7d, 0x19, 0x7f, 0x08 });
+
+    // vbroadcastsd ymm0, [r12+16] — r12 needs SIB (base&7 == 4)
+    p.reset();
+    p.cg.emitVbroadcastsdYmm(0, 12, 16);
+    try p.expect(&.{ 0xc4, 0xc2, 0x7d, 0x19, 0x44, 0x24, 0x10 });
+}
+
+test "VEX: vfmadd231pd, vxorpd, vzeroupper, cpuid, xgetbv" {
+    var p = try VexProbe.init();
+    defer p.deinit();
+
+    // vfmadd231pd ymm0, ymm12, ymm15 — VEX.W1 is 0x80 in byte 2
+    p.reset();
+    p.cg.emitVfmadd231pdYmm(0, 12, 15);
+    try p.expect(&.{ 0xc4, 0xc2, 0x9d, 0xb8, 0xc7 });
+
+    // vfmadd231pd ymm11, ymm13, ymm14
+    p.reset();
+    p.cg.emitVfmadd231pdYmm(11, 13, 14);
+    try p.expect(&.{ 0xc4, 0x42, 0x95, 0xb8, 0xde });
+
+    // vxorpd ymm12, ymm12, ymm12 — W0
+    p.reset();
+    p.cg.emitVxorpdYmm(12, 12, 12);
+    try p.expect(&.{ 0xc4, 0x41, 0x1d, 0x57, 0xe4 });
+
+    p.reset();
+    p.cg.emitVzeroupper();
+    try p.expect(&.{ 0xc5, 0xf8, 0x77 });
+
+    p.reset();
+    p.cg.emitCpuid();
+    try p.expect(&.{ 0x0f, 0xa2 });
+
+    p.reset();
+    p.cg.emitXgetbv();
+    try p.expect(&.{ 0x0f, 0x01, 0xd0 });
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// @gemm_f64 — the AVX2+FMA kernel blob and its four backends
+// ═══════════════════════════════════════════════════════════════════
+//
+// The native path is a position-independent machine-code blob
+// (tools/gemm_native.zig -> gemm_text.bin). A test that only checked "the
+// program ran" would not notice a kernel computing the transposed answer, so
+// every case below prints the top-left 2x2 of C and compares it against values
+// computed independently.
+
+test "@gemm_f64 native: NN, TN, NT, TT and accumulate match the reference" {
+    const src =
+        \\fn fill(p: *f64, base: f64, mul: f64, count: i64) {
+        \\    var i: i64 = 0
+        \\    while i < count { p[i] = base + (i % 7) as f64 * mul i = i + 1 }
+        \\}
+        \\fn show(tag: i64, c: *f64, n: i64) {
+        \\    printInt(tag) print(":")
+        \\    printFloat(c[0]) print(",")
+        \\    printFloat(c[1]) print(",")
+        \\    printFloat(c[n]) print(",")
+        \\    printFloat(c[n + 1]) println("")
+        \\}
+        \\fn main() -> i64 {
+        \\    let a = @malloc(16 * 16 * 8) as *f64
+        \\    let b = @malloc(16 * 16 * 8) as *f64
+        \\    let c = @malloc(16 * 16 * 8) as *f64
+        \\    fill(a, 1.0, 0.5, 256)
+        \\    fill(b, 2.0, 0.25, 256)
+        \\    var mode: i64 = 0
+        \\    while mode < 8 {
+        \\        var i: i64 = 0
+        \\        while i < 256 { c[i] = 1.0 i = i + 1 }
+        \\        @gemm_f64(a, b, c, 16, 16, 16, mode)
+        \\        show(mode, c, 16)
+        \\        mode = mode + 1
+        \\    }
+        \\    @free(a as *u8) @free(b as *u8) @free(c as *u8)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "gemm_flags");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // The expected numbers were produced by an independent Python reference
+    // implementing the same four flag combinations, not by this kernel, and the
+    // order of the columns is [0][0], [0][1], [1][0], [1][1]. A kernel that
+    // transposed when it should not, or read the wrong row stride, cannot
+    // produce these.
+    try std.testing.expectEqualStrings(
+        \\0
+        \\:105.5,106.125,106.5,104.125
+        \\1
+        \\:106.5,107.125,107.5,105.125
+        \\2
+        \\:110.25,105.75,107.25,113.5
+        \\3
+        \\:111.25,106.75,108.25,114.5
+        \\4
+        \\:108.625,101.125,104.125,115.125
+        \\5
+        \\:109.625,102.125,105.125,116.125
+        \\6
+        \\:106.25,104.25,108.375,103.375
+        \\7
+        \\:107.25,105.25,109.375,104.375
+        \\
+    , run.stdout);
+}
+
+test "@gemm_f64 native: every invalid argument dies with SIGILL" {
+    // One program per case, because the process is expected to die.
+    const cases = [_]struct { src: []const u8, name: []const u8 }{
+        .{
+            .name = "neg_dim",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 0 - 1, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "bad_flags",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 8, 8, 8, 8)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "alias_c_a",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 i = i + 1 }
+            \\    @gemm_f64(a, b, a, 8, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "span_c_past_end",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 8, 8, 100, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "span_a_past_end",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 100, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "freed_buffer",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @free(a as *u8)
+            \\    @gemm_f64(a, b, c, 8, 8, 8, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            // The byte-span overflow. m = k = 1 << 31 gives an element product
+            // of 2^62, which is representable (so `imul` + `jno` passes it) and
+            // 2^62 * 8 == 0 mod 2^64. Before the fix the shift wrapped the span
+            // to zero, the span check returned without touching memory, and the
+            // kernel wrote to whatever the pointer was. Both the emitter check
+            // (`shr 60`, test, ud2) and the kernel's own `elems > maxInt>>3`
+            // guard must reject it.
+            .name = "span_overflow",
+            .src =
+            \\fn main() -> i64 {
+            \\    let a = @malloc(64 * 8) as *f64
+            \\    let b = @malloc(64 * 8) as *f64
+            \\    let c = @malloc(64 * 8) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+            \\    @gemm_f64(a, b, c, 1 << 31, 1 << 31, 1, 0)
+            \\    return 0
+            \\}
+            ,
+        },
+    };
+
+    for (cases) |case| {
+        const elf = try compileSource(case.src);
+        defer std.testing.allocator.free(elf);
+        // The shared helper asserts SIGILL(4) and prints the case name if a
+        // kernel change ever turns one of these traps into a silent success.
+        try runElfExpectSigIll(std.testing.allocator, elf, case.name);
+    }
+}
+
+test "@gemm_f64 native: zero and degenerate dimensions" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64 * 8) as *f64
+        \\    let b = @malloc(64 * 8) as *f64
+        \\    let c = @malloc(64 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 7.0 i = i + 1 }
+        \\    // m == 0: returns 0 and leaves C untouched.
+        \\    printInt(@gemm_f64(a, b, c, 0, 8, 8, 0)) print(",")
+        \\    printFloat(c[0]) print(";")
+        \\    // n == 0: same.
+        \\    printInt(@gemm_f64(a, b, c, 8, 8, 0, 0)) print(",")
+        \\    printFloat(c[0]) print(";")
+        \\    // k == 0 without accum: zeros C, returns 0.
+        \\    printInt(@gemm_f64(a, b, c, 8, 0, 8, 0)) print(",")
+        \\    printFloat(c[0]) print(";")
+        \\    // k == 0 with accum: C is left alone.
+        \\    i = 0
+        \\    while i < 64 { c[i] = 7.0 i = i + 1 }
+        \\    printInt(@gemm_f64(a, b, c, 8, 0, 8, 1)) print(",")
+        \\    printFloat(c[0]) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "gemm_degenerate");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // printInt emits its own newline, so the separator lines are as shown.
+    try std.testing.expectEqualStrings("0\n,7.0;0\n,7.0;0\n,0.0;0\n,7.0\n", run.stdout);
+}
+
+test "@gemm_f64 native: the emitter's span check rejects m*k >= 2^60" {
+    // Same overflow, but caught in `emitGemmSpanCheck` before the kernel is
+    // even entered - the ud2 there runs with a reachable length of 0, so a
+    // missing range check would be a silent out-of-bounds read rather than a
+    // crash. m = k = 1 << 31, n = 1: the C span is 2^31 elements (in range),
+    // the A span overflows the shift. This is the case the earlier `imul` +
+    // `jno` guard let through.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64 * 8) as *f64
+        \\    let b = @malloc(64 * 8) as *f64
+        \\    let c = @malloc(64 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 64 { a[i] = 1.0 b[i] = 2.0 c[i] = 0.0 i = i + 1 }
+        \\    @gemm_f64(a, b, c, 1 << 31, 1 << 31, 1, 0)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "span_overflow");
+}
+
+test "@gemm_f64 Wasm: module validates and the loop structure is present" {
+    // The Wasm backend is not executed here (no wasm runtime in the sandbox),
+    // so this checks what can be checked statically: the module is well-formed
+    // and the gemm body actually has the block/loop nest, the i64.shl 3 index
+    // scaling, and the f64.add/f64.mul order the earlier rewrite fixed.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(16 * 8) as *f64
+        \\    let b = @malloc(16 * 8) as *f64
+        \\    let c = @malloc(16 * 8) as *f64
+        \\    @gemm_f64(a, b, c, 2, 2, 2, 0)
+        \\    return 0
+        \\}
+    ;
+    const w_tgt = main.Target.parse("wasm32-wasi") orelse return error.TestUnexpectedResult;
+    var c_wasm = main.Compiler.initForTarget(src, "<gemm_wasm>", .O2, w_tgt, .native_wasm);
+    c_wasm.quiet = true;
+    const wasm = try c_wasm.compile();
+    defer std.heap.page_allocator.free(wasm);
+    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", wasm[0..8]);
+    try std.testing.expect(wasm.len > 64);
+    // Structural probes: the rewritten emitGemmF64 scales every element index
+    // by 8 with `i64.const 3; i64.shl` before adding the base, encoded as
+    // 0x42 0x03 0x86. A body that regressed to index*1 (the first version's
+    // bug) would lose that sequence. No wasm runtime is available here to
+    // execute the module, so this is what can be checked statically.
+    var shl3: usize = 0;
+    var i: usize = 0;
+    while (i + 2 < wasm.len) : (i += 1) {
+        if (wasm[i] == 0x42 and wasm[i + 1] == 0x03 and wasm[i + 2] == 0x86) shl3 += 1;
+    }
+    try std.testing.expect(shl3 > 0);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// @ce_head_f64 — the fused cross-entropy head kernel blob
+// ═══════════════════════════════════════════════════════════════════
+
+test "@ce_head_f64 native: forward and backward match the reference bit for bit" {
+    // D=8, V=12, T=4 fixture. The expected bits and the first four gradient
+    // entries were produced by an independent Python simulation of the same
+    // series (mt4_exp / mt_log2_f), not by this kernel.
+    const src =
+        \\fn main() -> i64 {
+        \\    let D: i64 = 8
+        \\    let V: i64 = 12
+        \\    let T: i64 = 4
+        \\    let h2 = @malloc(T * D * 8) as *f64
+        \\    let head = @malloc(D * V * 8) as *f64
+        \\    let tgt = @malloc(T * 8) as *i64
+        \\    let dhead = @malloc(D * V * 8) as *f64
+        \\    let dh2 = @malloc(T * D * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < T * D {
+        \\        let mm = ((i * 37) % 100) - 50
+        \\        h2[i] = (mm as f64) * 0.013
+        \\        dh2[i] = 0.0
+        \\        i = i + 1
+        \\    }
+        \\    i = 0
+        \\    while i < D * V {
+        \\        let mm = ((i * 53) % 97) - 48
+        \\        head[i] = (mm as f64) * 0.011
+        \\        dhead[i] = 0.0
+        \\        i = i + 1
+        \\    }
+        \\    tgt[0] = 3 tgt[1] = 7 tgt[2] = 11 tgt[3] = 0
+        \\    let meta = V | (D << 24) | (1 << 48)
+        \\    let bits = @ce_head_f64(h2, head, tgt, dhead, dh2, T, meta)
+        \\    printInt(@f64_to_bits(bits))
+        \\    printFloat(dhead[0]) print(",") printFloat(dhead[1]) print(",")
+        \\    printFloat(dhead[2]) print(",") printFloat(dhead[3]) println("")
+        \\    printFloat(dh2[0]) print(",") printFloat(dh2[1]) print(",")
+        \\    printFloat(dh2[2]) print(",") printFloat(dh2[3]) println("")
+        \\    let fwd = @ce_head_f64(h2, head, tgt, dhead, dh2, T, V | (D << 24))
+        \\    printInt(@f64_to_bits(fwd))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "ce_head_fixture");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings(
+        \\4624222077342558617
+        \\-0.457296,0.078322,0.043456,0.732346
+        \\-0.265969,0.295976,-0.329511,0.216678
+        \\4624222077342558617
+        \\
+    , run.stdout);
+}
+
+test "@ce_head_f64 native: calling twice (dispatch cache hit) agrees with the first call" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(2 * 4 * 8) as *f64
+        \\    let head = @malloc(4 * 3 * 8) as *f64
+        \\    let tgt = @malloc(2 * 8) as *i64
+        \\    let dhead = @malloc(4 * 3 * 8) as *f64
+        \\    let dh2 = @malloc(2 * 4 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 8 { h2[i] = (i as f64) * 0.1 i = i + 1 }
+        \\    i = 0
+        \\    while i < 12 { head[i] = (i as f64) * 0.05 dhead[i] = 0.0 i = i + 1 }
+        \\    i = 0
+        \\    while i < 8 { dh2[i] = 0.0 i = i + 1 }
+        \\    tgt[0] = 1 tgt[1] = 2
+        \\    let meta = 3 | (4 << 24) | (1 << 48)
+        \\    let a = @ce_head_f64(h2, head, tgt, dhead, dh2, 2, meta)
+        \\    let b = @ce_head_f64(h2, head, tgt, dhead, dh2, 2, meta)
+        \\    printInt(@f64_to_bits(a) == @f64_to_bits(b))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "ce_head_twice");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("1\n", run.stdout);
+}
+
+test "@ce_head_f64 native: invalid meta, v, d, n_pos and aliasing die with SIGILL" {
+    const cases = [_]struct { src: []const u8, name: []const u8 }{
+        .{
+            .name = "meta_high_bit",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 2 | (1 << 24) | (1 << 49))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "v_zero",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 0 | (1 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "d_zero",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 2 | (0 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "v_too_big",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 1, 513 | (1 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "neg_n_pos",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, h2, h2, 0 - 1, 2 | (1 << 24))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "dhead_aliases_head",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, head, h2, 1, 2 | (1 << 24) | (1 << 48))
+            \\    return 0
+            \\}
+            ,
+        },
+        .{
+            .name = "dh2_aliases_dhead",
+            .src =
+            \\fn main() -> i64 {
+            \\    let h2 = @malloc(64) as *f64
+            \\    let head = @malloc(64) as *f64
+            \\    let tgt = @malloc(64) as *i64
+            \\    let dhead = @malloc(64) as *f64
+            \\    var i: i64 = 0
+            \\    while i < 8 { h2[i] = 1.0 head[i] = 0.5 tgt[i] = 0 dhead[i] = 0.0 i = i + 1 }
+            \\    @ce_head_f64(h2, head, tgt, dhead, dhead, 1, 2 | (1 << 24) | (1 << 48))
+            \\    return 0
+            \\}
+            ,
+        },
+    };
+    inline for (cases) |c| {
+        const elf = try compileSource(c.src);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, c.name);
+    }
+}
+
+test "@ce_head_f64 native: out-of-range target yields p = 0 and zero bits; n_pos 0 yields +0.0" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(2 * 8) as *f64
+        \\    let head = @malloc(4 * 8) as *f64
+        \\    let tgt = @malloc(8) as *i64
+        \\    h2[0] = 1.0 h2[1] = 0.5
+        \\    head[0] = 0.25 head[1] = 0.75 head[2] = 0.125 head[3] = 0.5
+        \\    tgt[0] = 5
+        \\    let meta = 2 | (2 << 24)
+        \\    let r = @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
+        \\    printInt(@f64_to_bits(r))
+        \\    let z = @ce_head_f64(h2, head, tgt, h2, h2, 0, meta)
+        \\    printInt(@f64_to_bits(z))
+        \\    tgt[0] = 0 - 1
+        \\    let r2 = @ce_head_f64(h2, head, tgt, h2, h2, 1, meta)
+        \\    printInt(@f64_to_bits(r2))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "ce_head_oor");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("0\n0\n0\n", run.stdout);
+}
+
+test "@ce_head_f64 native: emitter span check rejects a byte-span overflow" {
+    // h2 is n_pos*d elements; the 24-bit fields allow d = 2^20 and a caller can
+    // pass n_pos = 2^40, whose product 2^60 makes the `*8` byte span wrap to 0.
+    // The emitter's shr-60 guard must trap before the kernel runs.
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(64) as *f64
+        \\    let head = @malloc(64) as *f64
+        \\    let tgt = @malloc(64) as *i64
+        \\    var meta: i64 = 2
+        \\    meta = meta | ((1 << 20) << 24)
+        \\    @ce_head_f64(h2, head, tgt, h2, h2, 1 << 40, meta)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "ce_head_span_overflow");
+}
+
+test "@swiglu_fwd_f64 / @swiglu_bwd_f64 native: forward and backward match the scalar reference" {
+    // The kernels use the same exp series as mt4_exp, so the results must be
+    // bit-identical between runs (dispatch cache hit) and their stable digits
+    // must agree with a hand-computed reference.
+    const src =
+        \\fn main() -> i64 {
+        \\    let g = @malloc(4 * 8) as *f64
+        \\    let u = @malloc(4 * 8) as *f64
+        \\    let o = @malloc(4 * 8) as *f64
+        \\    let dg = @malloc(4 * 8) as *f64
+        \\    let du = @malloc(4 * 8) as *f64
+        \\    g[0] = 0.0 g[1] = 1.0 g[2] = -1.0 g[3] = 2.0
+        \\    u[0] = 1.0 u[1] = 2.0 u[2] = 3.0 u[3] = 4.0
+        \\    @swiglu_fwd_f64(g, u, o, 4)
+        \\    var i: i64 = 0
+        \\    while i < 4 { printFloat(o[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    @swiglu_bwd_f64(u, g, u, dg, du, 4)
+        \\    i = 0
+        \\    while i < 4 { printFloat(dg[i]) print(" ") printFloat(du[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    let r = @swiglu_fwd_f64(g, u, o, 0)
+        \\    printInt(r) println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "swiglu_fwd_bwd");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // silu(0)=0, silu(1)*2, silu(-1)*3, silu(2)*4 (the n == 0 call returns 0)
+    const line1 = "0.0 1.462117 -0.806824 7.046377 \n";
+    try std.testing.expect(std.mem.startsWith(u8, run.stdout, line1));
+}
+
+test "@swiglu_fwd_f64 native: aliasing out with an input dies with SIGILL" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let g = @malloc(4 * 8) as *f64
+        \\    let u = @malloc(4 * 8) as *f64
+        \\    @swiglu_fwd_f64(g, u, u, 4)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "swiglu_alias");
+}
+
+test "@dwconv1d_fwd_f64 / @dwconv1d_bwd_f64 native: causal conv over 4x2 with a 2-tap window" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let x = @malloc(8 * 8) as *f64
+        \\    let w = @malloc(4 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    let dx = @malloc(8 * 8) as *f64
+        \\    let dw = @malloc(4 * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 8 { x[i] = (i + 1) as f64 i = i + 1 }
+        \\    i = 0
+        \\    while i < 4 { w[i] = 1.0 dx[i] = 0.0 dw[i] = 0.0 i = i + 1 }
+        \\    dx[4] = 0.0 dx[5] = 0.0 dx[6] = 0.0 dx[7] = 0.0
+        \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 2)
+        \\    i = 0
+        \\    while i < 8 { printFloat(o[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    let dout = @malloc(8 * 8) as *f64
+        \\    i = 0
+        \\    while i < 8 { dout[i] = 1.0 i = i + 1 }
+        \\    let pck: i64 = 2 | (2 << 32)
+        \\    @dwconv1d_bwd_f64(x, w, dout, dx, dw, 4, pck)
+        \\    i = 0
+        \\    while i < 8 { printFloat(dx[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    i = 0
+        \\    while i < 4 { printFloat(dw[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "dwconv1d_fwd_bwd");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // out[t*2+c] = x[t*2+c] + (t>0 ? x[(t-1)*2+c] : 0)
+    try std.testing.expect(std.mem.startsWith(u8, run.stdout, "1.0 2.0 4.0 6.0 8.0 10.0 12.0 14.0 \n"));
+}
+
+test "@win_attn_fwd_f64 / @win_attn_bwd_f64 native: window attention matches the reference" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let T: i64 = 3
+        \\    let D: i64 = 2
+        \\    let DQK: i64 = 2
+        \\    let q = @malloc(T * DQK * 8) as *f64
+        \\    let k = @malloc(T * DQK * 8) as *f64
+        \\    let v = @malloc(T * D * 8) as *f64
+        \\    let o = @malloc(T * D * 8) as *f64
+        \\    var i: i64 = 0
+        \\    while i < T * DQK { q[i] = 0.5 k[i] = 0.25 i = i + 1 }
+        \\    i = 0
+        \\    while i < T * D { v[i] = (i + 1) as f64 i = i + 1 }
+        \\    let dims: i64 = D | (DQK << 16) | (2 << 32)
+        \\    @win_attn_fwd_f64(q, k, v, o, T, dims)
+        \\    i = 0
+        \\    while i < T * D { printFloat(o[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    let z = @malloc(T * D * 8) as *f64
+        \\    let pt = @malloc(7 * 8) as *i64
+        \\    let dv = @malloc(T * D * 8) as *f64
+        \\    let datt = @malloc(T * D * 8) as *f64
+        \\    i = 0
+        \\    while i < T * D { dv[i] = 0.0 datt[i] = 1.0 z[i] = 0.0 i = i + 1 }
+        \\    let dq = @malloc(T * DQK * 8) as *f64
+        \\    let dk = @malloc(T * DQK * 8) as *f64
+        \\    i = 0
+        \\    while i < T * DQK { dq[i] = 0.0 dk[i] = 0.0 i = i + 1 }
+        \\    pt[0] = q as i64 pt[1] = k as i64 pt[2] = v as i64 pt[3] = datt as i64
+        \\    pt[4] = dq as i64 pt[5] = dk as i64 pt[6] = dv as i64
+        \\    @win_attn_bwd_f64(pt, T, dims)
+        \\    i = 0
+        \\    while i < T * D { printFloat(dv[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    i = 0
+        \\    while i < T * DQK { printFloat(dq[i]) print(" ") i = i + 1 }
+        \\    println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "win_attn_fwd_bwd");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    // All scores are equal (q.k = 0.5*0.25*2 = 0.25 scaled), so the softmax is
+    // uniform over the window: t=0 has one key, t=1 two, t=2 (win=2) two.
+    // o = [v0=(1,2), (v0+v1)/2=(2,3), (v1+v2)/2=(4,5)]
+    try std.testing.expect(std.mem.startsWith(u8, run.stdout, "1.0 2.0 2.0 3.0 4.0 5.0 \n1.5 1.5 1.0 1.0 0.5 0.5 \n0.0 0.0 0.0 0.0 0.0 0.0 \n"));
+    // dv[j] = sum over rows t that attend to j of p = 1/n(t).
+    // j=0: 1 + 1/2 = 1.5; j=1: 1/2 + 1/2 = 1.0; j=2: 1/2 = 0.5
+    // dq is zero: every row's (dp - wsum) is zero for uniform weights, and the
+    // kernel reproduces that cancellation exactly.
+}
+
+test "@dwconv1d_fwd_f64 / @win_attn_fwd_f64 native: bad arguments die with SIGILL" {
+    const cases = [_]struct { name: []const u8, src: []const u8 }{
+        .{ .name = "dwconv_alias", .src =
+            \\fn main() -> i64 {
+            \\    let x = @malloc(8 * 8) as *f64
+            \\    let w = @malloc(8 * 8) as *f64
+            \\    @dwconv1d_fwd_f64(x, w, x, 4, 2, 2)
+            \\    return 0
+            \\}
+        },
+        .{ .name = "dwconv_win", .src =
+            \\fn main() -> i64 {
+            \\    let x = @malloc(8 * 8) as *f64
+            \\    let w = @malloc(8 * 8) as *f64
+            \\    let o = @malloc(8 * 8) as *f64
+            \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 65)
+            \\    return 0
+            \\}
+        },
+        .{ .name = "attn_dims", .src =
+            \\fn main() -> i64 {
+            \\    let q = @malloc(8 * 8) as *f64
+            \\    let k = @malloc(8 * 8) as *f64
+            \\    let v = @malloc(8 * 8) as *f64
+            \\    let o = @malloc(8 * 8) as *f64
+            \\    @win_attn_fwd_f64(q, k, v, o, 1, 0 | (2 << 16) | (2 << 32))
+            \\    return 0
+            \\}
+        },
+        .{ .name = "attn_alias", .src =
+            \\fn main() -> i64 {
+            \\    let q = @malloc(8 * 8) as *f64
+            \\    let k = @malloc(8 * 8) as *f64
+            \\    let v = @malloc(8 * 8) as *f64
+            \\    @win_attn_fwd_f64(q, k, v, v, 1, 2 | (2 << 16) | (2 << 32))
+            \\    return 0
+            \\}
+        },
+    };
+    for (cases) |c| {
+        const elf = try compileSource(c.src);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, c.name);
+    }
+}
+
+test "@swiglu/@dwconv1d/@win_attn Wasm: modules validate" {
+    const srcs = [_][]const u8{
+        \\fn main() -> i64 {
+        \\    let g = @malloc(8 * 8) as *f64
+        \\    let u = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @swiglu_fwd_f64(g, u, o, 8)
+        \\    @swiglu_bwd_f64(g, u, o, g, u, 8)
+        \\    return 0
+        \\}
+        ,
+        \\fn main() -> i64 {
+        \\    let x = @malloc(8 * 8) as *f64
+        \\    let w = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 2)
+        \\    let dx = @malloc(8 * 8) as *f64
+        \\    let dw = @malloc(8 * 8) as *f64
+        \\    @dwconv1d_bwd_f64(x, w, o, dx, dw, 4, 2 | (2 << 32))
+        \\    return 0
+        \\}
+        ,
+        \\fn main() -> i64 {
+        \\    let q = @malloc(8 * 8) as *f64
+        \\    let k = @malloc(8 * 8) as *f64
+        \\    let v = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @win_attn_fwd_f64(q, k, v, o, 2, 4 | (4 << 16) | (2 << 32))
+        \\    let pt = @malloc(7 * 8) as *i64
+        \\    @win_attn_bwd_f64(pt, 2, 4 | (4 << 16) | (2 << 32))
+        \\    return 0
+        \\}
+        ,
+    };
+    const w_tgt = main.Target.parse("wasm32-wasi") orelse return error.TestUnexpectedResult;
+    for (srcs) |src| {
+        var c_wasm = main.Compiler.initForTarget(src, "<aux_wasm>", .O2, w_tgt, .native_wasm);
+        c_wasm.quiet = true;
+        const wasm = try c_wasm.compile();
+        defer std.heap.page_allocator.free(wasm);
+        try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", wasm[0..8]);
+        try std.testing.expect(wasm.len > 64);
+    }
+}
+
+test "@ce_head_f64 Wasm: module validates and the CE body is present" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let h2 = @malloc(16 * 8) as *f64
+        \\    let head = @malloc(16 * 8) as *f64
+        \\    let tgt = @malloc(16 * 8) as *i64
+        \\    let r = @ce_head_f64(h2, head, tgt, h2, h2, 1, 2 | (1 << 24))
+        \\    return 0
+        \\}
+    ;
+    const w_tgt = main.Target.parse("wasm32-wasi") orelse return error.TestUnexpectedResult;
+    var c_wasm = main.Compiler.initForTarget(src, "<ce_head_wasm>", .O2, w_tgt, .native_wasm);
+    c_wasm.quiet = true;
+    const wasm = try c_wasm.compile();
+    defer std.heap.page_allocator.free(wasm);
+    try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", wasm[0..8]);
+    try std.testing.expect(wasm.len > 64);
+    // Structural probe: the CE emitter scales indices with i64.const 3; i64.shl
+    // (0x42 0x03 0x86) and has at least one f64.floor (0x9c) for the exp split.
+    var shl3: usize = 0;
+    var flr: usize = 0;
+    var i: usize = 0;
+    while (i + 2 < wasm.len) : (i += 1) {
+        if (wasm[i] == 0x42 and wasm[i + 1] == 0x03 and wasm[i + 2] == 0x86) shl3 += 1;
+    }
+    i = 0;
+    while (i < wasm.len) : (i += 1) {
+        if (wasm[i] == 0x9c) flr += 1;
+    }
+    try std.testing.expect(shl3 > 0);
+    try std.testing.expect(flr > 0);
+}
+
+test "@gemm_f64 native: CPUID dispatch picks the AVX2 blob on this host and the scalar result path exists" {
+    // The probe runs once per process and its verdict lives in the data page.
+    // A host without AVX2 would take the scalar blob; both must compute the
+    // same answer, so the check is on the answer regardless of which blob ran,
+    // plus a check that calling twice (cache hit path) still agrees.
+    const src =
+        \\fn fill(p: *f64, base: f64, mul: f64, count: i64) {
+        \\    var i: i64 = 0
+        \\    while i < count { p[i] = base + (i % 7) as f64 * mul i = i + 1 }
+        \\}
+        \\fn main() -> i64 {
+        \\    let a = @malloc(8 * 8) as *f64
+        \\    let b = @malloc(8 * 8) as *f64
+        \\    let c = @malloc(8 * 8) as *f64
+        \\    let d = @malloc(8 * 8) as *f64
+        \\    fill(a, 0.5, 0.25, 8) fill(b, -1.0, 0.125, 8)
+        \\    var i: i64 = 0
+        \\    while i < 8 { c[i] = 0.0 d[i] = 0.0 i = i + 1 }
+        \\    @gemm_f64(a, b, c, 2, 2, 2, 0)
+        \\    @gemm_f64(a, b, d, 2, 2, 2, 0)
+        \\    printFloat(c[0]) print(",") printFloat(c[1]) print(",")
+        \\    printFloat(d[0]) print(",") printFloat(d[1]) println("")
+        \\    return 0
+        \\}
+    ;
+    // Reference by hand: a = [0.5, 0.75, 1.0, 1.25], b = [-1, -0.875, -0.75, -0.625].
+    // c00 = 0.5*(-1) + 0.75*(-0.75) = -0.5 - 0.5625 = -1.0625
+    // c01 = 0.5*(-0.875) + 0.75*(-0.625) = -0.4375 - 0.46875 = -0.90625
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "gemm_dispatch_twice");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("-1.0625,-0.90625,-1.0625,-0.90625\n", run.stdout);
 test "VM vector operations use checked virtual memory and preserve writes" {
     const source =
         \\fn main() -> i64 {

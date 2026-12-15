@@ -49,6 +49,16 @@ pub const IROp = enum {
     itof,
     uitof,
     ftoi,
+    // Bit reinterpretation, not conversion: the 64 bits of an f64 read as an
+    // i64 and back. Both are a single `movq` between an XMM register and a
+    // GPR - no arithmetic, no memory traffic, no guard, no allocation.
+    //
+    // They exist because the alternative the model code was using is
+    // `@malloc(8)` + `*p = x` + `@read_u64(p)` + `@free(p)`, i.e. a heap
+    // allocation and a free per bitcast. Measured cost of that shape on the
+    // pretrain barometer: see ai/noema_v3/reports/phase2_step2_alloc.md.
+    f64_to_bits,
+    f64_from_bits,
     ftou,
     f32_to_f64,
     f64_to_f32,
@@ -228,6 +238,118 @@ pub const IROp = enum {
     load_mem, // dest = mem[src1]
     // Module import (no-op)
     module_import,
+    // Inline address check. `check_ptr addr, width` verifies that the
+    // `width` bytes at `addr` lie inside one live chunk and traps otherwise.
+    // It exists so a bounds check does not have to be a branch: lowering a
+    // check as `cond_jump ? body : trap` splits the loop body into one block
+    // per access, and every live SSA value has to be spilled across those
+    // edges, which is what kept plain arithmetic at 0.65 GFLOP/s where the
+    // same code in C reaches 4.9. With this op the body stays a straight line
+    // and the check is one compare and one predictable branch inside the
+    // expression.
+    check_ptr,
+    // Branchless fixed-array bounds check. `bounds_check idx, len` traps with
+    // `ud2` unless `idx < len` as unsigned, and falls through otherwise, in a
+    // straight line: no edge, no new block, so it can sit inside a loop body
+    // without splitting it.
+    //
+    // This exists because the obvious form, `cond_jump ? ok : trap`, is what
+    // the allocator cannot survive: one block per array access and every live
+    // value spilled across each edge. Measured on the METRON-v4 pretrain
+    // barometer, converting the `[N]T` index guard to real control flow cost
+    // 5.7x (12 974 -> 73 481 ms/step) with `bpb_last` unchanged - that is the
+    // cost of the block split alone, not of the compare. `check_ptr` was
+    // introduced for the same reason on the heap path and then never given a
+    // native lowering, which is how the fixed-array guard silently became a
+    // no-op. This op has a lowering from the start.
+    bounds_check,
+    // Runtime region directory registration, for buffers the process mapped
+    // itself rather than got from `@malloc`: `io_uring` SQ/CQ rings, shared
+    // memory, a preloaded shard mapped straight off the file.
+    //
+    // `register_region  base, len` -> `1` on success, `0` if the directory is
+    // full or the range is invalid. `unregister_region base, len` -> `1` / `0`,
+    // and it invalidates the hot chunk cache so a pointer into the unmapped
+    // range traps on its next use instead of reading an unmapped page.
+    //
+    // Before this, a region could only enter the directory through the
+    // allocator, so a hand-mapped buffer was invisible to every pointer check
+    // and either had to bypass checking entirely or be over-allocated through
+    // `@malloc` to be safe.
+    register_region,
+    unregister_region,
+    // `gemm_f64 a, b, c, m, k, n, flags` -> `0`. Computes
+    // C[m,n] = beta*C[m,n] + op(A) @ op(B) in f64 over row-major buffers.
+    //
+    // This is a memory-writing op (through `c`) that takes seven operands, so
+    // it is registered as side-effecting and as a memory clobber: the
+    // optimizer may not delete it, reorder a load across it, or forward a
+    // value loaded before it to a load after it.
+    //
+    // flags bit 0 (GEMM_ACCUM): beta = 1.0, accumulate into C. Bit 1
+    // (GEMM_TRANS_A): A is [k, m] row-major and is transposed. Bit 2
+    // (GEMM_TRANS_B): B is [n, k] row-major and is transposed. Any other bit
+    // traps. Negative m/k/n trap; m or n zero returns 0 without touching
+    // memory; k zero degenerates to the beta scaling of C.
+    //
+    // It exists because the decoder's projections are 63 % of a training step
+    // measured in scalar f64 GEMV form and the AVX2+FMA shape is ~10x faster.
+    gemm_f64,
+    // `ce_head_f64 h2, head, targets, dhead, dh2, n_pos, meta` -> f64 bits.
+    // Fused cross-entropy head: forward softmax cross-entropy over n_pos rows
+    // plus optional backward gradients.
+    //
+    // meta = v | d<<24 | backward<<48. h2 is [n_pos, d] f64, head is [d, v]
+    // row-major f64 (head[i*v + j] is column j), targets is [n_pos] i64 class
+    // indices. Returns the summed -log2(p_sym) as f64 bits. With the backward
+    // bit set, dhead [d, v] receives sum_t h2[t,i]*(p_t - onehot_t) and dh2
+    // [n_pos, d] receives the matching input gradients; dhead and dh2 must not
+    // alias any input or each other (traps). Invalid meta (bits above 48, v==0
+    // or d==0, v > 512, n_pos < 0) traps; n_pos == 0 returns +0.0 after
+    // validation. An out-of-range target symbol has p = 0 and leaves the bits
+    // unchanged for that row.
+    //
+    // Side-effecting like gemm_f64: it writes dhead/dh2 and must not be
+    // reordered across loads or stores.
+    ce_head_f64,
+    // `swiglu_fwd_f64 g, u, out, n` -> 0 (i64).
+    // out[i] = silu(g[i]) * u[i] for i in [0, n); silu(x) = x * sigmoid(x) with
+    // the decoder's one-exp sigmoid (1/(1+exp(-|x|)) for x >= 0, e/(1+e) below).
+    // n < 0 traps; n == 0 is a no-op after validation; any output must not
+    // alias an input (traps).
+    swiglu_fwd_f64,
+    // `swiglu_bwd_f64 da, g, u, dg, du, n` -> 0 (i64).
+    // dg[i] = da[i]*u[i]*sig(g[i])*(1 + g[i]*(1 - sig(g[i]))),
+    // du[i] = da[i]*g[i]*sig(g[i]). dg/du must not alias any input or each
+    // other (traps); n < 0 traps; n == 0 is a no-op after validation.
+    swiglu_bwd_f64,
+    // `dwconv1d_fwd_f64 x, w, out, t_len, d, win` -> 0 (i64).
+    // Causal depthwise conv: out[t*d + c] = sum_{j<win} x[(t-win+1+j)*d + c]*
+    // w[c*win + j], reading 0 for negative positions. x is [t_len, d], w is
+    // [d, win], out is [t_len, d]. t_len < 0, d == 0, win == 0 or win > 64 traps.
+    dwconv1d_fwd_f64,
+    // `dwconv1d_bwd_f64 x, w, dout, dx, dw, t_len, packed` -> 0 (i64),
+    // packed = d | (win << 32). dw[c*win + j] += sum_t x[(t-win+1+j)*d + c] *
+    // dout[t*d + c] and dx[(t-win+1+j)*d + c] += dout[t*d + c] * w[c*win + j]
+    // for positions >= 0 (the weight gradient accumulates into dw; dx accumulates
+    // into dx). d == 0, win == 0, win > 64, bits above 48 of packed, or t_len < 0
+    // traps. dx and dw must not alias any input or each other.
+    dwconv1d_bwd_f64,
+    // `win_attn_fwd_f64 q, k, v, out, t_len, dims` -> 0 (i64).
+    // Causal sliding-window single-head attention with window `win`:
+    // dims = d | (dqk << 16) | (win << 32). For each t, scores over
+    // j in [max(0, t-win+1), t]: s = (q[t] . k[j]) / sqrt(dqk), a max-shifted
+    // softmax, out[t] = sum_j p_j * v[j]. q,k are [t_len, dqk], v,out [t_len, d].
+    // d == 0, dqk == 0, win == 0, win > 64, dims above 48 bits, or t_len < 0 traps.
+    win_attn_fwd_f64,
+    // `win_attn_bwd_f64 ptrs, t_len, dims` -> 0 (i64).
+    // ptrs is a [7]i64 array in memory: q, k, v, datt, dq, dk, dv.
+    // Recomputes the forward softmax per row, accumulates dv[j] += p_j * datt[t],
+    // dp_j = datt[t] . v[j], ds_j = p_j * (dp_j - sum_c p_c dp_c),
+    // dq[t] += ds_j * s * k[j], dk[j] += ds_j * s * q[t], with s = 1/sqrt(dqk).
+    // Same dims validation as the forward; the gradient arrays must not alias
+    // the inputs or each other.
+    win_attn_bwd_f64,
     // Nop
     nop,
 
@@ -268,6 +390,18 @@ pub const IROp = enum {
             .call_chan_close,
             .call_assert,
             .call_assert_eq,
+            .check_ptr,
+            .bounds_check,
+            .register_region,
+            .unregister_region,
+            .gemm_f64,
+            .ce_head_f64,
+            .swiglu_fwd_f64,
+            .swiglu_bwd_f64,
+            .dwconv1d_fwd_f64,
+            .dwconv1d_bwd_f64,
+            .win_attn_fwd_f64,
+            .win_attn_bwd_f64,
             .call_random_u64,
             .call_random_bytes,
             .call_secure_zero,
@@ -670,6 +804,15 @@ fn formatInst(inst: IRInst, module: *const IRModule, source: []const u8, writer:
         .add, .sub, .mul, .div, .udiv, .mod, .umod, .shl, .shr, .ushr, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
         .fmadd => try writer.print("v{d} = fmadd v{d}, v{d}, v{d}\n", .{ inst.dest, inst.src1, inst.src2, inst.imm }),
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
+        .f64_to_bits, .f64_from_bits => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.args[0] }),
+        .gemm_f64 => try writer.print("v{d} = gemm_f64 a=v{d} b=v{d} c=v{d} m=v{d} k=v{d} n=v{d} flags=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .ce_head_f64 => try writer.print("v{d} = ce_head_f64 h2=v{d} head=v{d} targets=v{d} dhead=v{d} dh2=v{d} n_pos=v{d} meta=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .swiglu_fwd_f64 => try writer.print("v{d} = swiglu_fwd_f64 g=v{d} u=v{d} out=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3] }),
+        .swiglu_bwd_f64 => try writer.print("v{d} = swiglu_bwd_f64 da=v{d} g=v{d} u=v{d} dg=v{d} du=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),
+        .dwconv1d_fwd_f64 => try writer.print("v{d} = dwconv1d_fwd_f64 x=v{d} w=v{d} out=v{d} t_len=v{d} d=v{d} win=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),
+        .dwconv1d_bwd_f64 => try writer.print("v{d} = dwconv1d_bwd_f64 x=v{d} w=v{d} dout=v{d} dx=v{d} dw=v{d} t_len=v{d} packed=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .win_attn_fwd_f64 => try writer.print("v{d} = win_attn_fwd_f64 q=v{d} k=v{d} v=v{d} out=v{d} t_len=v{d} dims=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),
+        .win_attn_bwd_f64 => try writer.print("v{d} = win_attn_bwd_f64 ptrs=v{d} t_len=v{d} dims=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] }),
         .neg, .fneg, .itof, .uitof, .ftoi, .ftou, .f32_to_f64, .f64_to_f32, .bit_not, .logic_not, .sext8, .sext16, .sext32, .zext8, .zext16, .zext32 => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1 }),
         .select => try writer.print("v{d} = select v{d} ? v{d} : v{d}\n", .{ inst.dest, inst.src1, inst.src2, if (inst.arg_count > 0) inst.args[0] else 0 }),
         .fn_addr => try writer.print("v{d} = fn_addr #{d}\n", .{ inst.dest, inst.callee_fn_idx }),

@@ -36,7 +36,13 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIR = os.path.join(ROOT, "zig-out", "bin", "lir")
 TMPDIR = tempfile.mkdtemp(prefix="lirtest_")
-BACKENDS = ["native", "vm", "c"]
+# The framework is LIR-only: every test runs on the native backend, which
+# compiles the IR straight to x86-64. The C and VM backends still exist in the
+# compiler (they are part of the language, not of this framework), but the AI
+# stack is not measured or accepted through them any more, so they are not part
+# of the suite. `LIR_TEST_BACKENDS=native,c` restores the old sweep for a
+# one-off check while porting something.
+BACKENDS = [b.strip() for b in os.environ.get("LIR_TEST_BACKENDS", "native").split(",") if b.strip()]
 
 
 def mem_available_mb():
@@ -99,15 +105,27 @@ def collect_jobs(tests):
         with open(exp_path) as f:
             expected = [l for l in f.read().splitlines() if l.strip()]
 
-        # Test dosyasının ilk satırında `// backends: native` varsa yalnızca
-        # o backend(ler) koşulur. Gerçek thread kullanan testler VM ve C
-        # backend'lerinde anlamlı değil: VM tek iş parçacıklı, spin-loop
-        # tabanlı bariyer orada ilerlemez.
+        # AI yığını LIR-only: kaynak `.lir`, hedef native makine kodu. Bu
+        # yüzden varsayılan tek backend `native` (BACKENDS). Test dosyasının
+        # ilk satırındaki `// backends:` satırı artık yalnızca bu varsayılanı
+        # daraltmak/başka bir kerelik genişletmek için duruyor; depodaki tüm
+        # testler `// backends: native` diyor.
         backends = BACKENDS
         with open(t) as f:
             head = [f.readline() for _ in range(4)]
         if head[0].startswith("// backends:"):
             backends = [x.strip() for x in head[0].split(":", 1)[1].split(",")]
+
+        # `// vars: key` — bu testin transkripti makineye bağlı değerler taşır
+        # (süre, hız, bayt/saniye). O satırlar `ANAHTAR=` biçiminde olduğu için
+        # `// vars:` listesindeki anahtarlarla eşleşen satırlar karşılaştırmadan
+        # önce atılır; test yine de çalışır ve kalan satırların birebir aynı
+        # olması gerekir. Ölçüm testleri böylece deterministik kalır: yapısal
+        # satırlar sabit, ölçüm satırları raporlanır ama pinlenmez.
+        vars_prefixes = []
+        for line in head:
+            if line.startswith("// vars:"):
+                vars_prefixes = [x.strip() for x in line.split(":", 1)[1].split(",")]
 
         # `// opt: -O1` — varsayılan optimizasyon seviyesini değiştirir.
         # `12_learn_batch` bunu kullanıyor: aynı kaynak `-O2`'de segfault
@@ -131,7 +149,7 @@ def collect_jobs(tests):
                 max_steps = line.split(":", 1)[1].strip()
 
         for b in backends:
-            jobs.append((name, t, expected, b, opt, max_steps))
+            jobs.append((name, t, expected, b, opt, max_steps, vars_prefixes))
     return jobs, skips
 
 
@@ -142,7 +160,7 @@ def run_job(job):
     hazır satırlar (ok/FAIL + FAIL detayları). Yan durum yok: exe adı
     (name, backend) çiftine göre benzersiz, işçiler çakışmaz.
     """
-    name, t, expected, b, opt, max_steps = job
+    name, t, expected, b, opt, max_steps, vars_prefixes = job
     run_args = [LIR, "run", t, "--backend=" + b]
     if max_steps is not None and b == "vm":
         run_args += ["--max-steps=" + max_steps]
@@ -161,6 +179,9 @@ def run_job(job):
                            f"       {bc.stderr[:300]}"]
         r = subprocess.run([exe], capture_output=True, text=True)
     got = [l for l in r.stdout.splitlines() if l.strip()]
+    if vars_prefixes:
+        got = [l for l in got
+               if not any(l.startswith(pfx) for pfx in vars_prefixes)]
     if got == expected:
         return True, [f"  ok   {name:<16} {b}"]
     lines = [f"  FAIL {name:<16} {b}",
@@ -190,7 +211,8 @@ def main():
     passed = failed = 0
     for name in skips:
         print(f"  ATLA {name} (beklenen dosya yok)")
-    for (_, _, _, b, _, _), (ok, lines) in zip(jobs, results):
+    for job, (ok, lines) in zip(jobs, results):
+        b = job[3]
         if ok:
             passed += 1
         else:

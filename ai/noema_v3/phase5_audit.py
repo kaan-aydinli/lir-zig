@@ -136,7 +136,7 @@ def main() -> int:
 
     # 4) Cross-backend equivalence on ai/tests/noema_v3_08_phase5_e2e.lir
     expected = (ROOT / "ai" / "tests" / "noema_v3_08_phase5_e2e.expected").read_text(encoding="utf-8")
-    for backend in ("native", "vm", "c"):
+    for backend in ("native",):
         run = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/noema_v3_08_phase5_e2e.lir"],
             cwd=ROOT,

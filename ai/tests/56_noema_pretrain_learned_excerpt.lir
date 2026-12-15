@@ -1,3 +1,4 @@
+// max-steps: 6000000000
 // Inference selects exact corpus-derived text by raw-byte trigram resonance;
 // the selected line survives a v3 checkpoint round trip.
 import "../src/noema_pretrain.lir"

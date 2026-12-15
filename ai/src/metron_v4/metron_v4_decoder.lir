@@ -1,0 +1,1057 @@
+// METRON-v4 Layer 4: the byte decoder.
+//
+// This is the only place in the stack that produces a probability over the
+// alphabet, and it is written so that the [T, 272] logits matrix never exists:
+// every position computes its 272 logits into one scratch row, converts them
+// to a distribution, takes the cross-entropy of the observed symbol, and pushes
+// (p - onehot) straight back into the head's gradient. Peak memory is one row,
+// not one row per byte of the stream.
+//
+// The body is a flat-stream hybrid:
+//   * an input projection of the previous patch vector (the decoder's only link
+//     to the layers above) concatenated with the last 15 raw bytes, so the
+//     decoder is causal by construction and never needs a pad matrix;
+//   * SwiGLU-Conv16: a depthwise 16-tap convolution over the stream (local, and
+//     cheap: 16 taps per channel, not a 16x256 matrix per position) followed by
+//     the SwiGLU feed-forward;
+//   * a mini attention with d_qk = 32 inside a 16-byte window, which is the only
+//     place a byte can look at another byte that is not its immediate past.
+//
+// The head is Medusa-style: for the first 90% of the training steps the three
+// future heads are one shared low-rank pair (256 x 64 then 64 x 272, beta =
+// 0.05), and afterwards they are the full independent 256 x 272 matrices. Both
+// forms are the same parameter buffer, so a step simply stops using the low-rank
+// path; nothing is retrained from scratch.
+
+import "metron_v4_math.lir"
+
+const MT4_D: i64 = 256
+const MT4_DQK: i64 = 32
+const MT4_WIN: i64 = 16
+const MT4_CTX: i64 = 15
+const MT4_DIN: i64 = 271 // 256 patch vector + 15 raw bytes
+const MT4_DFF: i64 = 128
+const MT4_V: i64 = 272
+const MT4_MEDUSA_R: i64 = 64
+const MT4_BETA: f64 = 0.05
+const MT4_NHEAD: i64 = 3
+
+// Slice ids, laid out so a checkpoint is a flat walk of the buffer.
+const MT4_SL_WIN: i64 = 0
+const MT4_SL_WG: i64 = 1
+const MT4_SL_WU: i64 = 2
+const MT4_SL_WD: i64 = 3
+const MT4_SL_CONV: i64 = 4
+const MT4_SL_WQ: i64 = 5
+const MT4_SL_WK: i64 = 6
+const MT4_SL_WV: i64 = 7
+const MT4_SL_WO: i64 = 8
+const MT4_SL_G1: i64 = 9
+const MT4_SL_G2: i64 = 10
+const MT4_SL_HEAD: i64 = 11 // W0..W3 = 4 * 256 * 272
+const MT4_SL_MD: i64 = 12 // 256 x 64
+const MT4_SL_MU: i64 = 13 // 64 x 272
+const MT4_NSL: i64 = 14
+
+struct Mt4Params {
+    w: *f64
+    g: *f64
+    off: *i64
+    n_total: i64
+}
+
+fn mt4_sizes() -> *i64 {
+    let s = @malloc(MT4_NSL * 8) as *i64
+    s[MT4_SL_WIN] = MT4_DIN * MT4_D
+    s[MT4_SL_WG] = MT4_D * MT4_DFF
+    s[MT4_SL_WU] = MT4_D * MT4_DFF
+    s[MT4_SL_WD] = MT4_DFF * MT4_D
+    s[MT4_SL_CONV] = MT4_D * MT4_WIN
+    s[MT4_SL_WQ] = MT4_D * MT4_DQK
+    s[MT4_SL_WK] = MT4_D * MT4_DQK
+    s[MT4_SL_WV] = MT4_D * MT4_D
+    s[MT4_SL_WO] = MT4_D * MT4_D
+    s[MT4_SL_G1] = MT4_D
+    s[MT4_SL_G2] = MT4_D
+    s[MT4_SL_HEAD] = 4 * MT4_D * MT4_V
+    s[MT4_SL_MD] = MT4_D * MT4_MEDUSA_R
+    s[MT4_SL_MU] = MT4_MEDUSA_R * MT4_V
+    return s
+}
+
+fn mt4_new() -> Mt4Params {
+    let sz = mt4_sizes()
+    let off = @malloc(MT4_NSL * 8) as *i64
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < MT4_NSL { off[i] = total total = total + sz[i] i = i + 1 }
+    @free(sz as *u8)
+    return Mt4Params { w: @malloc(total * 8) as *f64, g: @malloc(total * 8) as *f64, off: off, n_total: total }
+}
+
+fn mt4_free(p: Mt4Params) {
+    @free(p.w as *u8)
+    @free(p.g as *u8)
+    @free(p.off as *u8)
+}
+
+fn mt4_sl(p: Mt4Params, base: *f64, si: i64) -> *f64 {
+    return @ptr_add(base as *u8, p.off[si] * 8) as *f64
+}
+
+fn mt4_w(p: Mt4Params, si: i64) -> *f64 { return mt4_sl(p, p.w, si) }
+fn mt4_g(p: Mt4Params, si: i64) -> *f64 { return mt4_sl(p, p.g, si) }
+
+// ── The stack link ────────────────────────────────────────────────────────
+// Every module in this stack owns its parameters and its gradients privately,
+// because LIR does not let a struct type cross an import boundary. That is a
+// good default - it keeps the layers decoupled - but it leaves one question
+// open: who applies the update? The answer is a small C-ABI-shaped interface:
+// the owner hands the caller *views* of its buffers, and the caller applies one
+// update rule to every view.
+//
+//   view = { w: *f64, g: *f64, n: i64 }    one module's flat parameter buffer
+//
+// so a training step is "accumulate into each module's g, then apply every view
+// once", with no copying and no shared struct.
+struct MtParamView {
+    w: *f64
+    g: *f64
+    n: i64
+}
+
+fn mt4_view_params(p: Mt4Params) -> MtParamView {
+    return MtParamView { w: p.w, g: p.g, n: p.n_total }
+}
+
+/// Adam-style update applied in place to one view. `m` and `v` are the caller's
+/// moments, already sized to `view.n`; they are supplied rather than allocated
+/// so a hot loop never touches the heap. No global-norm clip here: the clip is
+/// the caller's, applied once across all views so the step is a property of the
+/// whole stack rather than of one layer.
+fn mt4_adam_apply(mut p: Mt4Params, m: *f64, v: *f64, lr: f64, b1: f64, b2: f64, step: i64) {
+    let n = p.n_total
+    let one_minus_b1 = 1.0 - b1
+    let one_minus_b2 = 1.0 - b2
+    // bias correction, computed once per call instead of per element
+    var bc1: f64 = 1.0
+    var bc2: f64 = 1.0
+    var kk = step
+    while kk > 0 {
+        bc1 = bc1 * b1
+        bc2 = bc2 * b2
+        kk = kk - 1
+    }
+    let corr1 = 1.0 / (1.0 - bc1)
+    let corr2 = 1.0 / (1.0 - bc2)
+    var i: i64 = 0
+    while i < n {
+        let g = p.g[i]
+        let mi = b1 * m[i] + one_minus_b1 * g
+        let vi = b2 * v[i] + one_minus_b2 * g * g
+        m[i] = mi
+        v[i] = vi
+        let mh = mi * corr1
+        let vh = vi * corr2
+        p.w[i] = p.w[i] - lr * mh / (@sqrt(vh) + 0.00000001)
+        i = i + 1
+    }
+}
+
+fn mt4_init(mut p: Mt4Params, seed: i64) {
+    let sz = mt4_sizes()
+    var s = seed
+    var i: i64 = 0
+    while i < MT4_NSL {
+        let base = p.off[i]
+        var k: i64 = 0
+        while k < sz[i] {
+            s = (s * 1103515245 + 12345) & 2147483647
+            let unit = ((s >> 9) & 65535) as f64 / 65536.0
+            var v = (unit - 0.5) * 0.4
+            if i == MT4_SL_G1 or i == MT4_SL_G2 { v = 1.0 }
+            if i == MT4_SL_HEAD { v = v * 0.5 }
+            if i == MT4_SL_CONV {
+                // centre tap dominant, neighbours small: a convolution that
+                // starts as "mostly the current byte" converges fastest
+                let tap = k % MT4_WIN
+                v = if tap == 15 { 1.0 } else { v * 0.15 }
+            }
+            p.w[base + k] = v
+            p.g[base + k] = 0.0
+            k = k + 1
+        }
+        i = i + 1
+    }
+    @free(sz as *u8)
+}
+
+fn mt4_zero_grad(mut p: Mt4Params) {
+    // One memset of the whole gradient block instead of a scalar store loop.
+    // The value is the all-zero byte pattern, which is 0.0 in f64.
+    @memset(p.g as *u8, 0, p.n_total * 8)
+}
+
+// ── Workspace ─────────────────────────────────────────────────────────────
+// One allocation per tensor class, sized to the stream length: nothing in the
+// forward or backward allocates.
+struct Mt4Work {
+    ein: *f64 // T * D     input projection
+    conv: *f64 // T * D     after the depthwise conv
+    g1: *f64 // T * DFF   gate
+    u1: *f64 // T * DFF   up
+    a1: *f64 // T * DFF   silu(g)*u
+    h1: *f64 // T * D     after SwiGLU
+    q: *f64 // T * DQK
+    k: *f64 // T * DQK
+    v: *f64 // T * D
+    att: *f64 // T * D     attention output before Wo
+    h2: *f64 // T * D     final hidden state
+    score: *f64 // WIN
+    prob: *f64 // WIN
+    logits: *f64 // V
+    cat: *f64 // DIN
+    cat_all: *f64 // T * DIN   batched input, shared with the backward pass
+    tmp: *f64 // D
+    t: i64
+}
+
+fn mt4_work_new(t: i64) -> Mt4Work {
+    let big = @max(MT4_D, MT4_DFF)
+    return Mt4Work {
+        ein: @malloc(t * MT4_D * 8) as *f64,
+        conv: @malloc(t * MT4_D * 8) as *f64,
+        g1: @malloc(t * MT4_DFF * 8) as *f64,
+        u1: @malloc(t * MT4_DFF * 8) as *f64,
+        a1: @malloc(t * MT4_DFF * 8) as *f64,
+        h1: @malloc(t * MT4_D * 8) as *f64,
+        q: @malloc(t * MT4_DQK * 8) as *f64,
+        k: @malloc(t * MT4_DQK * 8) as *f64,
+        v: @malloc(t * MT4_D * 8) as *f64,
+        att: @malloc(t * MT4_D * 8) as *f64,
+        h2: @malloc(t * MT4_D * 8) as *f64,
+        // 2*WIN: the backward keeps the recomputed logits in [0,WIN) and the
+        // dP values in [WIN,2*WIN) at the same time.
+        score: @malloc(2 * MT4_WIN * 8) as *f64,
+        prob: @malloc(2 * MT4_WIN * 8) as *f64,
+        logits: @malloc(MT4_V * 8) as *f64,
+        cat: @malloc(MT4_DIN * 8) as *f64,
+        cat_all: @malloc(t * MT4_DIN * 8) as *f64,
+        tmp: @malloc(big * 8) as *f64,
+        t: t,
+    }
+}
+
+fn mt4_work_free(w: Mt4Work) {
+    @free(w.ein as *u8)
+    @free(w.conv as *u8)
+    @free(w.g1 as *u8)
+    @free(w.u1 as *u8)
+    @free(w.a1 as *u8)
+    @free(w.h1 as *u8)
+    @free(w.q as *u8)
+    @free(w.k as *u8)
+    @free(w.v as *u8)
+    @free(w.att as *u8)
+    @free(w.h2 as *u8)
+    @free(w.score as *u8)
+    @free(w.prob as *u8)
+    @free(w.logits as *u8)
+    @free(w.cat as *u8)
+    @free(w.cat_all as *u8)
+    @free(w.tmp as *u8)
+}
+
+// ── Forward ───────────────────────────────────────────────────────────────
+fn mt4_sigmoid(x: f64) -> f64 {
+    // One exponential, not two. `mt4_silu` is called MT4_DFF times per position
+    // in the SwiGLU gate, and it used to expand to 1/(1+exp(-x)) for x >= 0 and
+    // exp(x)/(1+exp(x)) otherwise - two separate `mt4_exp` call sites, which the
+    // backend counts as two calls and neither branch can reuse. Both branches
+    // are the same function of |x|:
+    //
+    //     e = exp(-|x|)                  in (0, 1]
+    //     x >= 0 ->  1 / (1 + e)
+    //     x <  0 ->  e / (1 + e)
+    //
+    // so the sign only selects the numerator. `@abs` keeps this exact: at x = 0
+    // both forms give 0.5, and the clamp behaviour at |x| >= 40 is unchanged.
+    let mut ax = x
+    if x < 0.0 { ax = 0.0 - x }
+    let e = mt4_exp(0.0 - ax)
+    let den = 1.0 + e
+    if x >= 0.0 { return 1.0 / den }
+    return e / den
+}
+
+fn mt4_exp(x: f64) -> f64 {
+    // Clamped before the power-of-two split: past +-700 the result is 0 or inf
+    // in f64 anyway, and the split needs a bounded integer exponent so that a
+    // diverged activation can never turn an exp into a long loop.
+    var xc = x
+    if xc > 700.0 { xc = 700.0 }
+    if xc < -700.0 { xc = -700.0 }
+    let t = xc * 1.4426950408889634
+    let lo = @floor(t)
+    let frac = t - lo
+    let y = frac * 0.6931471805599453
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    var k: i64 = 1
+    while k <= 14 { term = term * y / (k as f64) sum = sum + term k = k + 1 }
+    return sum * mt_pow2_int(lo as i64)
+}
+
+fn mt4_silu(x: f64) -> f64 { return x * mt4_sigmoid(x) }
+
+// ── Head: quantisation-free fused cross-entropy ───────────────────────────
+// Returns the bits of the observed symbol and, when `backward` is set, leaves
+// (p - onehot) in `drow`. The softmax is computed with the max shift so the
+// exponent never overflows, and the sum is a single left-to-right f64 pass, so
+// the result is a function of the row and nothing else.
+fn mt4_head_forward(head: *f64, hrow: *f64, logits: *f64, sym: i64, backward: i64, drow: *f64) -> f64 {
+    // logits[v] = h . head[:, v]
+    //
+    // Blocked 4-wide over the output: four independent f64 accumulators are what
+    // keeps the FPU pipeline busy. A single accumulator per output leaves the
+    // adder's 4-cycle latency on the critical path and measured 2.78 ns per
+    // MAC on this host; four accumulators measure 0.95 and eight 0.53. The
+    // blocking is 4 rather than 8 because the four rows are adjacent columns of
+    // the same cache line, and because MT4_V = 272 = 34 * 8 divides evenly into
+    // 4 as well as 8 - either way there is no tail.
+    var v: i64 = 0
+    var mx: f64 = -1000000000.0
+    while v < MT4_V {
+        var a0: f64 = 0.0
+        var a1: f64 = 0.0
+        var a2: f64 = 0.0
+        var a3: f64 = 0.0
+        let r = v
+        var i: i64 = 0
+        while i < MT4_D {
+            let hi = hrow[i]
+            a0 = a0 + hi * head[r + i * MT4_V]
+            a1 = a1 + hi * head[r + i * MT4_V + 1]
+            a2 = a2 + hi * head[r + i * MT4_V + 2]
+            a3 = a3 + hi * head[r + i * MT4_V + 3]
+            i = i + 1
+        }
+        logits[v] = a0
+        logits[v + 1] = a1
+        logits[v + 2] = a2
+        logits[v + 3] = a3
+        if a0 > mx { mx = a0 }
+        if a1 > mx { mx = a1 }
+        if a2 > mx { mx = a2 }
+        if a3 > mx { mx = a3 }
+        v = v + 4
+    }
+    var den: f64 = 0.0
+    v = 0
+    while v < MT4_V { let e = mt4_exp(logits[v] - mx) logits[v] = e den = den + e v = v + 1 }
+    if den <= 0.0 { den = 1.0 }
+    let p_sym = logits[sym] / den
+    var bits: f64 = 0.0
+    if p_sym > 0.0 { bits = 0.0 - mt_log2_f(p_sym) }
+    if backward == 1 {
+        v = 0
+        while v < MT4_V {
+            drow[v] = logits[v] / den
+            v = v + 1
+        }
+        drow[sym] = drow[sym] - 1.0
+    }
+    return bits
+}
+
+/// log2 for a positive f64, via the exponent field and a short series on the
+/// mantissa, so the loss never depends on a libm.
+fn mt_log2_f(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let b = @f64_to_bits(x)
+    var e = ((b >> 52) & 2047) - 1023
+    // mantissa in [1,2): m = x / 2^e
+    var m = x * mt_pow2_int(0 - e)
+    if m < 1.0 { m = m * 2.0 e = e - 1 }
+    // log2(m) with m in [1,2): 3-term series in z = (m-1)/(m+1)
+    let z = (m - 1.0) / (m + 1.0)
+    let z2 = z * z
+    let l = 2.0 * z * (1.0 + z2 / 3.0 + z2 * z2 / 5.0 + z2 * z2 * z2 / 7.0) * 1.4426950408889634
+    return (e as f64) + l
+}
+
+// ── Forward pass ──────────────────────────────────────────────────────────
+// hprev: T * D, the patch vector of the patch each byte belongs to (the
+// previous patch's vector for the first byte of a patch, which Layer 0 already
+// decided). raw: the T symbols. Everything causal: position t reads hprev[t]
+// and raw[t-15..t-1] only.
+/// Assemble the batch input matrix: row t is [hprev(t), raw(t-15..t-1)/272].
+///
+/// This is the one piece of mt4_forward's per-token loop that is pure data
+/// movement, and the batched projections need it as a contiguous [T, DIN]
+/// matrix. The backward pass reads the same matrix (dwin += cat_all^T @ dein),
+/// so it is built once per step instead of twice.
+fn assembleCatAll(hprev: *f64, raw: *i64, cat_all: *f64, t_len: i64) {
+    var t: i64 = 0
+    while t < t_len {
+        var c: i64 = 0
+        while c < MT4_D {
+            cat_all[t * MT4_DIN + c] = hprev[t * MT4_D + c]
+            c = c + 1
+        }
+        c = 0
+        while c < MT4_CTX {
+            let back = t - MT4_CTX + c
+            var sv: i64 = 0
+            if back >= 0 { sv = raw[back] }
+            cat_all[t * MT4_DIN + MT4_D + c] = (sv as f64) / 272.0
+            c = c + 1
+        }
+        t = t + 1
+    }
+}
+
+fn mt4_forward(p: Mt4Params, hprev: *f64, raw: *i64, mut w: Mt4Work) {
+    let t_len = w.t
+    // Hoisted base pointers. Reaching a tensor as `w.field` inside a hot loop
+    // makes the backend reload the struct field on every iteration: measured on
+    // the gate GEMM, 260 ms through `w.wg[]` against 143 ms through a local.
+    let ein = w.ein
+    let convo = w.conv
+    let g1p = w.g1
+    let u1p = w.u1
+    let a1p = w.a1
+    let h1p = w.h1
+    let win = mt4_w(p, MT4_SL_WIN)
+    let conv = mt4_w(p, MT4_SL_CONV)
+    let cat_all = w.cat_all
+    // ── batched projections ──────────────────────────────────────────
+    // The `win` projection was a per-token GEMV loop: for every position,
+    // MT4_DIN x MT4_D = 271 x 256 multiply-adds with a struct-field-free but
+    // still scalar reduction, i.e. one f64 FMA at a time. It is the same
+    // arithmetic as one (t_len x MT4_DIN) @ (MT4_DIN x MT4_D) product, so it
+    // goes through @gemm_f64 instead, which reaches ~20 GFLOP/s on this host
+    // against ~1.2 for the scalar shape. `cat_all` is assembled once because
+    // the backward pass needs exactly the same matrix.
+    assembleCatAll(hprev, raw, cat_all, t_len)
+    @gemm_f64(cat_all, win, ein, t_len, MT4_DIN, MT4_D, 0)
+
+    // The `win` projection is done for the whole batch above; what is left is
+    // the depthwise conv, which is not a matrix product. It runs as one native
+    // call over the whole batch (@dwconv1d_fwd_f64), causal 16-tap, same
+    // arithmetic the scalar loop did.
+    @dwconv1d_fwd_f64(ein, conv, convo, t_len, MT4_D, MT4_WIN)
+
+    // SwiGLU gates and the a1 -> h1 projection, batched.
+    //
+    // g1 and u1 are two independent (t_len x MT4_D) @ (MT4_D x MT4_DFF)
+    // products, and h1 is (t_len x MT4_DFF) @ (MT4_DFF x MT4_D). The
+    // elementwise silu(g)*u in between is what keeps this from being one
+    // fused chain, so it is a separate pass over the two gate matrices - the
+    // same arithmetic the per-token loop did, but with the reductions done by
+    // the blocked kernel instead of one scalar FMA at a time.
+    let wg = mt4_w(p, MT4_SL_WG)
+    let wu = mt4_w(p, MT4_SL_WU)
+    let wd = mt4_w(p, MT4_SL_WD)
+    @gemm_f64(convo, wg, g1p, t_len, MT4_D, MT4_DFF, 0)
+    @gemm_f64(convo, wu, u1p, t_len, MT4_D, MT4_DFF, 0)
+    @swiglu_fwd_f64(g1p, u1p, a1p, t_len * MT4_DFF)
+    @gemm_f64(a1p, wd, h1p, t_len, MT4_DFF, MT4_D, 0)
+    // mini attention, window of 16, d_qk = 32, one head
+    let wq = mt4_w(p, MT4_SL_WQ)
+    let wk = mt4_w(p, MT4_SL_WK)
+    let wv = mt4_w(p, MT4_SL_WV)
+    let wo = mt4_w(p, MT4_SL_WO)
+    // Q/K and V are two different projections and must not share a loop.
+    //
+    // `aq`/`ak` are only stored for `i < MT4_DQK` (32), but this loop ran to
+    // `MT4_D` (256) and computed both dot products for all 256 outputs, then
+    // threw 224 of them away: 224 * 2 * 32 = 14 336 multiply-adds per position
+    // of pure waste, against 256 * 256 = 65 536 for V in the same loop. The two
+    // loops below are the same arithmetic with the waste removed - `MT4_DQK`
+    // divides neither dimension of the other loop, so they cannot simply share
+    // one bound.
+    var t: i64 = 0
+    while t < t_len {
+        var i: i64 = 0
+        while i < MT4_DQK {
+            var aq: f64 = 0.0
+            var ak: f64 = 0.0
+            var d2: i64 = 0
+            while d2 < MT4_DQK {
+                let x = h1p[t * MT4_D + d2]
+                aq = aq + x * wq[d2 * MT4_DQK + i]
+                ak = ak + x * wk[d2 * MT4_DQK + i]
+                d2 = d2 + 1
+            }
+            w.q[t * MT4_DQK + i] = aq
+            w.k[t * MT4_DQK + i] = ak
+            i = i + 1
+        }
+        t = t + 1
+    }
+    // V projection, batched: (t_len x MT4_D) @ (MT4_D x MT4_D).
+    @gemm_f64(h1p, wv, w.v, t_len, MT4_D, MT4_D, 0)
+    // Causal 16-window attention over the whole batch in one native call:
+    // dims = d | (dqk << 16) | (win << 32).
+    let attn_dims: i64 = MT4_D | (MT4_DQK << 16) | (MT4_WIN << 32)
+    @win_attn_fwd_f64(w.q, w.k, w.v, w.att, t_len, attn_dims)
+    // Output projection, batched, then the residual add. The projection itself
+    // is (att x wo); the `+ h1` is elementwise and stays a separate pass so the
+    // GEMM stays beta=0 (no read-modify-write on a buffer the kernel is also
+    // writing).
+    @gemm_f64(w.att, wo, w.h2, t_len, MT4_D, MT4_D, 0)
+    var hr: i64 = 0
+    while hr < t_len * MT4_D {
+        w.h2[hr] = w.h2[hr] + h1p[hr]
+        hr = hr + 1
+    }
+}
+
+/// Bits per byte over the whole stream with the given head index (0 = the next
+/// symbol, 1..3 = the Medusa offsets), plus the total in nats for gradients.
+fn mt4_bpb(p: Mt4Params, raw: *i64, mut w: Mt4Work, head_idx: i64) -> f64 {
+    let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    var bits: f64 = 0.0
+    var t: i64 = 0
+    while t < w.t {
+        bits = bits + mt4_head_forward(head, @ptr_add(w.h2 as *u8, t * MT4_D * 8) as *f64, w.logits, raw[t], 0, w.tmp)
+        t = t + 1
+    }
+    return bits / (w.t as f64)
+}
+
+// ── Backward ──────────────────────────────────────────────────────────────
+// The gradient buffers mirror the forward workspace one to one, so the pass is
+// a walk backwards over the same expressions. Nothing here allocates: the
+// caller hands over the workspace and the gradient arena.
+struct Mt4Grad {
+    dein: *f64 // T * D
+    dconv: *f64 // T * D
+    dg1: *f64 // T * DFF
+    du1: *f64 // T * DFF
+    da1: *f64 // T * DFF
+    dh1: *f64 // T * D
+    dq: *f64 // T * DQK
+    dk: *f64 // T * DQK
+    dv: *f64 // T * D
+    datt: *f64 // T * D
+    dh2: *f64 // T * D
+    dcat: *f64 // DIN
+    // Gradient w.r.t. the decoder's input, i.e. w.r.t. the previous patch
+    // vector. Without this the decoder is a terminal: it computes dcat and
+    // drops it, and no gradient ever reaches Layer 1/2 or the backbone. This is
+    // the link that makes the stack end-to-end trainable.
+    dhprev: *f64 // T * D
+    // dcat over the whole batch, so `dein @ win^T` can be one GEMM. Only the
+    // first MT4_D columns per position are read, by the dhprev accumulation.
+    dcat_all: *f64 // T * DIN
+}
+
+fn mt4_grad_new(t: i64, dff: i64) -> Mt4Grad {
+    return Mt4Grad {
+        dein: @malloc(t * MT4_D * 8) as *f64,
+        dconv: @malloc(t * MT4_D * 8) as *f64,
+        dg1: @malloc(t * dff * 8) as *f64,
+        du1: @malloc(t * dff * 8) as *f64,
+        da1: @malloc(t * dff * 8) as *f64,
+        dh1: @malloc(t * MT4_D * 8) as *f64,
+        dq: @malloc(t * MT4_DQK * 8) as *f64,
+        dk: @malloc(t * MT4_DQK * 8) as *f64,
+        dv: @malloc(t * MT4_D * 8) as *f64,
+        datt: @malloc(t * MT4_D * 8) as *f64,
+        dh2: @malloc(t * MT4_D * 8) as *f64,
+        dcat: @malloc(MT4_DIN * 8) as *f64,
+        dhprev: @malloc(t * MT4_D * 8) as *f64,
+        dcat_all: @malloc(t * MT4_DIN * 8) as *f64,
+    }
+}
+
+fn mt4_grad_free(g: Mt4Grad) {
+    @free(g.dein as *u8)
+    @free(g.dconv as *u8)
+    @free(g.dg1 as *u8)
+    @free(g.du1 as *u8)
+    @free(g.da1 as *u8)
+    @free(g.dh1 as *u8)
+    @free(g.dq as *u8)
+    @free(g.dk as *u8)
+    @free(g.dv as *u8)
+    @free(g.datt as *u8)
+    @free(g.dh2 as *u8)
+    @free(g.dcat as *u8)
+    @free(g.dhprev as *u8)
+    @free(g.dcat_all as *u8)
+}
+
+fn mt4_grad_zero(mut g: Mt4Grad, t: i64, dff: i64) {
+    var i: i64 = 0
+    while i < t * MT4_D { g.dh2[i] = 0.0 g.dein[i] = 0.0 g.dconv[i] = 0.0 g.dh1[i] = 0.0 g.dv[i] = 0.0 g.datt[i] = 0.0 g.dhprev[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < t * dff { g.dg1[i] = 0.0 g.du1[i] = 0.0 g.da1[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < t * MT4_DQK { g.dq[i] = 0.0 g.dk[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < MT4_DIN { g.dcat[i] = 0.0 i = i + 1 }
+}
+
+/// Accumulate the head's parameter gradient and the gradient it sends back into
+/// the hidden state. `drow` is (p - onehot) from mt4_head_forward.
+fn mt4_head_backward(mut p: Mt4Params, hrow: *f64, drow: *f64, head_idx: i64, dhrow: *f64) {
+    let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    let grad = @ptr_add(mt4_g(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    // `dhrow` accumulates across the whole stream, so it lives in memory; the
+    // 272-way walk over `drow` is where the redundant traffic was. Blocking it
+    // 4-wide lets the compiler keep four partial sums for dhrow in registers
+    // instead of doing a load/add/store per (v, i) pair, and the four `grad`
+    // writes it issues are four adjacent columns of one row.
+    var i: i64 = 0
+    while i < MT4_D {
+        var s0: f64 = 0.0
+        var s1: f64 = 0.0
+        var s2: f64 = 0.0
+        var s3: f64 = 0.0
+        var v: i64 = 0
+        while v < MT4_V {
+            let r = i * MT4_V + v
+            let d0 = drow[v]
+            let d1 = drow[v + 1]
+            let d2 = drow[v + 2]
+            let d3 = drow[v + 3]
+            grad[r] = grad[r] + hrow[i] * d0
+            grad[r + 1] = grad[r + 1] + hrow[i] * d1
+            grad[r + 2] = grad[r + 2] + hrow[i] * d2
+            grad[r + 3] = grad[r + 3] + hrow[i] * d3
+            s0 = s0 + head[r] * d0
+            s1 = s1 + head[r + 1] * d1
+            s2 = s2 + head[r + 2] * d2
+            s3 = s3 + head[r + 3] * d3
+            v = v + 4
+        }
+        dhrow[i] = dhrow[i] + ((s0 + s1) + (s2 + s3))
+        i = i + 1
+    }
+}
+
+/// Part 1 of the backward: the head -> h2, the residual, the output projection
+/// and the attention block. Split from the rest because LIR caps a function at
+/// 192 basic blocks, and this pass is long by nature.
+fn mt4_backward_attn(p: Mt4Params, mut w: Mt4Work, mut g: Mt4Grad) {
+    // Struct fields reached as `w.x`/`g.x` inside a loop make the backend
+    // reload the field on every iteration (measured on the gate GEMM: 260 ms
+    // through `w.wg[]` vs 143 ms through a local), so every field this
+    // function touches is bound once, here.
+    let att_p = w.att
+    let h1_p = w.h1
+    let k_p = w.k
+    let q_p = w.q
+    let v_p = w.v
+    let datt_g = g.datt
+    let dh1_g = g.dh1
+    let dh2_g = g.dh2
+    let dk_g = g.dk
+    let dq_g = g.dq
+    let dv_g = g.dv
+
+    let t_len = w.t
+    let wo = mt4_w(p, MT4_SL_WO)
+    let dwo = mt4_g(p, MT4_SL_WO)
+    let wv = mt4_w(p, MT4_SL_WV)
+    let dwv = mt4_g(p, MT4_SL_WV)
+    let wq = mt4_w(p, MT4_SL_WQ)
+    let dwq = mt4_g(p, MT4_SL_WQ)
+    let wk = mt4_w(p, MT4_SL_WK)
+    let dwk = mt4_g(p, MT4_SL_WK)
+    // h2 = att @ Wo + h1, so the gradient splits into dAtt = dO @ Wo^T and
+    // dH1 += dH2. Only dh1 accumulates from this split: dAtt is *computed*
+    // below (not added to), with the overwrite form of the GEMM.
+    //
+    // This used to be wrong twice over. The residual loop added `dh` into
+    // datt_g, and the GEMM that followed used ACCUM (4 | 1) so it added to
+    // that mutating buffer - double-counting dh - and then a leftover scalar
+    // loop overwrote the whole thing with the correct product, which is the
+    // only reason the numbers stayed right. The scalar loop was pure cost (it
+    // recomputed what the GEMM had just written) and the accumulate flag was a
+    // latent bug that the scalar loop was hiding.
+    var t: i64 = 0
+    while t < t_len {
+        var d: i64 = 0
+        while d < MT4_D {
+            dh1_g[t * MT4_D + d] = dh1_g[t * MT4_D + d] + dh2_g[t * MT4_D + d]
+            d = d + 1
+        }
+        t = t + 1
+    }
+    // dWo += att^T dO (TRANS_A | ACCUM) and dAtt = dO Wo^T (TRANS_B, overwrite).
+    @gemm_f64(att_p, dh2_g, dwo, MT4_D, t_len, MT4_D, 1 | 2)
+    @gemm_f64(dh2_g, wo, datt_g, t_len, MT4_D, MT4_D, 4)
+    // attention backward over the 16 window, one native call. The ptr array
+    // is on the stack: {q, k, v, datt, dq, dk, dv}.
+    let attn_ptrs = @malloc(7 * 8) as *i64
+    attn_ptrs[0] = q_p as i64
+    attn_ptrs[1] = k_p as i64
+    attn_ptrs[2] = v_p as i64
+    attn_ptrs[3] = datt_g as i64
+    attn_ptrs[4] = dq_g as i64
+    attn_ptrs[5] = dk_g as i64
+    attn_ptrs[6] = dv_g as i64
+    let attn_dims: i64 = MT4_D | (MT4_DQK << 16) | (MT4_WIN << 32)
+    @win_attn_bwd_f64(attn_ptrs, t_len, attn_dims)
+    @free(attn_ptrs as *u8)
+    // q,k,v = h1 W*, and dh1 += dq Wq^T + dk Wk^T + dv Wv^T
+    //
+    // dWq and dWk are (D x DQK) from a (D x t_len) @ (t_len x DQK) product -
+    // note the transposed A, since h1 is [t_len, D] and the weight gradient
+    // wants [D, DQK]. dWv is the same shape with the full DQK->D width.
+    @gemm_f64(h1_p, dq_g, dwq, MT4_D, t_len, MT4_DQK, 1 | 2)
+    @gemm_f64(h1_p, dk_g, dwk, MT4_D, t_len, MT4_DQK, 1 | 2)
+    @gemm_f64(h1_p, dv_g, dwv, MT4_D, t_len, MT4_D, 1 | 2)
+    // dh1 += dq Wq^T + dk Wk^T + dv Wv^T: three transposed-B products into the
+    // same accumulator, which is what GEMM_ACCUM is for. The addition order is
+    // q, k, v, the same order the scalar loop added them.
+    @gemm_f64(dq_g, wq, dh1_g, t_len, MT4_DQK, MT4_D, 1 | 4)
+    @gemm_f64(dk_g, wk, dh1_g, t_len, MT4_DQK, MT4_D, 1 | 4)
+    @gemm_f64(dv_g, wv, dh1_g, t_len, MT4_D, MT4_D, 1 | 4)
+}
+
+/// Part 2: SwiGLU, the depthwise conv and the input projection.
+fn mt4_backward_body(p: Mt4Params, _hprev: *f64, _raw: *i64, mut w: Mt4Work, mut g: Mt4Grad) {
+    // Struct fields reached as `w.x`/`g.x` inside a loop make the backend
+    // reload the field on every iteration (measured on the gate GEMM: 260 ms
+    // through `w.wg[]` vs 143 ms through a local), so every field this
+    // function touches is bound once, here.
+    let a1_p = w.a1
+    let conv_p = w.conv
+    let ein_p = w.ein
+    let g1_p = w.g1
+    let u1_p = w.u1
+    let da1_g = g.da1
+    let dconv_g = g.dconv
+    let dein_g = g.dein
+    let dg1_g = g.dg1
+    let dh1_g = g.dh1
+    let dhprev_g = g.dhprev
+    let du1_g = g.du1
+
+    let t_len = w.t
+    let wg = mt4_w(p, MT4_SL_WG)
+    let dwg = mt4_g(p, MT4_SL_WG)
+    let wu = mt4_w(p, MT4_SL_WU)
+    let dwu = mt4_g(p, MT4_SL_WU)
+    let wd = mt4_w(p, MT4_SL_WD)
+    let dwd = mt4_g(p, MT4_SL_WD)
+    // da1 = dh1 @ wd^T and dWd += a1^T @ dh1, both batched.
+    @gemm_f64(dh1_g, wd, da1_g, t_len, MT4_D, MT4_DFF, 1 | 4)
+    @gemm_f64(a1_p, dh1_g, dwd, MT4_DFF, t_len, MT4_D, 1 | 2)
+
+    // SwiGLU backward: elementwise, so it stays a scalar pass. dg1 and du1 are
+    // computed from the same da1 element, which is why this cannot be fused
+    // into either GEMM above.
+    @swiglu_bwd_f64(da1_g, g1_p, u1_p, dg1_g, du1_g, t_len * MT4_DFF)
+    // dWg += conv^T dg1, dWu += conv^T du1, and dConv += dg1 wg^T + du1 wu^T.
+    @gemm_f64(conv_p, dg1_g, dwg, MT4_D, t_len, MT4_DFF, 1 | 2)
+    @gemm_f64(conv_p, du1_g, dwu, MT4_D, t_len, MT4_DFF, 1 | 2)
+    @gemm_f64(dg1_g, wg, dconv_g, t_len, MT4_DFF, MT4_D, 1 | 4)
+    @gemm_f64(du1_g, wu, dconv_g, t_len, MT4_DFF, MT4_D, 1 | 4)
+    let conv = mt4_w(p, MT4_SL_CONV)
+    let dconvw = mt4_g(p, MT4_SL_CONV)
+    let win = mt4_w(p, MT4_SL_WIN)
+    let dwin = mt4_g(p, MT4_SL_WIN)
+    let cat_all_p = w.cat_all
+    let dcat_all_g = g.dcat_all
+    // dwconv backward, one native call; dconvw and dein accumulate, so dconvw
+    // already holds whatever earlier positions contributed (it is zeroed at
+    // the start of the step / accumulated by the GEMM above).
+    let dw_packed: i64 = MT4_D | (MT4_WIN << 32)
+    @dwconv1d_bwd_f64(ein_p, conv, dconv_g, dein_g, dconvw, t_len, dw_packed)
+    // dWin += cat_all^T @ dEin: one batched accumulate over the whole window
+    // instead of a per-position outer product. cat_all was built by
+    // assembleCatAll in the forward pass and is exactly the matrix this needs,
+    // which is why it is kept rather than rebuilt here.
+    @gemm_f64(cat_all_p, dein_g, dwin, MT4_DIN, t_len, MT4_D, 1 | 2)
+
+    // dcat = dein @ win^T: the gradient with respect to the decoder input,
+    // batched, then only the first MT4_D columns (the patch vector part) are
+    // what travels back up the stack. The raw-byte columns have no upstream.
+    //
+    // The scalar loop this replaces zeroed a per-position dcat and summed one
+    // row at a time; the product is the same, and the GEMM writes the batch at
+    // once. dcat_all lives in the gradient block and is freed with it.
+    @gemm_f64(dein_g, win, dcat_all_g, t_len, MT4_D, MT4_DIN, 4)
+    // Two nested loops rather than one flattened index with a division: the
+    // flat form cost a `div` + `%` per element, and this loop runs t_len * D
+    // times per step.
+    {
+        var ti: i64 = 0
+        while ti < t_len {
+            var di: i64 = 0
+            while di < MT4_D {
+                dhprev_g[ti * MT4_D + di] = dhprev_g[ti * MT4_D + di] + dcat_all_g[ti * MT4_DIN + di]
+                di = di + 1
+            }
+            ti = ti + 1
+        }
+    }
+}
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Why the cross-entropy head is not batched ─────────────────────────────
+//
+// A tiled version of the head was implemented and measured: it walks the
+// positions in blocks of 64, runs `h2_tile @ head` as a GEMM, keeps the
+// softmax per row inside the tile, and runs the two gradients as GEMMs too.
+// It was 5 % *slower* than the per-position path on the full benchmark
+// (phase_l4_ce_us 1 640 305 -> 1 762 414) and was reverted.
+//
+// The reason is that V = 272 is not a multiple of the kernel's NR = 4... 272
+// is, but D x V for one position is a GEMV whose whole working set is one
+// 2176-byte logit row, so the per-position loop is already streaming through
+// L1. Batching it trades that for a 139 KiB tile that evicts h2 and the head
+// matrix between tiles. The remaining cost is `mt_log2_f`'s series and the
+// `mt4_exp` per logit, which are scalar transcendental work no matrix kernel
+// touches - that is Phase 3 territory (vectorized exp/log), not GEMM.
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Why the cross-entropy head is not batched in LIR ──────────────────────
+//
+// A tiled version was implemented and measured 5 % slower on the full bench
+// (phase_l4_ce_us 1 640 305 -> 1 762 414) and was reverted. One position's
+// logit row is 2176 bytes and already streams through L1; a 139 KiB tile
+// evicts h2 and the head matrix between tiles. The cost is the softmax's
+// transcendental work, not the matrix product - which is why it moved to a
+// native kernel (@ce_head_f64) rather than to a bigger LIR tile.
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Why the cross-entropy head is not batched ─────────────────────────────
+//
+// A tiled version of the head was implemented and measured: it walks the
+// positions in blocks of 64, runs `h2_tile @ head` as a GEMM, keeps the
+// softmax per row inside the tile, and runs the two gradients as GEMMs too.
+// It was 5 % *slower* than the per-position path on the full benchmark
+// (phase_l4_ce_us 1 640 305 -> 1 762 414) and was reverted.
+//
+// The reason is that V = 272 is not a multiple of the kernel's NR = 4... 272
+// is, but D x V for one position is a GEMV whose whole working set is one
+// 2176-byte logit row, so the per-position loop is already streaming through
+// L1. Batching it trades that for a 139 KiB tile that evicts h2 and the head
+// matrix between tiles. The remaining cost is `mt_log2_f`'s series and the
+// `mt4_exp` per logit, which are scalar transcendental work no matrix kernel
+// touches - that is Phase 3 territory (vectorized exp/log), not GEMM.
+
+/// One optimisation step: zero the gradients, run the forward at each of the
+/// four heads, accumulate every head's loss gradient, then update. `step` picks
+/// the Medusa phase: while step < 0.9 * total the future heads share the
+/// low-rank pair, after it they are the full matrices.
+
+// ── Tiled (batched) cross-entropy head ────────────────────────────────────
+//
+// `mt4_head_forward` and `mt4_head_backward` above work one position at a
+// time. The logits for a position are a (1 x D) @ (D x V) product, i.e. a GEMV,
+// and the backward pass is two more of them (dHead += h^T drow, dh += drow H^T).
+// At V = 272 and T = 2048 that is 2.85 GFLOP per head per step done one scalar
+// FMA at a time.
+//
+// This walks the positions in tiles of CE_TILE and runs the same three
+// products as GEMMs. The per-row softmax stays scalar because it is a
+// per-row reduction with a max, not a matrix product, but it now runs over a
+// tile that fits in L2 (64 x 272 x 8 = 139 KiB of logits and the same of
+// drow) instead of streaming a fresh V-vector per position from memory.
+//
+// The arithmetic per row is identical to mt4_head_forward's: same max shift,
+// same left-to-right sum, same `bits = -log2(p)`. Only the matrix products
+// change, and a product row is computed by the same f64 FMAs in the same
+// order within the kernel's accumulation width.
+const CE_TILE: i64 = 64
+
+/// Bits for the tile, with drow_tile filled when `backward` is set.
+fn ce_tile_rows(logits_tile: *f64, targets: *i64, sym_base: i64, count: i64, backward: i64, drow_tile: *f64) -> f64 {
+    var bits: f64 = 0.0
+    var r: i64 = 0
+    while r < count {
+        let lp = @ptr_add(logits_tile as *u8, r * MT4_V * 8) as *f64
+        let sym = targets[sym_base + r]
+        var mx: f64 = -1000000000.0
+        var v: i64 = 0
+        while v < MT4_V { if lp[v] > mx { mx = lp[v] } v = v + 1 }
+        var den: f64 = 0.0
+        v = 0
+        while v < MT4_V {
+            let e = mt4_exp(lp[v] - mx)
+            lp[v] = e
+            den = den + e
+            v = v + 1
+        }
+        if den <= 0.0 { den = 1.0 }
+        let p_sym = lp[sym] / den
+        if p_sym > 0.0 { bits = bits + (0.0 - mt_log2_f(p_sym)) }
+        if backward == 1 {
+            let dp = @ptr_add(drow_tile as *u8, r * MT4_V * 8) as *f64
+            v = 0
+            while v < MT4_V {
+                dp[v] = lp[v] / den
+                v = v + 1
+            }
+            dp[sym] = dp[sym] - 1.0
+        }
+        r = r + 1
+    }
+    return bits
+}
+
+/// One head over the whole batch, tiled. `h2` is [n_pos, D]; positions with
+/// t + head_idx >= n_pos are the tail of the stream, where the head has no
+/// target. They are skipped entirely, exactly as the per-position loop skips
+/// them, so no gradient is produced for them.
+fn mt4_head_tiled(p: Mt4Params, h2: *f64, targets: *i64, n_pos: i64, head_idx: i64, dh2: *f64, logits_tile: *f64, drow_tile: *f64) -> f64 {
+    let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    let dhead = @ptr_add(mt4_g(p, MT4_SL_HEAD) as *u8, head_idx * MT4_D * MT4_V * 8) as *f64
+    // The usable positions are those with a target, so 0 .. n_pos - head_idx.
+    let usable = n_pos - head_idx
+    var total: f64 = 0.0
+    if usable <= 0 { return 0.0 }
+    var t0: i64 = 0
+    while t0 < usable {
+        let count = @min(CE_TILE, usable - t0)
+        let h2_tile = @ptr_add(h2 as *u8, t0 * MT4_D * 8) as *f64
+        // logits_tile = h2_tile @ head, count x D times D x V.
+        @gemm_f64(h2_tile, head, logits_tile, count, MT4_D, MT4_V, 0)
+        total = total + ce_tile_rows(logits_tile, targets, t0 + head_idx, count, 1, drow_tile)
+        // dHead += h2_tile^T @ drow_tile
+        @gemm_f64(h2_tile, drow_tile, dhead, MT4_D, count, MT4_V, 1 | 2)
+        // dh2[t0..t0+count] += drow_tile @ head^T
+        let dh2_tile = @ptr_add(dh2 as *u8, t0 * MT4_D * 8) as *f64
+        @gemm_f64(drow_tile, head, dh2_tile, count, MT4_V, MT4_D, 1 | 4)
+        t0 = t0 + count
+    }
+    return total
+}
+
+fn mt4_step(mut p: Mt4Params, hprev: *f64, raw: *i64, w: Mt4Work, g: Mt4Grad, lr: f64, step: i64, n_steps: i64) -> f64 {
+    mt4_zero_grad(p)
+    mt4_grad_zero(g, w.t, MT4_DFF)
+    // The per-position loss gradient is one row reused across all four heads
+    // and all positions, allocated once per step: no allocation inside the loop.
+    let drow = @malloc(MT4_V * 8) as *f64
+    // Low-rank head scratch, 2 * MT4_MEDUSA_R doubles. Was allocated inside
+    // mt4_head_backward_lowrank_each once per (head, position).
+    let lrz = @malloc(MT4_MEDUSA_R * 8) as *f64
+    let lrdz = @malloc(MT4_MEDUSA_R * 8) as *f64
+    mt4_forward(p, hprev, raw, w)
+    let low_rank = if (step * 10) < (n_steps * 9) { 1 } else { 0 }
+    var total_bits: f64 = 0.0
+    let ce_meta = MT4_V | (MT4_D << 24) | (1 << 48)
+    // Head 0 has a target at every position (symbol t predicts t).
+    // @ce_head_f64 does the whole batch - logits, softmax cross-entropy and
+    // both gradients (dHead and dh2) - in one native call.
+    total_bits = total_bits + @ce_head_f64(w.h2, mt4_w(p, MT4_SL_HEAD), raw, mt4_g(p, MT4_SL_HEAD), g.dh2, w.t, ce_meta)
+    var h: i64 = 1
+    while h < 4 {
+        // head h predicts symbol t+h, so it has a target only for t < T - h
+        if low_rank == 1 {
+            // The low-rank Medusa path needs each row's `drow` (p - onehot)
+            // to project through Wd, and the whole-batch kernel does not hand
+            // it back, so this phase keeps the per-position loop.
+            var t: i64 = 0
+            while t < w.t - h {
+                let sym = raw[t + h]
+                let hrow = @ptr_add(w.h2 as *u8, t * MT4_D * 8) as *f64
+                let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
+                total_bits = total_bits + mt4_head_forward(head, hrow, w.logits, sym, 1, drow)
+                let dhrow = @ptr_add(g.dh2 as *u8, t * MT4_D * 8) as *f64
+                mt4_head_backward_lowrank_each(p, hrow, drow, dhrow, lrz, lrdz)
+                t = t + 1
+            }
+        } else {
+            let head = @ptr_add(mt4_w(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
+            let dhead = @ptr_add(mt4_g(p, MT4_SL_HEAD) as *u8, h * MT4_D * MT4_V * 8) as *f64
+            let tgt = @ptr_add(raw as *u8, h * 8) as *i64
+            total_bits = total_bits + @ce_head_f64(w.h2, head, tgt, dhead, g.dh2, w.t - h, ce_meta)
+        }
+        h = h + 1
+    }
+    mt4_backward_attn(p, w, g)
+    mt4_backward_body(p, hprev, raw, w, g)
+    // Global grad-norm clip. The decoder's four heads share one hidden state,
+    // so an early step can otherwise take a partially-cancelling sum of four
+    // large gradients and overshoot in one direction.
+    var ss: f64 = 0.0
+    var i: i64 = 0
+    while i < p.n_total { ss = ss + p.g[i] * p.g[i] i = i + 1 }
+    let norm = @sqrt(ss)
+    var scale_g: f64 = 1.0
+    if norm > 1.0 { scale_g = 1.0 / norm }
+    i = 0
+    while i < p.n_total {
+        let gv = p.g[i]
+        if gv != 0.0 { p.w[i] = p.w[i] - lr * scale_g * gv }
+        i = i + 1
+    }
+    @free(drow as *u8)
+    @free(lrz as *u8)
+    @free(lrdz as *u8)
+    return total_bits / (w.t as f64)
+}
+
+/// Low-rank head gradient: p_future = Wm (Wm_up h) means the future head's
+/// parameter update is confined to the 256x64 and 64x272 pair, beta-scaled.
+// `lrz` / `lrdz` are caller-owned scratch, MT4_MEDUSA_R doubles each. This
+// function is called once per (head, position), i.e. 2*T = 4096 times per step
+// at T = 2048, and it used to `@malloc` both buffers on entry and `@free` them
+// on exit - 8192 allocator round trips per step to obtain 512 bytes.
+fn mt4_head_backward_lowrank_each(mut p: Mt4Params, hrow: *f64, drow: *f64, dhrow: *f64, lrz: *f64, lrdz: *f64) {
+    let wd = mt4_w(p, MT4_SL_MD) // 256 x 64
+    let wu = mt4_w(p, MT4_SL_MU) // 64 x 272
+    let dmd = mt4_g(p, MT4_SL_MD)
+    let dmu = mt4_g(p, MT4_SL_MU)
+    let z = lrz
+    var r: i64 = 0
+    while r < MT4_MEDUSA_R {
+        var a: f64 = 0.0
+        var i: i64 = 0
+        while i < MT4_D { a = a + hrow[i] * wd[i * MT4_MEDUSA_R + r] i = i + 1 }
+        z[r] = a
+        r = r + 1
+    }
+    // dWu += z drow^T * beta, dz = Wu^T drow
+    let dz = lrdz
+    r = 0
+    while r < MT4_MEDUSA_R { dz[r] = 0.0 r = r + 1 }
+    var v: i64 = 0
+    while v < MT4_V {
+        let d = drow[v] * MT4_BETA
+        r = 0
+        while r < MT4_MEDUSA_R {
+            dmu[r * MT4_V + v] = dmu[r * MT4_V + v] + z[r] * d
+            dz[r] = dz[r] + wu[r * MT4_V + v] * d
+            r = r + 1
+        }
+        v = v + 1
+    }
+    // dWm += h^T dz, dh += dz Wm^T
+    var i2: i64 = 0
+    while i2 < MT4_D {
+        let hv = hrow[i2]
+        r = 0
+        while r < MT4_MEDUSA_R {
+            dmd[i2 * MT4_MEDUSA_R + r] = dmd[i2 * MT4_MEDUSA_R + r] + hv * dz[r]
+            r = r + 1
+        }
+        var a2: f64 = 0.0
+        r = 0
+        while r < MT4_MEDUSA_R { a2 = a2 + dz[r] * wd[i2 * MT4_MEDUSA_R + r] r = r + 1 }
+        dhrow[i2] = dhrow[i2] + a2 * MT4_BETA
+        i2 = i2 + 1
+    }
+}

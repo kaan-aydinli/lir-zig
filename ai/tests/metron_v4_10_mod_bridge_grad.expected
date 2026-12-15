@@ -1,0 +1,8 @@
+mod_run_at_4=1
+ at_6=0
+mod_on_threshold=1
+mod_empty=1
+bridge_dw_vs_x=0.000000000000
+bridge_dx_vs_redot=0.000000000000
+bridge_dw_central_diff=0.000000002
+mod_bridge=ok

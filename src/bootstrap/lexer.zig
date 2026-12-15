@@ -273,12 +273,22 @@ pub const keyword_entries = [_]KeywordEntry{
 };
 
 
+// Token capacity per compilation unit. The lexer is created per source file
+// (driver.zig, main.zig) or per interpolated expression (parser.zig), so this
+// bounds one file's token count, not the whole program. 65536 keeps realistic
+// dense modules (the pretraining field kernels are ~19k tokens) compiling while
+// the overflow path stays reachable and loudly diagnosed.
+pub const MAX_TOKENS: u32 = 65536;
+
+// Lexers are heap-allocated one per compilation unit (driver.zig, main.zig,
+// repl.zig) and one per interpolated expression (parser.zig), never on the
+// stack, so the 64 KiB token array does not press on nested-expression depth.
 pub const Lexer = struct {
     src: []const u8,
     pos: u32,
     line: u32,
     line_start: u32,
-    tokens: [16384]Token,
+    tokens: [MAX_TOKENS]Token,
     token_count: u32,
     overflowed: bool,
     invalid: bool,
@@ -315,6 +325,10 @@ pub const Lexer = struct {
     }
 
     fn markInvalid(self: *Lexer, line: u32, col: u32) void {
+        // Once capacity is gone the next token would be reported against a
+        // half-written buffer; overflow is the real diagnosis and the parser
+        // reports it first (see tokenize() callers), so do not mask it.
+        if (self.overflowed) return;
         if (!self.invalid) {
             self.invalid = true;
             self.invalid_line = line;

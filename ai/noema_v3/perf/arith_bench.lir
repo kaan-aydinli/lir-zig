@@ -24,10 +24,9 @@
 // part of the number. Each kernel is timed separately and prints its own
 // checksum, so a change that only helps one shape cannot hide behind another.
 //
-// Build and run, both backends, same source:
+// Build and run (native only - the AI stack is LIR/native):
 //   ./zig-out/bin/lir build ai/noema_v3/perf/arith_bench.lir -O2 -o /tmp/ab_native
-//   ./zig-out/bin/lir build ai/noema_v3/perf/arith_bench.lir -O2 --backend=c -o /tmp/ab_c
-//   /tmp/ab_native ; /tmp/ab_c
+//   /tmp/ab_native
 //
 // Keys, per kernel: AB_<K>_CHK the checksum, which must be identical on every
 // backend and identical before and after any change (the four backends share IR

@@ -805,14 +805,16 @@ They answer two different questions and neither substitutes for the other:
 
 ```
 ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 -o /tmp/fpb_native
-./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 --backend=c -o /tmp/fpb_c
-/tmp/fpb_native ; /tmp/fpb_c          # compare FPB_MS, medians of paired rounds
+/tmp/fpb_native                       # FPB_MS, median of several rounds
 
-for b in native c vm; do
-  ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=$b > /tmp/fpx_$b.txt
-done
-diff /tmp/fpx_native.txt /tmp/fpx_c.txt && diff /tmp/fpx_native.txt /tmp/fpx_vm.txt
+./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=native > /tmp/fpx_native.txt
+grep FPX_MISMATCH /tmp/fpx_native.txt
 ```
+
+The AI stack is LIR-only: these kernels are built and measured on `native`
+only. (The `--backend=c`/`-vm` runs that used to sit here were a
+cross-backend equivalence check on the codegen, not part of the framework's
+measurement path.)
 
 Measured on this host (Xeon, 2 cores, zig 0.13), medians of 7 paired rounds:
 

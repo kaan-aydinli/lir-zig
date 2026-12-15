@@ -60,7 +60,7 @@ def main() -> int:
 
     # Differential execution across native, vm, c
     expected_p8 = (ROOT / "ai" / "tests" / "noema_v3_11_phase8_proof_search.expected").read_text(encoding="utf-8").strip()
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         p8 = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/noema_v3_11_phase8_proof_search.lir"],
             cwd=ROOT, capture_output=True, text=True, check=False,

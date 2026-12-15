@@ -1,0 +1,77 @@
+// vars: ce_fwd_ns, ce_bwd_ns, head_ns, exp_ns, gflops_fwd
+// The fused cross-entropy head, measured on its own.
+//
+// `mt4_head_forward` / `mt4_head_backward` are the whole pretraining
+// bottleneck (96% of a training step at T=2048), so they get a benchmark that
+// runs in a second instead of fifteen minutes: same functions, same layout,
+// 4096 repetitions on one hidden row.
+//
+// What is being measured, per position:
+//   forward   256x272 MACs = 69632 MAC / 139264 FLOP
+//             + a 272-way softmax (272 exp) + one log2
+//   backward  2 * 256 * 272 MAC for (dHead, dhrow)
+//
+// The MAC count is fixed by the model, so the interesting number is FLOP/s:
+// it says how much of the machine this kernel reaches, and it is what has to
+// go up for pretraining throughput to go up.
+import "../src/metron_v4/metron_v4_decoder.lir"
+
+const REP: i64 = 4096
+
+fn main() -> i64 {
+    let p = mt4_new()
+    mt4_init(p, 3)
+    let head = mt4_w(p, MT4_SL_HEAD)
+    let hrow = @malloc(MT4_D * 8) as *f64
+    let dhrow = @malloc(MT4_D * 8) as *f64
+    let logits = @malloc(MT4_V * 8) as *f64
+    let drow = @malloc(MT4_V * 8) as *f64
+    var i: i64 = 0
+    while i < MT4_D { hrow[i] = 0.01 + (i % 7) as f64 * 0.001 i = i + 1 }
+    i = 0
+    while i < MT4_D { dhrow[i] = 0.0 i = i + 1 }
+
+    // ── forward: matmul + softmax + log2, with the backward row filled ──
+    var bits: f64 = 0.0
+    var t0 = @time_ns() as i64
+    var r: i64 = 0
+    while r < REP {
+        bits = bits + mt4_head_forward(head, hrow, logits, 65, 1, drow)
+        r = r + 1
+    }
+    let fwd_ns = ((@time_ns() as i64) - t0) / REP
+
+    // ── backward: dHead and dhrow from the same drow ──
+    t0 = @time_ns() as i64
+    r = 0
+    while r < REP {
+        mt4_head_backward(p, hrow, drow, 0, dhrow)
+        r = r + 1
+    }
+    let bwd_ns = ((@time_ns() as i64) - t0) / REP
+
+    // ── the softmax on its own, so the split is visible ──
+    i = 0
+    while i < MT4_V { logits[i] = ((i % 13) as f64 - 6.0) * 0.1 i = i + 1 }
+    t0 = @time_ns() as i64
+    r = 0
+    while r < REP {
+        var v: i64 = 0
+        var den: f64 = 0.0
+        while v < MT4_V { let e = mt4_exp(logits[v]) logits[v] = e den = den + e v = v + 1 }
+        bits = bits + den
+        r = r + 1
+    }
+    let exp_ns = ((@time_ns() as i64) - t0) / REP
+
+    let fwd_flop = 2.0 * (MT4_D * MT4_V) as f64
+    let gflops = fwd_flop / (fwd_ns as f64)
+    print("fwd_ns_per_pos=") printInt(fwd_ns) println("")
+    print("bwd_ns_per_pos=") printInt(bwd_ns) println("")
+    print("exp272_ns=") printInt(exp_ns) println("")
+    print("matmul_ns=") printInt(fwd_ns - exp_ns) println("")
+    print("gflops_fwd_milli=") printInt((gflops * 1000.0) as i64) println("")
+    print("bits_milli=") printInt((bits * 1000.0 / (REP as f64)) as i64) println("")
+    print("ce_kernel=ok") println("")
+    return 0
+}

@@ -1,21 +1,25 @@
-// backends: vm, c
+// backends: native
 // opt: -O1
 // SEL test 12 — `learn` + `sqrt` (bit-shift) birlikte, toplu enerji.
 //
-// ## Neden bu test `-O1` ile koşuyor
+// ## Neden bu test `-O1` ile koşuyor (tarihsel)
 //
-// Aynı kaynak `-O2` ile derlendiğinde **segfault** veriyor, `-O0`/`-O1`/`-O3`
-// doğru çalışıyor. Bu, LIR derleyicisinin `-O2` geçişinde bir kod üretim
-// hatası; `sqrt`'in bit-shift sürümüyle birlikte `learn` derlendiğinde
-// ortaya çıkıyor. Hata izole edildi:
+// Bir zamanlar aynı kaynak `-O2` ile derlendiğinde **segfault** veriyordu;
+// `-O0`/`-O1`/`-O3` doğru çalışıyordu. Bu, LIR derleyicisinin `-O2`
+// geçişinde bir kod üretim hatasıydı; `sqrt`'in bit-shift sürümüyle birlikte
+// `learn` derlendiğinde ortaya çıkıyordu. Hata şöyle izole edilmişti:
 //
 //   * `sqrt` gövdesini eski Newton sürümüne döndürmek hatayı gizliyor
 //   * `learn` döngüsünü kaldırmak hatayı gizliyor
 //   * `-O2` ile aynı dosya: segfault; `-O1` ve `-O3`: doğru sonuç
 //
-// Native backend bu desende `-O1` ile de segfault veriyor (vm ve c doğru).
-// Bu yüzden test yalnızca vm ve c backend'lerinde koşuyor; ayrıntı ve
-// daraltma tablosu `ai/tests/O2_SEGFAULT.md` içinde.
+// Bu test bir zamanlar yalnızca vm ve c backend'lerinde koşuyordu, çünkü
+// native bu desende `-O1` ile de segfault veriyordu. O hata artık
+// tekrarlamıyor: aynı kaynak native'de `-O0`, `-O1`, `-O2`, `-O3` altında
+// `768000 / 384` basıyor ve test yalnızca native'de koşuyor. Geçmişteki
+// daraltma tablosu `ai/tests/O2_SEGFAULT.md` içinde duruyor; `// opt: -O1`
+// satırı o dönemden kalma ve bilinçli olarak korunuyor (seviyeyi
+// değiştirmek bu testin kapsamını haber vermeden değiştirir).
 //
 // Beklenen: 768000 (enerji toplamı) ve 384 (bir ağırlık).
 import "../src/ledger.lir"

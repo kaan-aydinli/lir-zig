@@ -1,0 +1,14 @@
+patches=53
+
+reproducible_prefix_diff=0
+
+trials=24
+ prefix_violations=0
+ first_bad_trial=-1
+
+byte_observable_trials=14
+
+flip_at_0_changed_positions=2
+/192
+
+causality=ok

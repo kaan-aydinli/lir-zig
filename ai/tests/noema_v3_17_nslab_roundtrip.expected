@@ -1,0 +1,10 @@
+NSLAB_ROUNDTRIP_BEGIN
+  OK ai/noema_v3/corpus_locked/train_soa
+  OK ai/noema_v3/corpus_locked/dev_soa
+  OK ai/noema_v3/corpus_locked/test_soa
+  OK ai/noema_v3/corpus_v3_multishard/train_shard_0
+  OK ai/noema_v3/corpus_v3_multishard/train_shard_1
+  OK ai/noema_v3/fixtures/soa_shard_sample
+  OK ai/noema_v3/fixtures/soa_shard_heldout
+  OK ai/noema_v3/fixtures/soa_shard_edge
+NSLAB_ROUNDTRIP_OK=1

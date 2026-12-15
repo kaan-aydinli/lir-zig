@@ -90,7 +90,7 @@ def main() -> int:
     rc_chk = run_cmd([str(LIR), "check", "ai/tests/noema_v3_07_selfplay_and_q_gate.lir"])
     check(rc_chk.returncode == 0, "lir check passes: ai/tests/noema_v3_07_selfplay_and_q_gate.lir")
 
-    for backend in ("native", "vm", "c"):
+    for backend in ("native",):
         res = run_cmd(
             [str(LIR), "run", "ai/tests/noema_v3_07_selfplay_and_q_gate.lir", f"--backend={backend}"],
             timeout=150,

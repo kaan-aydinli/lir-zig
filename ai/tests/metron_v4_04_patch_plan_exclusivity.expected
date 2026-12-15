@@ -1,0 +1,24 @@
+patches=1037
+ plan_patches=1037
+ ref_patches=1037
+
+patch_id_vs_reference=0
+
+id_monotone_and_contiguous_bad=0
+ steps=1037
+
+empty_patches=0
+
+closing_flag_bad=0
+ tail_open=0
+
+alpha_over_patch_maxrel=0.000000000
+zero_patch_rows=0
+
+covered_bytes=4093
+/4096
+
+tail_bytes=3
+ tail_bad=0
+
+patch_plan=ok

@@ -57,7 +57,7 @@ def main() -> int:
         check(banned not in mt_lir, f"noema_v3_scale_mt.lir has zero reference to legacy {banned}")
 
     # 3) Differential execution of 48_noema_pretrain_plaintext.lir (<veriayrimi>)
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         p48 = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/48_noema_pretrain_plaintext.lir"],
             cwd=ROOT, capture_output=True, text=True, check=False,
@@ -67,7 +67,7 @@ def main() -> int:
 
     # 4) Differential execution of noema_v3_10_phase7_mt_multishard.lir across native, vm, c
     expected_p7 = (ROOT / "ai" / "tests" / "noema_v3_10_phase7_mt_multishard.expected").read_text(encoding="utf-8").strip()
-    for backend in ["native", "vm", "c"]:
+    for backend in ["native"]:
         p7 = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/noema_v3_10_phase7_mt_multishard.lir"],
             cwd=ROOT, capture_output=True, text=True, check=False,

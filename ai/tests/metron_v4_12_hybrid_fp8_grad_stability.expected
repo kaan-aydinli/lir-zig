@@ -1,0 +1,12 @@
+e4m3_forward_cos=0.999403
+e4m3_forward_rel_err=0.034818
+e5m2_backward_cos=0.998946
+e5m2_dx_cos=0.998942
+lr1e-4_moved=388864
+/632064
+
+bpb_lr1e-4_first=8.201421 last=8.139118
+lr1e-4_fell=1
+
+grad_norm_after=114.818745
+fp8_stability=ok

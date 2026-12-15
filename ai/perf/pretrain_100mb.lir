@@ -1,0 +1,198 @@
+// Full real-corpus pretraining at scale: read a plain-text corpus of any size,
+// pack it into .nbin records on disk, then train every record through the
+// real auto-macro trainer. Prints the numbers the question asks for:
+// bytes/second, MB/minute, wall time, and the per-phase split.
+//
+//   ./zig-out/bin/lir build ai/perf/pretrain_100mb.lir -O2 -o /tmp/p100
+//   /tmp/p100 /tmp/corpus100/pretrain_100mb.tr.txt [max_topic_bytes] [merge]
+//
+// The optional second argument sets the record size (default 10000 bytes).
+// Throughput is strongly record-size dependent BY CONSTRUCTION: the field
+// update costs the same per record whatever the record holds (it runs over the
+// model's N cells, not over the bytes), so one 64 KiB record does the same
+// field work as one 9 KiB record. Record size is therefore the honest knob on
+// MB/s, and every number below is reported with the size it was measured at.
+//
+// The corpus is not shipped: pass the path. Missing/short input is a hard
+// error, never a silent partial run.
+import "../src/noema_pretrain.lir"
+
+const CHUNK: i64 = 8388608
+
+// Pack the source stream into .nbin records without loading it all. Lines are
+// appended to the current topic until it reaches max_topic bytes or a
+// '<veriayrimi>' delimiter line arrives; that is the same framing
+// noema_pretrain_pack_topics applies, just streamed.
+const DELIM: i64 = 12
+
+fn is_delim(buf: *u8, pos: i64) -> i64 {
+    // "<veriayrimi>"
+    if (@read_u8(@ptr_add(buf,pos)) as i64) != 60 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+1)) as i64) != 118 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+2)) as i64) != 101 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+3)) as i64) != 114 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+4)) as i64) != 105 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+5)) as i64) != 97 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+6)) as i64) != 121 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+7)) as i64) != 114 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+8)) as i64) != 105 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+9)) as i64) != 109 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+10)) as i64) != 105 { return 0 }
+    if (@read_u8(@ptr_add(buf,pos+11)) as i64) != 62 { return 0 }
+    return 1
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    if argc < 2 { println("usage: pretrain_100mb <corpus.txt>") return 2 }
+    let path = @argv(1)
+    var max_topic: i64 = 10000
+    if argc >= 3 { max_topic = @string_to_int(@argv(2)) }
+    if max_topic < 64 or max_topic > 4194304 { println("BAD_TOPIC_SIZE") return 2 }
+    // merge=1 ignores <veriayrimi> boundaries and packs purely by size, so the
+    // corpus becomes few large records. That isolates the per-record cost of the
+    // field update from the number of records.
+    var merge: i64 = 0
+    if argc >= 4 { merge = @string_to_int(@argv(3)) }
+    let src_len = @stat(path)
+    if src_len <= 0 { println("CORPUS_MISSING") return 1 }
+
+    // ---- phase 1: read + pack -------------------------------------------
+    let t0 = @time_ns()
+    let src = @open(path,0,0)
+    if src < 0 { println("CORPUS_OPEN_FAILED") return 1 }
+    let nbin_path = "/tmp/pretrain_100mb.nbin"
+    let out = @open(nbin_path,577,420)
+    if out < 0 { @close(src) println("NBIN_OPEN_FAILED") return 1 }
+
+    let buf = @malloc(CHUNK)
+    let topic = @malloc(max_topic)
+    var topic_len: i64 = 0
+    var topics: i64 = 0
+    var payload: i64 = 0
+    var carry: i64 = 0
+    var eof: i64 = 0
+    while eof == 0 {
+        let got = @read(src, @ptr_add(buf,carry), CHUNK-carry)
+        if got <= 0 { eof = 1 }
+        let avail = carry + (if got > 0 { got } else { 0 })
+        var pos: i64 = 0
+        var more: i64 = 1
+        while more == 1 {
+            more = 0
+            // find the end of the next line
+            var eol = pos
+            while eol < avail and (@read_u8(@ptr_add(buf,eol)) as i64) != 10 { eol = eol + 1 }
+            if eol >= avail {
+                // No complete line left. At EOF the tail is the last line; it is
+                // flushed below like any other. Otherwise it is a partial line
+                // that must wait for the next read.
+                if eof == 1 and pos < avail {
+                    eol = avail
+                } else {
+                    eol = -1
+                }
+            }
+            if eol < 0 {
+                // nothing complete left in this chunk
+                pos = pos
+            } else {
+                let line_len = eol - pos
+                if merge == 0 and eol < avail and line_len == DELIM and is_delim(buf,pos) == 1 {
+                    // delimiter: close the current topic
+                    if topic_len > 0 {
+                        let w = noema_pretrain_nbin_write(out,topic,topic_len,0,0)
+                        if w < 0 { @free(buf) @free(topic) @close(src) @close(out) println("PACK_WRITE_FAILED") return 1 }
+                        topics = topics + 1
+                        payload = payload + topic_len
+                        topic_len = 0
+                    }
+                } else {
+                    // a content line: append it plus its newline
+                    if topic_len > 0 and topic_len + line_len + 1 > max_topic {
+                        let w = noema_pretrain_nbin_write(out,topic,topic_len,0,0)
+                        if w < 0 { @free(buf) @free(topic) @close(src) @close(out) println("PACK_WRITE_FAILED") return 1 }
+                        topics = topics + 1
+                        payload = payload + topic_len
+                        topic_len = 0
+                    }
+                    var j: i64 = 0
+                    while j < line_len and topic_len < max_topic {
+                        @write_u8(@ptr_add(topic,topic_len),@read_u8(@ptr_add(buf,pos+j)))
+                        topic_len = topic_len + 1
+                        j = j + 1
+                    }
+                    if eol < avail and topic_len < max_topic {
+                        @write_u8(@ptr_add(topic,topic_len),10)
+                        topic_len = topic_len + 1
+                    }
+                }
+                pos = eol + 1
+                if pos <= avail { more = 1 }
+            }
+        }
+        // keep the unconsumed tail for the next read
+        carry = avail - pos
+        if carry < 0 { carry = 0 }
+        var k: i64 = 0
+        while k < carry { @write_u8(@ptr_add(buf,k),@read_u8(@ptr_add(buf,pos+k))) k = k + 1 }
+        if eof == 1 { carry = 0 }
+    }
+    if topic_len > 0 {
+        let w = noema_pretrain_nbin_write(out,topic,topic_len,0,0)
+        if w < 0 { @free(buf) @free(topic) @close(src) @close(out) println("PACK_WRITE_FAILED") return 1 }
+        topics = topics + 1
+        payload = payload + topic_len
+        topic_len = 0
+    }
+    @free(buf) @free(topic) @close(src) @close(out)
+    let t1 = @time_ns()
+
+    // ---- phase 2: train --------------------------------------------------
+    let fd = @open(nbin_path,0,0)
+    if fd < 0 { println("NBIN_INPUT_OPEN_FAILED") return 1 }
+    let st = noema_pretrain_create_with_memory(64,8,128,20261124,topics)
+    let t2 = @time_ns()
+    let records = noema_pretrain_nbin_train_auto(st,fd,topics,max_topic,4)
+    let t3 = @time_ns()
+    @close(fd)
+    if records != topics or topics <= 0 {
+        noema_pretrain_destroy(st)
+        println("NBIN_TRAIN_FAILED")
+        return 1
+    }
+    let train_bytes = noema_pretrain_training_bytes(st)
+    let pack_s = (t1-t0) as f64/1000000000.0
+    let train_s = (t3-t2) as f64/1000000000.0
+    let total_s = (t3-t0) as f64/1000000000.0
+    let train_mbps = train_bytes as f64/1000000.0/train_s
+    let total_mbps = train_bytes as f64/1000000.0/total_s
+
+    print("PT100_MAX_TOPIC=") printInt(max_topic) print(" PT100_MERGE=") printInt(merge) println("")
+    print("PT100_SOURCE_BYTES=") printInt(src_len) println("")
+    print("PT100_RECORDS=") printInt(records) println("")
+    print("PT100_TRAIN_BYTES=") printInt(train_bytes) println("")
+    print("PT100_PAYLOAD_BYTES=") printInt(payload) println("")
+    print("PT100_PACK_SECONDS=") printFloat(pack_s) println("")
+    print("PT100_PACK_MB_PER_MIN=") printFloat(src_len as f64/1000000.0/pack_s*60.0) println("")
+    print("PT100_TRAIN_SECONDS=") printFloat(train_s) println("")
+    print("PT100_TOTAL_SECONDS=") printFloat(total_s) println("")
+    print("PT100_TRAIN_MBPS=") printFloat(train_mbps) println("")
+    print("PT100_TRAIN_MB_PER_MIN=") printFloat(train_mbps*60.0) println("")
+    print("PT100_TOTAL_MB_PER_MIN=") printFloat(total_mbps*60.0) println("")
+    print("PT100_LAST_OUTPUT_BYTES=") printInt(noema_pretrain_last_output_bytes(st)) println("")
+    print("PT100_US_PER_RECORD=") printFloat(train_s*1000000.0/records as f64) println("")
+    print("PT100_MACROS_MEAN=") printFloat(noema_pretrain_auto_macros_mean(st)) println("")
+    print("PT100_STAGE=") printInt(noema_pretrain_stage(st)) println("")
+    print("PT100_DO_COUNT=") printInt(noema_pretrain_do_count(st)) println("")
+    print("PT100_MEMORY_COUNT=") printInt(noema_pretrain_memory_count(st)) println("")
+    // A real run leaves a real artifact: the flat .nps state snapshot.
+    let save_path = "/tmp/pretrain_100mb.nps"
+    let saved = noema_pretrain_save(st,save_path)
+    print("PT100_SAVE_OK=") printInt(saved) println("")
+    print("PT100_STATE_BYTES=") printInt(@stat(save_path)) println("")
+    noema_pretrain_destroy(st)
+    @unlink(nbin_path)
+    print("PT100_RESULT=OK") println("")
+    return 0
+}

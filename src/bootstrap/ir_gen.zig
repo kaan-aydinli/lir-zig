@@ -53,6 +53,15 @@ pub const IRGen = struct {
     cur_block_idx: u16 = 0,
     next_vreg: u16 = 1,
 
+    /// Per-vreg index guards, requested by `emitFixedArrayBoundsCheck` and
+    /// emitted inline by `emitPtrIndexGuard` at the access that uses the
+    /// index. `0` means no guard; `n` means "element width is 1 << (n - 1)",
+    /// i.e. the shifted index must stay below the addressable limit.
+    idx_guard_shift: [4096]u16 = .{0} ** 4096,
+    /// Per-vreg exact length guard for a fixed array: `n - 1` is the length
+    /// the index must stay below. `0` means no guard.
+    idx_guard_len: [4096]u16 = .{0} ** 4096,
+
     // Scoped local symbol table
     local_names: [512][]const u8 = undefined,
     local_slots: [512]u16 = undefined,
@@ -143,6 +152,57 @@ pub const IRGen = struct {
 
     fn curFn(self: *IRGen) *IRFn {
         return &self.mod.fns[self.cur_fn_idx];
+    }
+
+    /// Emit the inline guard recorded for `idx_v`, if any, and clear it.
+    ///
+    /// This is the whole point of the deferred form: the verifier lands next to
+    /// the access, inside the same basic block, so the loop body stays one
+    /// straight line of code. Lowering the same check as `cond_jump ? body :
+    /// trap` produced one block per array access, and the loop's live values
+    /// spilled across every one of those edges.
+    fn emitPtrIndexGuard(self: *IRGen, idx_v: u16, byte_width: u64) void {
+        _ = byte_width; // the fixed-array check compares the index directly
+        if (idx_v == 0 or idx_v >= self.idx_guard_shift.len) return;
+        const g = self.idx_guard_shift[idx_v];
+        const gl = self.idx_guard_len[idx_v];
+        self.idx_guard_shift[idx_v] = 0;
+        self.idx_guard_len[idx_v] = 0;
+        if (gl != 0) {
+            // Fixed array: the exact length is known, so the check is
+            // `idx < len`, unsigned - which also rejects a negative index,
+            // since it becomes a huge unsigned value.
+            //
+            // This used to be emitted as `check_ptr`, which the native backend
+            // silently dropped (it fell into the `else => {}` arm), so a
+            // `[N]T` local indexed out of bounds read the neighbouring stack
+            // word and returned 0 at -O2. A guard that is recorded and then
+            // not emitted is worse than no guard. The trap is now real
+            // control flow, using the same `cond_jump ? ok : trap` shape the
+            // `pre` contracts use.
+            const len = gl - 1;
+            // `gl - 1` is the length; `check_ptr`'s `imm` encoded `len * width`
+            // so the two conventions cannot be confused. The width is 8 for
+            // every `[N]T` the frontend lowers to `alloca` today.
+            self.emit(.{ .op = .bounds_check, .src1 = idx_v, .src2 = self.constVregOf(@intCast(len)), .arg_count = 2 });
+            return;
+        }
+        if (g != 0) {
+            // Untyped/pointer base: the byte offset the caller forms is
+            // `idx << shift`, so the guard is that the shift cannot overflow
+            // the addressable 63-bit range.
+            const shift: u32 = @intCast(g - 1);
+            const k = self.constVregOf(@intCast(shift));
+            const shifted = self.allocVreg();
+            self.emit(.{ .op = .shr, .dest = shifted, .src1 = idx_v, .src2 = k });
+            self.emit(.{ .op = .bounds_check, .src1 = shifted, .src2 = self.constVregOf(@as(i64, 1) << @intCast(61 - shift)), .arg_count = 2 });
+        }
+    }
+
+    fn constVregOf(self: *IRGen, imm: i64) u16 {
+        const v = self.allocVreg();
+        self.emit(.{ .op = .const_int, .dest = v, .imm = imm });
+        return v;
     }
 
     fn allocVreg(self: *IRGen) u16 {
@@ -430,6 +490,8 @@ pub const IRGen = struct {
     fn genFn(self: *IRGen, fi: u32) void {
         self.cur_fn_idx = fi;
         self.next_vreg = 1;
+        @memset(&self.idx_guard_shift, 0);
+        @memset(&self.idx_guard_len, 0);
         self.local_count = 0;
         self.scope_depth = 0;
         self.loop_depth = 0;
@@ -915,6 +977,29 @@ pub const IRGen = struct {
         return false;
     }
 
+    /// log2 of the byte width the caller scales an index by, as `emitFixedArray
+    /// BoundsCheck` needs it: 3 for the 8-byte elements, 2 for 4-byte, 0 for a
+    /// byte-sized element or an element whose width is not statically known
+    /// (which keeps the conservative old bound).
+    fn elemByteShift(self: *const IRGen, t: sema_mod.SemaType) ?u32 {
+        _ = self;
+        return switch (t) {
+            .float => |b| if (b == 64) 3 else if (b == 32) 2 else null,
+            .int => |iv| if (iv.bits == 64) 3 else if (iv.bits == 32) 2 else if (iv.bits == 8) 0 else null,
+            .ptr, .ptr_struct, .ptr_float => 3,
+            .bool => 0,
+            else => null,
+        };
+    }
+
+    /// A vreg holding `2^61 >> shift`: the first element index whose byte
+    /// offset for a `1 << shift`-byte element would leave the addressable range.
+    fn heapElemLimitVreg(self: *IRGen, shift: u32) u16 {
+        const v = self.allocVreg();
+        self.emit(.{ .op = .const_int, .dest = v, .imm = @as(i64, 1) << @intCast(61 - shift) });
+        return v;
+    }
+
     fn emitFixedArrayBoundsCheck(self: *IRGen, index_node_idx: u32, idx_v: u16) void {
         const si = self.sema_info orelse return;
         const base_idx = self.ast.nodes[index_node_idx].child0;
@@ -925,21 +1010,19 @@ pub const IRGen = struct {
                 const inode = self.ast.nodes[idx_node_idx];
                 if (inode.kind == .int_literal and inode.int_val >= -(1 << 30) and inode.int_val <= (1 << 30)) return;
             }
-            // Prevent (idx << 3) 64-bit integer wraparound on pointer indexing
-            const bias_v = self.allocVreg();
-            self.emit(.{ .op = .const_int, .dest = bias_v, .imm = @as(i64, 1) << 59 });
-            const lim_v = self.allocVreg();
-            self.emit(.{ .op = .const_int, .dest = lim_v, .imm = @as(i64, 1) << 60 });
-            const sum_v = self.allocVreg();
-            self.emit(.{ .op = .add, .dest = sum_v, .src1 = idx_v, .src2 = bias_v });
-            const ok_v = self.allocVreg();
-            self.emit(.{ .op = .ucmp_lt, .dest = ok_v, .src1 = sum_v, .src2 = lim_v });
-            const ok_blk = self.newBlock();
-            const trap_blk = self.newBlock();
-            self.emit(.{ .op = .cond_jump, .src1 = ok_v, .target_block = ok_blk, .alt_block = trap_blk });
-            self.cur_block_idx = trap_blk;
-            self.emit(.{ .op = .unreachable_trap });
-            self.cur_block_idx = ok_blk;
+            // The index-magnitude guard. It no longer branches here: the guard
+            // is recorded on the index vreg and emitted inline at the point of
+            // use (see `emitPtrIndexGuard`), because a `cond_jump ? body :
+            // trap` splits the loop body into one basic block per array access
+            // and every live SSA value then has to be stored across the split.
+            //
+            // Soundness is unchanged: the byte offset the caller forms is
+            // `idx << shift`, and the check still traps when the shifted index
+            // leaves the addressable range, exactly as before.
+            if (idx_node_idx != 0 and idx_node_idx < self.ast.count) {
+                const eshift = self.elemByteShift(si.node_types[idx_node_idx]) orelse 0;
+                if (idx_v < self.idx_guard_shift.len) self.idx_guard_shift[idx_v] = @intCast(eshift + 1);
+            }
             return;
         }
         const fa_len: u32 = bt.fixed_array.len;
@@ -949,16 +1032,10 @@ pub const IRGen = struct {
                 return; // Proven in-bounds at compile time
             }
         }
-        const len_v = self.allocVreg();
-        self.emit(.{ .op = .const_int, .dest = len_v, .imm = @intCast(fa_len) });
-        const ok_v = self.allocVreg();
-        self.emit(.{ .op = .ucmp_lt, .dest = ok_v, .src1 = idx_v, .src2 = len_v });
-        const ok_blk = self.newBlock();
-        const trap_blk = self.newBlock();
-        self.emit(.{ .op = .cond_jump, .src1 = ok_v, .target_block = ok_blk, .alt_block = trap_blk });
-        self.cur_block_idx = trap_blk;
-        self.emit(.{ .op = .unreachable_trap });
-        self.cur_block_idx = ok_blk;
+        // A fixed array carries its length, so the check is exact and needs no
+        // branch either: emitted inline at the access (see `emitPtrIndexGuard`).
+        if (idx_v < self.idx_guard_len.len) self.idx_guard_len[idx_v] = @intCast(fa_len + 1);
+        return;
     }
 
     fn genAssign(self: *IRGen, idx: u32) void {
@@ -1028,6 +1105,7 @@ pub const IRGen = struct {
                     self.emit(.{ .op = .call_map_set, .dest = 0, .args = sargs, .arg_count = 3 });
                 } else if (self.isContiguousIndexed(lhs_idx)) {
                     self.emitFixedArrayBoundsCheck(lhs_idx, idx_v);
+                    self.emitPtrIndexGuard(idx_v, 1);
                     const is_byte = self.isByteIndexed(lhs_idx);
                     const elem_ptr = if (is_byte) blk: {
                         const ep = self.allocVreg();
@@ -2572,6 +2650,7 @@ pub const IRGen = struct {
                 }
                 if (self.isContiguousIndexed(idx)) {
                     self.emitFixedArrayBoundsCheck(idx, idx_v);
+                    self.emitPtrIndexGuard(idx_v, 1);
                     const is_byte = self.isByteIndexed(idx);
                     if (is_byte) {
                         const ep = self.allocVreg();
@@ -3473,6 +3552,30 @@ pub const IRGen = struct {
                 .call_random_bytes
             else if (eql(name, "@secure_zero"))
                 .call_secure_zero
+            else if (eql(name, "@f64_to_bits"))
+                .f64_to_bits
+            else if (eql(name, "@f64_from_bits"))
+                .f64_from_bits
+            else if (eql(name, "@register_region"))
+                .register_region
+            else if (eql(name, "@unregister_region"))
+                .unregister_region
+            else if (eql(name, "@gemm_f64"))
+                .gemm_f64
+            else if (eql(name, "@ce_head_f64"))
+                .ce_head_f64
+            else if (eql(name, "@swiglu_fwd_f64"))
+                .swiglu_fwd_f64
+            else if (eql(name, "@swiglu_bwd_f64"))
+                .swiglu_bwd_f64
+            else if (eql(name, "@dwconv1d_fwd_f64"))
+                .dwconv1d_fwd_f64
+            else if (eql(name, "@dwconv1d_bwd_f64"))
+                .dwconv1d_bwd_f64
+            else if (eql(name, "@win_attn_fwd_f64"))
+                .win_attn_fwd_f64
+            else if (eql(name, "@win_attn_bwd_f64"))
+                .win_attn_bwd_f64
             else if (eql(name, "@const_time_eq"))
                 .call_const_time_eq
             else if (eql(name, "@checked_add"))

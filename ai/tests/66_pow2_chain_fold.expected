@@ -1,0 +1,13 @@
+mul_chain_256_8=12582912
+mul_flat_256_8=12582912
+mul_chain_2048=12582912
+mul_chain_7_8=344064
+mul_chain_3_8=147456
+mul_call_256_8=12582912
+mul_chain_8_256=12582912
+mismatches=0
+div_chain=12288
+mod_chain=0
+mismatches_after_div=0
+runtime_mismatches=0
+pow2_chain=ok

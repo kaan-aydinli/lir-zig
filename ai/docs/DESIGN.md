@@ -191,12 +191,12 @@ SEL'in tamamı `i64` aritmetiği ve `@malloc`/`@read_u64`/`@write_u64`. Hiçbir
 SIMD/GPU/thread varsayımı yok. Bu yüzden:
 
 - `--backend=native` (x86-64, aarch64, riscv64)
-- `--backend=vm`
-- `--backend=c` (C11'e çevrilir)
-- `--backend=wasm`
 
-dördünde de aynı sonucu verir. Bunu `ai/tests/` her backend için çalıştırıp
-doğrular.
+AI yığını **yalnızca** bu yolu kullanır: kaynak `.lir`, hedef doğrudan makine
+kodu. `--backend=vm`, `--backend=c` ve `--backend=wasm` derleyicide duruyor -
+dilin taşınabilirlik yüzeyi - ama framework'ün ne ölçüm ne kabul yoludur, ve
+`ai/run_tests.py` varsayılan olarak yalnızca `native` koşar
+(`LIR_TEST_BACKENDS` ile bir kereliğine geri açılabilir).
 
 ---
 
@@ -214,13 +214,19 @@ doğrular.
 | search (1M gönderi, 1 sorgu) | 11.9 ms | |
 | Q32.32 matmul 96³ | 17.3 ms | |
 
-### C ikizi karşılaştırması
+### C ikizi karşılaştırması (kaldırıldı)
 
-**Geçmiş ölçüm (hatalı).** Bu bölümdeki eski tablo `ai/bench/c_twin.c`
-kullanıyordu. O ikiz **yalnızca `forward()`** yapıyor, `learn()` hiç yok; LIR
-tarafı ise 5000 adımda `learn`'i de çalıştırıyordu. Yani tablodaki **20.6x**
-elmayla-armut karşılaştırmasıydı. Aşağıdaki *düzeltilmiş* bölüm aynı işi yapan
-`ai/bench/c_twin_train.c` ikizini kullanıyor; doğru rakam **9.6x**.
+Bu bölümün dayandığı C ikizleri (`ai/bench/c_twin.c`, `c_twin_train.c`)
+depodan kaldırıldı: framework artık yalnızca LIR/native üzerinden çalışıyor ve
+içinde karşılaştırılacak ikinci bir uygulama tutmuyor. Aşağıdaki paragraflar
+tarihsel kayıt olarak kalıyor; verdikleri ders (sınır kontrollerinin erişim
+başına maliyeti ve bunun hoisting + inlining ile kaldırılması) hâlâ geçerli ve
+native backend'in bugünkü tasarımını açıklıyor.
+
+**Geçmiş ölçüm (hatalı).** Eski tablo `ai/bench/c_twin.c` kullanıyordu. O ikiz
+**yalnızca `forward()`** yapıyor, `learn()` hiç yok; LIR tarafı ise 5000 adımda
+`learn`'i de çalıştırıyordu. Yani tablodaki **20.6x** elmayla-armut
+karşılaştırmasıydı; aynı işi yapan ikizle doğru rakam **9.6x** idi.
 
 Yine de eski tablodaki 1.4 ns/kenar → 30.0 ns/kenar farkının **kaynağı**
 doğru teşhis edilmişti: her `@read_u64`/`@write_u64` çağrısında ~22 komutluk
@@ -298,11 +304,12 @@ Bunlar için blok sayısı tavanı kaldırıldı (phi/alloca/addr_of hâlâ elen
 | `b_fixed_ops` | 6.1 | 4.6 | 1.31x |
 | **19 iş yükü toplamı** | **1903.6** | **1438.8** | **1.32x** |
 
-`b_train` / C ikizi: **227.5 / 23.7 = 9.6x** (`ai/bench/c_twin_train.c`, aynı 3
-katman, aynı 5000 adım, aynı `forward` **ve aynı `learn`**).
+`b_train` / C ikizi: **227.5 / 23.7 = 9.6x** idi (`c_twin_train.c`, aynı 3
+katman, aynı 5000 adım, aynı `forward` **ve aynı `learn`**). Bu ikiz artık
+depoda değil — framework LIR-only; rakam yalnızca tarihsel kayıt.
 
 > **Düzeltme.** Bu belgede daha önce yazan **20.6x** yanlış bir
-> karşılaştırmaydı: `ai/bench/c_twin.c` yalnızca `forward()` yapıyor, `learn()`
+> karşılaştırmaydı: `c_twin.c` yalnızca `forward()` yapıyor, `learn()`
 > hiç yok — LIR tarafı ise 5000 adım boyunca `learn`'i de çalıştırıyordu. Aynı
 > işi yapan C ikizi (`c_twin_train.c`) 23.7 ms'de bitiyor, yani gerçek oran
 > o zaman da ~9x'ti. Ölçüm hatası düzeltildi, rakam yukarıda.

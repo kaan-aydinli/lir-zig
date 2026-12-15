@@ -1,0 +1,180 @@
+// METRON-v4 Layer 5: the composite objective.
+//
+//   L_total = L_CE
+//           + alpha_GN * [ 1 - cos(sg(H_macro_last[k]), g_phi(H_macro_mid[k-1]))
+//                          + L_OSCR ]
+//           + beta_medusa * L_medusa
+//
+// Three pieces need care:
+//
+//   * The cross-scale term compares the *last* macro's deep vector with a
+//     prediction of it from the *previous* macro's middle vector. The target is
+//     stop-gradient, so the objective can only move the predictor (`g_phi`),
+//     never the target it is chasing - that is what keeps a joint-embedding
+//     loss from collapsing to a constant.
+//   * L_OSCR keeps the local representation covariance from either collapsing
+//     (diagonal below 1) or becoming redundant (off-diagonal energy). Its
+//     gradient is analytic and cheap because Sigma is local: each rank keeps
+//     its own EMA, and no AllGather is needed to form it.
+//   * alpha_GN is not a constant. It is chosen so the cross-scale gradient
+//     never exceeds 15% of the cross-entropy gradient, which is what keeps a
+//     predictive loss from dominating the token loss early in training.
+
+import "metron_v4_math.lir"
+
+const MT5_LAMBDA_COV: f64 = 0.04
+const MT5_GN_RATIO: f64 = 0.15
+const MT5_EMA: f64 = 0.9
+const MT5_BETA_MEDUSA: f64 = 0.05
+
+// ── Cosine alignment with a stop-gradient target ──────────────────────────
+fn mt5_dot(a: *f64, b: *f64, n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n { s = s + a[i] * b[i] i = i + 1 }
+    return s
+}
+
+fn mt5_norm(a: *f64, n: i64) -> f64 {
+    return @sqrt(mt5_dot(a, a, n))
+}
+
+/// 1 - cos(pred, target) and its gradient w.r.t. `pred` (the target carries no
+/// gradient by construction). Returns the loss; `gpred` is overwritten.
+fn mt5_cos_loss(pred: *f64, target: *f64, gpred: *f64, n: i64) -> f64 {
+    let np = mt5_norm(pred, n)
+    let nt = mt5_norm(target, n)
+    if np < 0.000000001 or nt < 0.000000001 {
+        var i0: i64 = 0
+        while i0 < n { gpred[i0] = 0.0 i0 = i0 + 1 }
+        return 1.0
+    }
+    let c = mt5_dot(pred, target, n) / (np * nt)
+    // d/d pred [ -cos ] = -(target/(np nt) - c * pred/np^2)
+    var i: i64 = 0
+    while i < n {
+        gpred[i] = 0.0 - (target[i] / (np * nt) - c * pred[i] / (np * np))
+        i = i + 1
+    }
+    return 1.0 - c
+}
+
+// ── OSCR: variance/covariance regularisation on a local Sigma ─────────────
+/// Local Sigma for one rank: the EMA of the outer product of the rank's rows.
+/// It lives beside the rank and is updated without any cross-rank exchange, so
+/// no AllGather appears anywhere in the objective.
+struct Mt5Oscr {
+    sigma: *f64 // d * d
+    d: i64
+}
+
+fn mt5_oscr_new(d: i64) -> Mt5Oscr {
+    let s = @malloc(d * d * 8) as *f64
+    var i: i64 = 0
+    while i < d * d { s[i] = 0.0 i = i + 1 }
+    return Mt5Oscr { sigma: s, d: d }
+}
+
+fn mt5_oscr_free(o: Mt5Oscr) {
+    @free(o.sigma as *u8)
+}
+
+fn mt5_oscr_update(mut o: Mt5Oscr, x: *f64, rows: i64) {
+    let d = o.d
+    var r: i64 = 0
+    // decay first, then add the batch's outer product: an EMA that keeps the
+    // diagonal near the per-dimension variance of the representation
+    while r < d * d { o.sigma[r] = o.sigma[r] * MT5_EMA r = r + 1 }
+    r = 0
+    while r < rows {
+        let a = (1.0 - MT5_EMA) / (rows as f64)
+        var i: i64 = 0
+        while i < d {
+            let xi = x[r * d + i]
+            var j: i64 = 0
+            while j < d {
+                o.sigma[i * d + j] = o.sigma[i * d + j] + a * xi * x[r * d + j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+/// L_OSCR = mean_j max(0, 1 - Sigma_jj) + (lambda_cov / (d(d-1))) sum_{i!=j} Sigma_ij^2
+/// `gsigma` receives the derivative w.r.t. Sigma, so the caller can push it
+/// into the representation without re-deriving anything.
+fn mt5_oscr_loss(o: Mt5Oscr, gsigma: *f64) -> f64 {
+    let d = o.d
+    var hint: f64 = 0.0
+    var cov: f64 = 0.0
+    var i: i64 = 0
+    while i < d {
+        let v = 1.0 - o.sigma[i * d + i]
+        if v > 0.0 { hint = hint + v }
+        var j: i64 = 0
+        while j < d {
+            if i != j {
+                let s = o.sigma[i * d + j]
+                cov = cov + s * s
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let dd = d * (d - 1)
+    let cov_term = if dd > 0 { MT5_LAMBDA_COV / (dd as f64) * cov } else { 0.0 }
+    // derivative
+    i = 0
+    while i < d * d { gsigma[i] = 0.0 i = i + 1 }
+    i = 0
+    while i < d {
+        if o.sigma[i * d + i] < 1.0 { gsigma[i * d + i] = 0.0 - 1.0 / (d as f64) }
+        var j: i64 = 0
+        while j < d {
+            if i != j { gsigma[i * d + j] = 2.0 * MT5_LAMBDA_COV / (dd as f64) * o.sigma[i * d + j] }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return hint / (d as f64) + cov_term
+}
+
+// ── alpha_GN: a gradient budget, not a hyper-parameter ────────────────────
+/// Scale the cross-scale gradient down until its norm is at most
+/// MT5_GN_RATIO * ||grad L_CE||. Returns the alpha that was applied, which the
+/// caller reports in the training log: if alpha ever sticks at a very small
+/// value, the predictive branch is fighting the token loss and that is visible
+/// rather than silent.
+fn mt5_gn_alpha(g_pred: *f64, n_pred: i64, g_ce: *f64, n_ce: i64) -> f64 {
+    let np = mt5_norm(g_pred, n_pred)
+    let nc = mt5_norm(g_ce, n_ce)
+    if np < 0.0000000000001 { return 1.0 }
+    let budget = MT5_GN_RATIO * nc
+    if np <= budget { return 1.0 }
+    return budget / np
+}
+
+// ── The composition itself ────────────────────────────────────────────────
+struct Mt5Parts {
+    ce: f64
+    gn: f64
+    oscr: f64
+    medusa: f64
+    alpha: f64
+}
+
+fn mt5_total(parts: Mt5Parts) -> f64 {
+    return parts.ce + parts.alpha * parts.gn + MT5_BETA_MEDUSA * parts.medusa
+}
+
+/// Median-of-three helper for the report: the tests compare a full L_total
+/// across backends, so the composition must be a pure function of its parts.
+fn mt5_report(parts: Mt5Parts, fixed: *f64) {
+    fixed[0] = parts.ce
+    fixed[1] = parts.alpha * parts.gn
+    fixed[2] = MT5_BETA_MEDUSA * parts.medusa
+    fixed[3] = parts.alpha
+    fixed[4] = mt5_total(parts)
+}

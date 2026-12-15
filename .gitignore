@@ -21,6 +21,7 @@ bin/
 *.ilk
 *.bin
 !ai/noema_v3/**/*.bin
+!src/bootstrap/*.bin
 !ai/noema_v3/**/*.npg3
 !ai/noema_v3/**/*.nv3g
 
@@ -72,6 +73,7 @@ ai/noema-training/user_pretrain_*.nps
 
 # Ad-hoc LIR reproduction probes used during debugging; not part of the build or tests.
 /tmp_dbg/
+.scratch/
 
 # Local scratch build artifacts and training run outputs
 /scratch/

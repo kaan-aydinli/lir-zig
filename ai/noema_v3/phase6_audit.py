@@ -107,7 +107,7 @@ def main() -> int:
 
     # 3) Differential execution across native, vm, and c
     exp = (ROOT / "ai" / "tests" / "noema_v3_09_grounding_and_promotion.expected").read_text(encoding="utf-8")
-    for backend in ("native", "vm", "c"):
+    for backend in ("native",):
         r = subprocess.run(
             [str(LIR_BIN), "run", f"--backend={backend}", "ai/tests/noema_v3_09_grounding_and_promotion.lir"],
             cwd=ROOT,

@@ -1,0 +1,14 @@
+scan_mismatches=0
+
+split_vs_whole_mismatches=0
+
+canonical_reduce_mismatches=0
+/256
+
+infer_leaves_priors_frozen=1
+
+train_deterministic=1
+
+horizon_seq_mismatches=0
+
+bitexact=ok

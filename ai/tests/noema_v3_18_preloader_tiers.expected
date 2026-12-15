@@ -1,0 +1,9 @@
+PRELOADER_TIERS_BEGIN
+  OK tier=RAM_MMAP bytes=verified
+  OK tier=IO_URING_DIRECT bytes=verified
+  OK tier=PREAD_RING bytes=verified
+  OK selector>budget -> tier=1
+  OK selector<=budget -> tier=RAM_MMAP
+  OK unreadable path rejected err=3
+  OK prefetch_slab lines=3072
+PRELOADER_TIERS_OK=1

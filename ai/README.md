@@ -71,11 +71,18 @@ döngülerin dışına taşıyor (hoisting) ve Q32.32 yardımcılarını (`mul`,
 `sat_add`, `fabs`) gerçekten gövdeye alıyor (leaf-closure inlining).
 Ayrıntı ve ölçümler: `docs/DESIGN.md` §5.5.
 
-**C karşılaştırması — düzeltilmiş.** Eski tabloda **20.6x** yazıyordu; o
-karşılaştırma hatalıydı, çünkü C ikizi (`bench/c_twin.c`) yalnızca `forward`
-yapıyor, `learn` hiç yok, LIR tarafı ise ikisini birden çalıştırıyordu. Aynı
-işi yapan `bench/c_twin_train.c` ile ölçülen gerçek oran **9.6x**'tir
-(227.5 ms / 23.7 ms). Kalan farkın dağılımı DESIGN.md §5.5'te ölçülmüştür.
+**Yalnızca LIR/native.** AI yığını artık tek bir yol üzerinden çalışıyor:
+`.lir` kaynağı, `--backend=native` ile doğrudan x86-64'e derleniyor. Test
+paketi (`ai/run_tests.py`) varsayılan olarak yalnızca `native` backend'ini
+koşar; C, VM ve WASM backend'leri derleyicide duruyor (onlar dilin parçası)
+ama framework'ün ölçüm veya kabul yolu değiller. Eski C ikizleri
+(`bench/c_twin.c`, `bench/c_twin_train.c`) bu yüzden kaldırıldı: framework
+içinde karşılaştırılacak ikinci bir uygulama yok.
+
+Metron-v4 pretrain ölçümü (`bench/metron_v4_pretrain_throughput.lir`,
+T=2048): **12 956 ms/adım** (12 956–13 243 aralığı, 3 koşu),
+`bpb_last` 127.278219. Ayrıntı, guard maliyetinin ölçümü ve bu turda
+ölçülüp geri alınan altı deneme: `src/metron_v4/README.md`.
 
 **Rust ölçümü yoktur**; bu ortamda Rust çalıştırılamıyor. Karşılaştırma
 yalnızca C ile ve öyle etiketlenerek yapılmıştır.

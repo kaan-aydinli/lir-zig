@@ -225,6 +225,15 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // only ever looks at accesses that kept their per-access check: an access
     // hoisting already proved is `unchecked_access` and establishes no anchor.
     // See the REDUNDANT ACCESS CHECKS section below.
+    // Then fold runs of adjacent checks into one span check, which is what lets
+    // a four-column loop - four independent accumulator chains - pay one address
+    // check per four columns instead of four. See SPAN COALESCING.
+    if (level == .O2) {
+        var fi_c: u32 = 0;
+        while (fi_c < module.fn_count) : (fi_c += 1) {
+            _ = spanCoalesce(&module.fns[fi_c]);
+        }
+    }
     if (level == .O2) _ = dedupAccessChecks(module);
 
     // A struct literal allocates a block that nothing in the language frees, so
@@ -1300,6 +1309,47 @@ fn isSimpleSpeculativeOp(op: IROp) bool {
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr, .neg, .copy, .const_int => true,
         else => false,
     };
+}
+
+/// Is `v` defined exactly once in this function, by a `const_int`? Returns the
+/// constant through `out`.
+///
+/// Used by if-conversion to admit a shift only when its count is a compile-time
+/// constant in range: the native backend lowers a non-constant shift as
+/// `cmp count, 64` + `ud2` + `shl`, so speculatively executing one turns a
+/// guarded `else` arm into a SIGILL. An out-of-range *constant* is equally
+/// fatal, so the value has to be checked too, not just the shape.
+fn constOfVreg(f: *IRFn, v: u16, out: *i64) bool {
+    if (v == 0) return false;
+    var found = false;
+    for (f.blocks[0..f.block_count]) |*b| {
+        for (b.insts[0..b.inst_count]) |*inst| {
+            if (inst.dest != v) continue;
+            if (inst.op != .const_int or found) return false;
+            out.* = inst.imm;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/// Can this instruction be executed on a path where it was not executed
+/// before, without changing behaviour or trapping?
+///
+/// This is the gate for every speculative transformation in this file. `add`,
+/// `sub`, `mul`, `and`, `or`, `xor`, `neg` and `copy` are total on i64. Shifts
+/// are **not**: the backend traps on a count outside `[0, 64)`, so a shift is
+/// admitted only when its count is a constant that is already in range.
+fn isSimpleSpeculatableInst(f: *IRFn, inst: *const IRInst) bool {
+    if (!isSimpleSpeculativeOp(inst.op)) return false;
+    switch (inst.op) {
+        .shl, .shr, .ushr => {
+            var c: i64 = 0;
+            if (!constOfVreg(f, inst.src2, &c)) return false;
+            return c >= 0 and c < 64;
+        },
+        else => return true,
+    }
 }
 
 fn isCmpOp(op: IROp) bool {
@@ -2406,14 +2456,14 @@ fn ifConversion(f: *IRFn) bool {
 
         var safe = true;
         for (0..b_then.inst_count - 1) |ii| {
-            if (!isSimpleSpeculativeOp(b_then.insts[ii].op)) {
+            if (!isSimpleSpeculatableInst(f, &b_then.insts[ii])) {
                 safe = false;
                 break;
             }
         }
         if (!safe) continue;
         for (0..b_else.inst_count - 1) |ii| {
-            if (!isSimpleSpeculativeOp(b_else.insts[ii].op)) {
+            if (!isSimpleSpeculatableInst(f, &b_else.insts[ii])) {
                 safe = false;
                 break;
             }
@@ -3811,7 +3861,14 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                     }
 
                     if (s2_k) {
-                        const bv = const_val[inst.src2];
+                        // Read through a mutable binding: the strength-reduction
+                        // rewrites below replace inst.src2 with a *shift amount*
+                        // (mul by 2^k -> shl k, umod 2^k-1 -> bit_and), and the
+                        // reassociation further down re-reads the constant. A
+                        // stale `bv` made `(n*256)*8` fold to `n << 8` instead of
+                        // `n << 11`, i.e. a silent wrong answer for any product
+                        // whose last factor is a power of two.
+                        var bv = const_val[inst.src2];
                         // Boolean round-trip elimination. IRGen materialises a
                         // short-circuited `and`/`or` operand as a 0/1 value and then
                         // re-tests it: `v = cmp_* a, b; w = cmp_ne v, 0`. A compare
@@ -3887,6 +3944,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                                     inst = &b.insts[ii];
                                     inst.op = .shl;
                                     inst.src2 = sv;
+                                    bv = shift_amt;
                                     changed = true;
                                 }
                             }
@@ -3898,6 +3956,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                                 inst = &b.insts[ii];
                                 inst.op = .bit_and;
                                 inst.src2 = mv;
+                                bv = mask;
                                 changed = true;
                             }
                         }
@@ -3908,6 +3967,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                                     inst = &b.insts[ii];
                                     inst.op = .ushr;
                                     inst.src2 = sv;
+                                    bv = shift_amt;
                                     changed = true;
                                 }
                             }
@@ -6344,6 +6404,14 @@ fn accessCheckKind(op: IROp) ?AccessCheckKind {
         .call_write_byte => .{ .size = 1, .is_store = true },
         .call_read_u32 => .{ .size = 4, .is_store = false },
         .call_write_u32 => .{ .size = 4, .is_store = true },
+        .call_read_u64 => .{ .size = 8, .is_store = false },
+        .call_write_u64 => .{ .size = 8, .is_store = true },
+        // The inline index guard: `check_ptr addr, width`. Treating it as an
+        // access lets the dedup pass see it, but it is a *bigger* claim than a
+        // single load - it says `width` bytes are in one chunk - so it only ever
+        // covers accesses no wider than itself (`checkSizeImplies` already
+        // refuses a 1-byte check covering anything).
+        .check_ptr => .{ .size = 8, .is_store = false },
         .call_read_u64, .deref_load => .{ .size = 8, .is_store = false },
         .call_write_u64, .deref_store => .{ .size = 8, .is_store = true },
         else => null,
@@ -6599,6 +6667,432 @@ fn dedupAccessChecksFn(f: *IRFn) bool {
     return changed;
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// SPAN COALESCING - one check for a run of adjacent accesses
+// ════════════════════════════════════════════════════════════════════════════
+// A loop written for independent accumulator chains - `a0 += x * w[o]`,
+// `a1 += x * w[o + 1]`, ... - touches `w[o]`, `w[o+1]`, `w[o+2]`, `w[o+3]` in
+// one iteration. In C that is free: the compiler sees scalar loads from one
+// object and hoists a single bounds argument. Here every `*p` carries its own
+// inline verifier (`lir_chk_ptr_n`), so the four columns pay four probes plus
+// four address computations, and four columns measured *slower* than two while
+// the same code in C gained 3.2x. This pass buys the C behaviour back: a run of
+// accesses that is contiguous in memory is verified once, on the lowest
+// address, and the members become `unchecked_access`.
+//
+//     guard w+o, 32            <- inserted at the first access
+//     x0 = *w+o                <- unchecked now
+//     x1 = *(w+o+8)            <- unchecked now
+//     x2 = *(w+o+16)
+//     x3 = *(w+o+24)
+//
+// Sound: `check_ptr p, n` accepts exactly the addresses whose `n` bytes lie
+// inside one live chunk. If `[p, p+n)` is inside the chunk, so is every
+// sub-range a member addresses - that is what the span length is for.
+//
+// Recognised shape, all inside one basic block:
+//
+//     addr_k = add(ptr, (sym + k*1) * scale)      same ptr, same sym, same scale
+//
+// i.e. `w[f * D + d + k]` with `f * D + d` the loop-invariant part. The rewrite
+// is structural: it matches "the offset grew by exactly one element" and never
+// reasons about what `sym` means. Members must be adjacent in instruction order
+// with only transparent ops between them, and no call may sit inside the run
+// (a free could invalidate the span).
+fn spanAccessWidth(inst: *const IRInst) ?u64 {
+    return switch (inst.op) {
+        .deref_load, .load_mem, .deref_store, .store_mem => 8,
+        else => null,
+    };
+}
+
+const SpanParts = struct {
+    ptr: u16, // base vreg, `0` never matches
+    sym: u16, // the varying part of the index, before `k`
+    scale: u64, // bytes per index unit
+    off: i64, // constant index offset, in index units
+};
+
+/// The definition of `v` that reaches instruction index `at`.
+///
+/// Not "the first def". A loop-carried variable is re-defined at the end of the
+/// body (`v161 = copy v100`), so a use earlier in the same block is reached by
+/// the *other* def - the phi copy in the header block, or an earlier one. Taking
+/// the first match made `w[f * D + d + 1]` and `w[f * D + d]` look unrelated,
+/// which is exactly the case this pass exists for. When no def precedes `at` the
+/// vreg is external to the block and is handled as an opaque term.
+fn spanDefBefore(b: *const IRBlock, v: u16, at: usize) ?*const IRInst {
+    if (v == 0) return null;
+    var i: usize = @min(at, b.inst_count);
+    while (i > 0) {
+        i -= 1;
+        if (b.insts[i].dest == v) return &b.insts[i];
+    }
+    return null;
+}
+
+fn spanDefIn(b: *const IRBlock, v: u16) ?*const IRInst {
+    if (v == 0) return null;
+    for (b.insts[0..b.inst_count]) |*inst| {
+        if (inst.dest == v) return inst;
+    }
+    return null;
+}
+
+/// Constants of one function: a value is a constant when exactly one
+/// instruction in the whole function defines it and that instruction is
+/// `const_int`.
+///
+/// The block-local lookup used for addresses is wrong for constants: loop
+/// lowering hoists `8`, `D`, `1` and friends into the entry block, so
+/// `shl v161, v3` inside the body refers to a `const_int` far away. Without this
+/// map every shifted address failed to flatten and the pass found nothing.
+const SpanConsts = struct {
+    known: [4096]bool = .{false} ** 4096,
+    val: [4096]i64 = .{0} ** 4096,
+    multi: [4096]bool = .{false} ** 4096,
+};
+
+fn spanBuildConsts(f: *IRFn, c: *SpanConsts) void {
+    for (f.blocks[0..f.block_count]) |*b| {
+        for (b.insts[0..b.inst_count]) |*inst| {
+            const d = inst.dest;
+            if (d == 0 or d >= c.known.len) continue;
+            if (c.known[d] or c.multi[d]) {
+                c.known[d] = false;
+                c.multi[d] = true;
+                continue;
+            }
+            if (inst.op != .const_int) continue;
+            c.known[d] = true;
+            c.val[d] = inst.imm;
+        }
+    }
+}
+
+fn spanConstOfAt(c: *const SpanConsts, v: u16, out: *i64) bool {
+    if (v == 0 or v >= c.known.len or !c.known[v]) return false;
+    out.* = c.val[v];
+    return true;
+}
+
+fn spanConstOf(b: *const IRBlock, v: u16, out: *i64) bool {
+    const d = spanDefIn(b, v) orelse return false;
+    if (d.op != .const_int) return false;
+    out.* = d.imm;
+    return true;
+}
+
+/// Parse `(sym + off) * scale` (a `shl` of an `add` by a constant) starting at
+/// `v`. `off` may be absent; `scale` may be absent (1 byte per unit).
+fn spanIndexExpr(b: *const IRBlock, v: u16, out_scale: *u64, out_sym: *u16, out_off: *i64) bool {
+    if (v == 0) return false;
+    var scale: u64 = 1;
+    var e: u16 = v;
+    if (spanDefIn(b, e)) |sd| {
+        if (sd.op == .shl) {
+            var sh: i64 = 0;
+            if (!spanConstOf(b, sd.src2, &sh)) return false;
+            if (sh < 0 or sh > 12) return false;
+            scale = @as(u64, 1) << @intCast(sh);
+            e = sd.src1;
+            if (e == 0) return false;
+        }
+    }
+    // Requiring the `add`/`shl` shape is what keeps this from matching a bare
+    // pointer: `add(garbage, ptr)` would otherwise look like an index.
+    var have_shape = (scale != 1);
+    var sym: u16 = e;
+    var off: i64 = 0;
+    if (spanDefIn(b, e)) |ed| {
+        if (ed.op == .add) {
+            have_shape = true;
+            if (spanConstOf(b, ed.src2, &off)) {
+                sym = ed.src1;
+            } else if (spanConstOf(b, ed.src1, &off)) {
+                sym = ed.src2;
+            } else {
+                sym = 0;
+            }
+        }
+    }
+    if (!have_shape or sym == 0) return false;
+    out_scale.* = scale;
+    out_sym.* = sym;
+    out_off.* = off;
+    return true;
+}
+
+/// A normalised address: `k + sum(cs[i] * vs[i])`, in BYTES.
+///
+/// Lowering folds `w[f * D + d + k]` differently for every `k` - one access
+/// gets `w + (f*D + d)*8`, the next `w + ((f*D + d) + 1)*8`, the next
+/// `w + ((f*D) + (d + 2))*8` - so a structural match on the address tree finds
+/// nothing even though the four addresses are 8 bytes apart. Flattening the
+/// whole address to a linear form over vregs makes the comparison trivial: two
+/// accesses are adjacent exactly when their forms differ by a constant.
+const LinForm = struct {
+    k: i64 = 0,
+    n: u8 = 0,
+    vs: [8]u16 = .{0} ** 8,
+    cs: [8]i64 = .{0} ** 8,
+};
+
+fn spanFormAdd(dst: *LinForm, src: *const LinForm, mul: i64) bool {
+    var r = @addWithOverflow(dst.k, src.k *% mul);
+    if (r[1] != 0) return false;
+    dst.k = r[0];
+    for (src.vs[0..src.n], src.cs[0..src.n]) |v, c| {
+        var found = false;
+        var i: u8 = 0;
+        while (i < dst.n) : (i += 1) {
+            if (dst.vs[i] != v) continue;
+            r = @addWithOverflow(dst.cs[i], c *% mul);
+            if (r[1] != 0) return false;
+            dst.cs[i] = r[0];
+            found = true;
+            break;
+        }
+        if (found) continue;
+        if (dst.n >= dst.vs.len) return false;
+        dst.vs[dst.n] = v;
+        dst.cs[dst.n] = c *% mul;
+        dst.n += 1;
+    }
+    return true;
+}
+
+/// Flatten `v` into `dst` scaled by `mul`. Bounded depth so a long chain of
+/// adds cannot turn one access into quadratic work.
+fn spanFormOfAt(b: *const IRBlock, cs: *const SpanConsts, v: u16, at: usize, dst: *LinForm, mul: i64, depth: u8) bool {
+    if (v == 0 or depth > 8) {
+        if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPANX")) std.debug.print("F v={d} d={d}\n", .{ v, depth });
+        return false;
+    }
+    const d = spanDefBefore(b, v, at) orelse {
+        // A constant hoisted into the entry block: fold it, otherwise `+ 0`
+        // offsets make two otherwise identical addresses look unrelated.
+        var kv: i64 = 0;
+        if (spanConstOfAt(cs, v, &kv)) {
+            const r = @addWithOverflow(dst.k, kv *% mul);
+            if (r[1] != 0) return false;
+            dst.k = r[0];
+            return true;
+        }
+        var one = LinForm{};
+        one.vs[0] = v;
+        one.cs[0] = 1;
+        one.n = 1;
+        return spanFormAdd(dst, &one, mul);
+    };
+    switch (d.op) {
+        .const_int => {
+            const r = @addWithOverflow(dst.k, d.imm *% mul);
+            if (r[1] != 0) return false;
+            dst.k = r[0];
+            return true;
+        },
+        .add => return spanFormOfAt(b, cs, d.src1, at, dst, mul, depth + 1) and
+            spanFormOfAt(b, cs, d.src2, at, dst, mul, depth + 1),
+        .sub => return spanFormOfAt(b, cs, d.src1, at, dst, mul, depth + 1) and
+            spanFormOfAt(b, cs, d.src2, at, dst, -%mul, depth + 1),
+        .shl => {
+            var sh: i64 = 0;
+            if (!spanConstOfAt(cs, d.src2, &sh)) return false;
+            if (sh < 0 or sh > 12) return false;
+            const m = mul *% (@as(i64, 1) << @intCast(sh));
+            return spanFormOfAt(b, cs, d.src1, at, dst, m, depth + 1);
+        },
+        .mul => {
+            var c: i64 = 0;
+            const other: u16 = if (spanConstOfAt(cs, d.src2, &c)) d.src1 else if (spanConstOfAt(cs, d.src1, &c)) d.src2 else return false;
+            if (c < 0 or c > 1 << 20) {
+                if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPANZ")) std.debug.print("MULC c={d}\n", .{c});
+                return false;
+            }
+            return spanFormOfAt(b, cs, other, at, dst, mul *% c, depth + 1);
+        },
+        else => {
+            var kv: i64 = 0;
+            if (spanConstOfAt(cs, v, &kv)) {
+                const r = @addWithOverflow(dst.k, kv *% mul);
+                if (r[1] != 0) return false;
+                dst.k = r[0];
+                return true;
+            }
+            // An opaque vreg: an unknown factor on the base pointer or an index.
+            // Handled as a term; two accesses match only if both carry it with
+            // the same coefficient.
+            var one = LinForm{};
+            one.vs[0] = v;
+            one.cs[0] = 1;
+            one.n = 1;
+            return spanFormAdd(dst, &one, mul);
+        },
+    }
+}
+
+fn spanFormsAdjacent(a: *const LinForm, b: *const LinForm, step: i64) bool {
+    // Terms with a zero coefficient carry no information and would make two
+    // identical addresses look different; compare the non-zero ones only.
+    var an: u8 = 0;
+    for (a.cs[0..a.n]) |c| {
+        if (c != 0) an += 1;
+    }
+    var bn: u8 = 0;
+    for (b.cs[0..b.n]) |c| {
+        if (c != 0) bn += 1;
+    }
+    if (an != bn) return false;
+    if (an == 0) {
+        const d0 = @subWithOverflow(b.k, a.k);
+        return d0[1] == 0 and d0[0] == step;
+    }
+    for (a.vs[0..a.n], a.cs[0..a.n]) |v, c| {
+        if (c == 0) continue;
+        var found = false;
+        for (b.vs[0..b.n], b.cs[0..b.n]) |v2, c2| {
+            if (v != v2) continue;
+            if (c != c2) return false;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+    }
+    const d = @subWithOverflow(b.k, a.k);
+    if (d[1] != 0) return false;
+    return d[0] == step;
+}
+
+/// Ops a coalescable run may contain. Everything here is pure: no call, no
+/// allocation, no free, no branch, so a guard placed at the start still holds at
+/// the last member. Unlike `isCheckTransparentOp` this includes the floating
+/// point arithmetic, because a column loop is `load; fmul; fadd; load; ...` and
+/// the float ops are exactly what sits between two adjacent accesses.
+fn spanPureOp(op: IROp) bool {
+    return switch (op) {
+        .fmul,
+        .fadd,
+        .fsub,
+        .fdiv,
+        .fneg,
+        .copy,
+        .select,
+        .const_int,
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_lt,
+        .cmp_le,
+        .cmp_gt,
+        .cmp_ge,
+        .sext8,
+        .sext16,
+        .sext32,
+        .zext8,
+        .zext16,
+        .zext32,
+        => true,
+        else => isCheckTransparentOp(op),
+    };
+}
+
+fn spanCoalesceFn(f: *IRFn) bool {
+    const MAX_RUN: usize = 8;
+    var cs: SpanConsts = .{};
+    spanBuildConsts(f, &cs);
+    if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) std.debug.print("SPAN enter blocks={d} term0={s}\n", .{ f.block_count, @tagName(f.blocks[0].insts[f.blocks[0].inst_count - 1].op) });
+
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        var ai: usize = 0;
+        while (ai < b.inst_count) : (ai += 1) {
+            const w0 = spanAccessWidth(&b.insts[ai]) orelse continue;
+            if (b.insts[ai].unchecked_access) continue;
+            var first = LinForm{};
+            if (!spanFormOfAt(b, &cs, b.insts[ai].src1, ai, &first, 1, 0)) continue;
+
+            if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) std.debug.print("SPAN cand ai={d} ok\n", .{ai});
+            var run: [MAX_RUN]usize = undefined;
+            var run_n: usize = 0;
+            run[0] = ai;
+            run_n = 1;
+            var prev = first;
+            var jj: usize = ai + 1;
+            while (jj < b.inst_count and run_n < MAX_RUN) : (jj += 1) {
+                const nxt = &b.insts[jj];
+                const wn = spanAccessWidth(nxt) orelse {
+                    if (spanPureOp(nxt.op)) continue;
+                    break;
+                };
+                if (wn != w0 or nxt.unchecked_access) break;
+                var nf = LinForm{};
+                if (!spanFormOfAt(b, &cs, nxt.src1, jj, &nf, 1, 0)) {
+                    if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) std.debug.print("SPAN nf_fail jj={d}\n", .{jj});
+                    break;
+                }
+                if (!spanFormsAdjacent(&prev, &nf, @intCast(w0))) {
+                    if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) {
+                        std.debug.print("SPAN notadjacent jj={d} prevk={d} nfk={d} prevn={d} nfn={d}\n", .{ jj, prev.k, nf.k, prev.n, nf.n });
+                        std.debug.print("  prev:", .{});
+                        for (prev.vs[0..prev.n], prev.cs[0..prev.n]) |v, c| std.debug.print(" {d}*{d}", .{ v, c });
+                        std.debug.print("\n  nf:", .{});
+                        for (nf.vs[0..nf.n], nf.cs[0..nf.n]) |v, c| std.debug.print(" {d}*{d}", .{ v, c });
+                        std.debug.print("\n", .{});
+                    }
+                    break;
+                }
+                run[run_n] = jj;
+                run_n += 1;
+                prev = nf;
+            }
+            if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) {
+                std.debug.print("SPAN run ai={d} n={d} k={d}\n  f:", .{ ai, run_n, first.k });
+                for (first.vs[0..first.n], first.cs[0..first.n]) |v, c| std.debug.print(" {d}*{d}", .{ v, c });
+                std.debug.print("\n", .{});
+            }
+            if (run_n < 3) continue;
+
+            // Keep the two extreme members checked and drop the ones between
+            // them:
+            //
+            //     guard a+0   (the first access)
+            //     x = *(a+8)     unchecked
+            //     y = *(a+16)    unchecked
+            //     z = *(a+24)    unchecked
+            //     guard a+24  (the last access)
+            //
+            // Sound: the verifier accepts an address only when the 8 bytes at it
+            // are inside one live chunk. The first check proves `a >= chunk_lo`,
+            // the last proves `a + (n-1)*8 <= chunk_hi`, where `chunk_hi` is the
+            // chunk's last full 8-byte slot. Every member address `m` therefore
+            // satisfies `chunk_lo <= a <= m <= a + (n-1)*8 <= chunk_hi`, so each
+            // member's 8 bytes are in the chunk - which is exactly what its own
+            // check would have established. Nothing between the two checks can
+            // free or move the block: `spanPureOp` bars calls, and `spanFormOf`
+            // requires every address to be `base + index` of the same vregs.
+            //
+            // This deliberately does NOT emit a `bounds_hoist_guard` for the
+            // native backend: that guard is a call, calls drop the SSE cache, and
+            // an inline guard placed in a hot loop body measured 2x SLOWER than
+            // the per-access checks it replaced. Two existing checks cost two
+            // compares each and touch nothing else.
+            for (run[1 .. run_n - 1]) |idx| b.insts[idx].unchecked_access = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn spanCoalesce(f: *IRFn) bool {
+    var changed = false;
+    var round: u32 = 0;
+    while (round < 24) : (round += 1) {
+        if (!spanCoalesceFn(f)) break;
+        changed = true;
+    }
+    return changed;
+}
+
 pub fn dedupAccessChecks(module: *IRModule) bool {
     var changed = false;
     var fi: u32 = 0;
@@ -6774,6 +7268,13 @@ const bhSpanOffset = struct {
     k: i64 = 0,
     d: u16 = 0,
     ds: i64 = 0,
+    // A second varying value, for addresses affine in TWO loop variables -
+    // `wd[f * D + d]`, an inner product over `f` writing row `d`. The span
+    // arithmetic is the same for both: `c*iv + k + ds*d + d2s*d2`. Both extra
+    // values are invariant over the loop being proven, so the widest offset is
+    // still reached with `iv = hi` and them at their iteration values.
+    d2: u16 = 0,
+    d2s: i64 = 0,
 };
 
 const bhCtx = struct {
@@ -6792,6 +7293,30 @@ fn bhAccessWidth(op: IROp) i64 {
     return switch (op) {
         .call_read_byte, .call_write_byte => 1,
         .call_read_u32, .call_write_u32 => 4,
+        .call_read_u64, .call_write_u64 => 8,
+        // A plain load or store through a pointer is an access like any other.
+        // Leaving these out of the site list is why this pass reported
+        // `loops_considered=384 loops_hoisted=0` on the decoder: every numeric
+        // loop reads its weights with `*p`, so `bhLoopOpAllowed` saw a
+        // `deref_load`, refused the body, and no loop was ever proven.
+        .deref_load, .load_mem, .deref_store, .store_mem => 8,
+        else => 0,
+    };
+}
+
+/// The address operand of an access, or 0 when the op is not one. Both forms are
+/// covered: the builtins carry their address in `args[0]`, a plain load/store in
+/// `src1`.
+fn bhAccessAddr(inst: *const IRInst) u16 {
+    return switch (inst.op) {
+        .call_read_byte,
+        .call_write_byte,
+        .call_read_u32,
+        .call_write_u32,
+        .call_read_u64,
+        .call_write_u64,
+        => inst.args[0],
+        .deref_load, .load_mem, .deref_store, .store_mem => inst.src1,
         .call_read_u64, .call_write_u64, .deref_load, .deref_store => 8,
         else => 0,
     };
@@ -6804,6 +7329,14 @@ fn bhAccessWidth(op: IROp) i64 {
 /// disqualifies the loop because it could invalidate or expose the span proof.
 fn bhLoopOpAllowed(op: IROp) bool {
     return switch (op) {
+        // An access site, taken out of the body before this list is consulted.
+        // (An *unchecked* store would be a different matter - it writes outside
+        // whatever range the guard describes - so a body holding one is refused
+        // outright; see bhTryLoop step 2a.)
+        .deref_load,
+        .load_mem,
+        .deref_store,
+        .store_mem,
         .const_int,
         .const_str,
         .copy,
@@ -7383,6 +7916,36 @@ fn bhStable(ctx: *const bhCtx, v: u16) bool {
     return dominates(ctx.cfg, db, ctx.h);
 }
 
+const bhOffsetTerms = struct { d: u16, ds: i64, d2: u16, d2s: i64 };
+
+/// Add `v * coeff` to one of the two varying slots of an offset, folding it into
+/// a term already present.
+fn bhAddTerm(t: *bhOffsetTerms, v: u16, coeff: i64, first: bool) bool {
+    if (v == 0) return true;
+    if (t.d == v) {
+        const sum = @addWithOverflow(t.ds, coeff);
+        if (sum[1] != 0) return false;
+        t.ds = sum[0];
+        return true;
+    }
+    if (t.d2 == v) {
+        const sum = @addWithOverflow(t.d2s, coeff);
+        if (sum[1] != 0) return false;
+        t.d2s = sum[0];
+        return true;
+    }
+    if (first) {
+        if (t.d != 0 and t.ds != 0) return false;
+        t.d = v;
+        t.ds = coeff;
+        return true;
+    }
+    if (t.d2 != 0 and t.d2s != 0) return false;
+    t.d2 = v;
+    t.d2s = coeff;
+    return true;
+}
+
 fn bhMergeOffset(a: bhSpanOffset, b: bhSpanOffset, neg_b: bool, out: *bhSpanOffset) bool {
     const sgn: i64 = if (neg_b) -1 else 1;
     const bc = @mulWithOverflow(b.c, sgn);
@@ -7395,23 +7958,13 @@ fn bhMergeOffset(a: bhSpanOffset, b: bhSpanOffset, neg_b: bool, out: *bhSpanOffs
     if (c[1] != 0) return false;
     const k = @addWithOverflow(a.k, bk[0]);
     if (k[1] != 0) return false;
-    var d = a.d;
-    var ds = a.ds;
-    if (b.d != 0) {
-        if (d == 0) {
-            d = b.d;
-            ds = bds[0];
-        } else if (d == b.d) {
-            const sum = @addWithOverflow(ds, bds[0]);
-            if (sum[1] != 0) return false;
-            ds = sum[0];
-            if (ds == 0) d = 0;
-        } else {
-            return false; // two distinct runtime values in one offset
-        }
-    }
+    const bd2s = @mulWithOverflow(b.d2s, sgn);
+    if (bd2s[1] != 0) return false;
+    var term = bhOffsetTerms{ .d = a.d, .ds = a.ds, .d2 = a.d2, .d2s = a.d2s };
+    if (!bhAddTerm(&term, b.d, bds[0], true)) return false;
+    if (!bhAddTerm(&term, b.d2, bd2s[0], false)) return false;
     if (c[0] < 0) return false; // a shrinking offset has no [lo,hi] start
-    out.* = .{ .c = c[0], .k = k[0], .d = d, .ds = ds };
+    out.* = .{ .c = c[0], .k = k[0], .d = term.d, .ds = term.ds, .d2 = term.d2, .d2s = term.d2s };
     return true;
 }
 
@@ -7474,7 +8027,9 @@ fn bhAnalyzeOffset(ctx: *const bhCtx, v: u16, depth: u32, out: *bhSpanOffset) bo
             const rds = @mulWithOverflow(other.ds, scale);
             if (rds[1] != 0) return false;
             if (rc[0] < 0) return false;
-            out.* = .{ .c = rc[0], .k = rk[0], .d = other.d, .ds = rds[0] };
+            const rd2s = @mulWithOverflow(other.d2s, scale);
+            if (rd2s[1] != 0) return false;
+            out.* = .{ .c = rc[0], .k = rk[0], .d = other.d, .ds = rds[0], .d2 = other.d2, .d2s = rd2s[0] };
             return true;
         },
         .shl => {
@@ -7492,7 +8047,9 @@ fn bhAnalyzeOffset(ctx: *const bhCtx, v: u16, depth: u32, out: *bhSpanOffset) bo
             const rds = @mulWithOverflow(a.ds, scale);
             if (rds[1] != 0) return false;
             if (rc[0] < 0) return false;
-            out.* = .{ .c = rc[0], .k = rk[0], .d = a.d, .ds = rds[0] };
+            const rd2s2 = @mulWithOverflow(a.d2s, scale);
+            if (rd2s2[1] != 0) return false;
+            out.* = .{ .c = rc[0], .k = rk[0], .d = a.d, .ds = rds[0], .d2 = a.d2, .d2s = rd2s2[0] };
             return true;
         },
         else => return false,
@@ -7825,6 +8382,87 @@ fn bhIsTrapBlock(f: *const IRFn, b: u16) bool {
 
 /// Prove one loop's accesses and, on success, splice a guard block onto the
 /// preheader edge and mark them `unchecked_access`.
+/// Split a flattened address `k + sum(c_i * v_i)` (BYTES) into the pointer the
+/// guard is placed on, plus an affine offset counted in elements of `width`.
+///
+/// The base pointer's coefficient is 1 BYTE - it is the object, not an index -
+/// while every index term carries a multiple of `width`. So exactly one term
+/// with coefficient 1 is the base, and everything else must be a whole number of
+/// elements.
+///
+/// `bhSpanOffset` describes `c * iv + k + ds * d`: one induction term, a
+/// constant, and at most ONE further varying value. That is a real limit, and it
+/// is why `a[f * D + d]` with both `f` and `d` counting is not handled here (the
+/// span coalescer covers it): two varying parts cannot be described. A zero
+/// coefficient is still *kept* as that one value with `ds = 0` - it costs
+/// nothing in the arithmetic, and dropping it would mean deciding by value
+/// inspection which term "does not matter".
+fn bhGroupFromLinForm(
+    ctx: *const bhCtx,
+    width: i64,
+    lf: *const LinForm,
+    out_base: *u16,
+    out_off: *bhSpanOffset,
+) bool {
+    if (width <= 0 or lf.n == 0) return false;
+    if (@rem(lf.k, width) != 0) return false;
+    var off = bhSpanOffset{};
+    var base: u16 = 0;
+    var other: u16 = 0;
+    var other_coeff: i64 = 0;
+    var other_is_iv = false;
+    var other2: u16 = 0;
+    var other2_coeff: i64 = 0;
+    for (lf.vs[0..lf.n], lf.cs[0..lf.n]) |v, c| {
+        if (c == 1) {
+            // The object itself.
+            if (base != 0 or ctx.defs.cnt[v] == 0) return false;
+            base = v;
+            continue;
+        }
+        if (@rem(c, width) != 0) return false; // not a whole number of elements
+        const scale = @divTrunc(c, width);
+        if (v == ctx.iv) {
+            if (other != 0) return false;
+            other = v;
+            other_coeff = scale;
+            other_is_iv = true;
+            continue;
+        }
+        if (!bhInvariant(ctx, v)) return false;
+        if (other == 0) {
+            other = v;
+            other_coeff = scale;
+            other_is_iv = false;
+            continue;
+        }
+        // A second invariant value: `wd[f * D + d]` has two. Both are constant
+        // over the proven loop, so the widest offset is still `iv = hi` with
+        // them unchanged.
+        if (other2 != 0) return false;
+        other2 = v;
+        other2_coeff = scale;
+    }
+    off.k = @divTrunc(lf.k, width);
+    if (base == 0) return false;
+    if (other != 0) {
+        if (other_is_iv) {
+            off.c = other_coeff;
+        } else {
+            off.d = other;
+            off.ds = other_coeff;
+        }
+    }
+    if (other2 != 0) {
+        off.d2 = other2;
+        off.d2s = other2_coeff;
+    }
+    if (off.c < 0 or off.ds < 0 or off.d2s < 0) return false;
+    out_base.* = base;
+    out_off.* = off;
+    return true;
+}
+
 fn bhTryLoop(
     f: *IRFn,
     cfg: *const CFGInfo,
@@ -7886,7 +8524,7 @@ fn bhTryLoop(
         const b = &f.blocks[bi];
         for (0..b.inst_count) |ii| {
             const op = b.insts[ii].op;
-            if (bhAccessWidth(op) != 0) {
+            if (bhAccessWidth(op) != 0 and bhAccessAddr(&b.insts[ii]) != 0) {
                 // Already proven by an earlier round: not a site any more. This
                 // is also what makes the pass terminate — a loop whose accesses
                 // are all guarded has nothing left to hoist, so it is not
@@ -7902,6 +8540,18 @@ fn bhTryLoop(
     }
     if (site_n == 0) return false;
 
+    // A store that already runs unchecked was proven by somebody else (struct
+    // parameter elision, or this pass in an earlier round) against a range this
+    // guard does not describe. Refuse the loop rather than guard around a write
+    // nobody bounded.
+    for (loop_blocks[0..loop_n]) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = &b.insts[ii];
+            if (!inst.unchecked_access) continue;
+            if (inst.op == .deref_store or inst.op == .store_mem) return false;
+        }
+    }
 
     // ── 2b. exactly one way out, and it is the backedge test ──────────────
     // With a single exit the induction variable really does run up to `hi`, so
@@ -8163,6 +8813,12 @@ fn bhTryLoop(
     // ── 7. offsets: group the accesses by (base, offset expression) ───────
     // An access whose address cannot be bounded is simply left out of every
     // group and keeps its own per-access check; only what is proven gets
+    // hoisted. A group is usable only if one of its accesses sits in the
+    // header, which — with the single exit above — is the access that touches
+    // the group's widest offset on the loop's last iteration.
+    var lin_consts: SpanConsts = .{};
+    spanBuildConsts(f, &lin_consts);
+    const Group = struct { base: u16, off: bhSpanOffset, width: i64, header: bool };
     // hoisted. A group is usable only if an access is guaranteed to execute on
     // the final iteration: either in the header (rotated form) or in the
     // backedge block before its exit test.
@@ -8197,14 +8853,29 @@ fn bhTryLoop(
         ctx.site = s.b;
         const inst = f.blocks[s.b].insts[s.i];
         const width = bhAccessWidth(inst.op);
+        const addr = bhAccessAddr(&inst);
         const addr = accessCheckAddress(&inst);
         if (addr == 0 or addr >= MAX_TRACKED_VREGS) continue;
         var base: u16 = 0;
         var off: bhSpanOffset = .{};
+        var got = false;
         if (defs.cnt[addr] == 1 and defs.blk[addr] == s.b and in_loop[s.b] and
             defs.idx[addr] < s.i)
         {
             const pa = f.blocks[defs.blk[addr]].insts[defs.idx[addr]];
+            if (pa.op == .call_ptr_add and pa.arg_count >= 2) {
+                base = pa.args[0];
+                got = bhAnalyzeOffset(&ctx, pa.args[1], 0, &off);
+            } else {
+                // No `@ptr_add` to read: lowering folds the byte offset into the
+                // address itself - `a + idx * width`, or `a + (idx << 3)` after
+                // strength reduction. Flatten the whole address with the same
+                // linear form the span coalescer uses, then split it into the
+                // base pointer and an affine offset in elements.
+                var lf = LinForm{};
+                const form_ok = spanFormOfAt(&f.blocks[s.b], &lin_consts, addr, s.i, &lf, 1, 0);
+                if (form_ok) got = bhGroupFromLinForm(&ctx, width, &lf, &base, &off);
+            }
             const addr_base: u16 = switch (pa.op) {
                 .call_ptr_add => if (pa.arg_count >= 2) pa.args[0] else continue,
                 .add => pa.src1,
@@ -8219,9 +8890,12 @@ fn bhTryLoop(
             if (!bhAnalyzeOffset(&ctx, addr_off, 0, &off)) continue;
         } else {
             base = addr; // the access address is the invariant pointer itself
+            got = bhInvariant(&ctx, base);
         }
+        if (!got) continue;
         if (base == iv or !bhInvariant(&ctx, base)) continue;
         if (off.d != 0 and (off.d == iv or !bhInvariant(&ctx, off.d))) continue;
+        if (off.d2 != 0 and (off.d2 == iv or !bhInvariant(&ctx, off.d2))) continue;
         if (off.c < 0) continue;
 
         var gi: usize = group_n;
@@ -8229,7 +8903,8 @@ fn bhTryLoop(
         for (0..group_n) |g| {
             if (groups[g].base == base and groups[g].off.c == off.c and
                 groups[g].off.k == off.k and groups[g].off.d == off.d and
-                groups[g].off.ds == off.ds)
+                groups[g].off.ds == off.ds and groups[g].off.d2 == off.d2 and
+                groups[g].off.d2s == off.d2s)
             {
                 gi = g;
                 found = true;
@@ -8302,12 +8977,17 @@ fn bhTryLoop(
         if (g.off.k != 0) {
             t = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_add, t.?, .{ .val = g.off.k }) orelse return false;
         }
-        if (g.off.d != 0) {
-            const dv = bhSpanValue{ .v = g.off.d };
-            if (g.off.ds == 1) {
+        const var_terms = [_]struct { v: u16, s: i64 }{
+            .{ .v = g.off.d, .s = g.off.ds },
+            .{ .v = g.off.d2, .s = g.off.d2s },
+        };
+        for (var_terms) |term| {
+            if (term.v == 0) continue;
+            const dv = bhSpanValue{ .v = term.v };
+            if (term.s == 1) {
                 t = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_add, t.?, dv) orelse return false;
             } else {
-                const scaled = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_mul, .{ .val = g.off.ds }, dv) orelse return false;
+                const scaled = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_mul, .{ .val = term.s }, dv) orelse return false;
                 t = bhNbChecked(&nb, &nb_n, &next_v, .call_checked_add, t.?, scaled) orelse return false;
             }
         }

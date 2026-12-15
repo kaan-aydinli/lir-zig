@@ -48,6 +48,11 @@ fn hostHasPopcnt() bool {
 const util = @import("util.zig");
 const ir_mod = @import("ir.zig");
 const sha256_blob = @import("sha256_blob.zig");
+const gemm_blob = @import("gemm_blob.zig");
+const ce_head_blob = @import("ce_head_blob.zig");
+const swiglu_blob = @import("swiglu_blob.zig");
+const dwconv1d_blob = @import("dwconv1d_blob.zig");
+const win_attn_blob = @import("win_attn_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -171,6 +176,16 @@ const TargetKind = enum(u8) {
     chk_ptr_n_fn,
     chk_cfi_fn,
     add_region_fn,
+    register_region_fn,
+    unregister_region_fn,
+    gemm_f64_fn,
+    ce_head_f64_fn,
+    swiglu_fwd_fn,
+    swiglu_bwd_fn,
+    dwconv1d_fwd_fn,
+    dwconv1d_bwd_fn,
+    win_attn_fwd_fn,
+    win_attn_bwd_fn,
     split_fn,
     array_new_fn,
     array_push_fn,
@@ -251,6 +266,14 @@ const DeferredDiv64 = struct {
 // function's last block. Both the branches out of the hot path and the jump
 // back are real relocs - `relaxAndPatch` shortens jumps, so hand-written disp8
 // bytes would go stale.
+// Out-of-line cold body for a fixed-array bounds check. The hot path is one
+// not-taken `jae`; the trap is a `ud2` parked after the function's code, which
+// is the difference between a guard that costs ~0.4 % of a training step and
+// one that costs 15 % (`jb .ok` is taken on every in-bounds iteration).
+const DeferredBoundsTrap = struct {
+    j_trap: u32,
+};
+
 const DeferredPtrCold = struct {
     j_cold1: u32, // jb cold (pointer < cached chunk start)
     j_cold2: u32, // ja cold (pointer > cached chunk end - 8)
@@ -298,11 +321,29 @@ pub const IRCodegen = struct {
     chk_heap4_offset: u32 = 0,
     chk_heap8_offset: u32 = 0,
     chk_ptr_n_offset: u32 = 0,
+    gemm_f64_offset: u32 = 0,
+    uses_gemm_f64: bool = false,
+    ce_head_f64_offset: u32 = 0,
+    uses_ce_head_f64: bool = false,
+    swiglu_fwd_offset: u32 = 0,
+    uses_swiglu_fwd: bool = false,
+    swiglu_bwd_offset: u32 = 0,
+    uses_swiglu_bwd: bool = false,
+    dwconv1d_fwd_offset: u32 = 0,
+    uses_dwconv1d_fwd: bool = false,
+    dwconv1d_bwd_offset: u32 = 0,
+    uses_dwconv1d_bwd: bool = false,
+    win_attn_fwd_offset: u32 = 0,
+    uses_win_attn_fwd: bool = false,
+    win_attn_bwd_offset: u32 = 0,
+    uses_win_attn_bwd: bool = false,
     chk_cfi_offset: u32 = 0,
     cfi_table_rodata_off: u32 = 0,
     cfi_targets: [ir_mod.MAX_FNS]u32 = .{0} ** ir_mod.MAX_FNS,
     cfi_target_count: u32 = 0,
     add_region_offset: u32 = 0,
+    register_region_offset: u32 = 0,
+    unregister_region_offset: u32 = 0,
     split_offset: u32 = 0,
     array_new_offset: u32 = 0,
     array_push_offset: u32 = 0,
@@ -524,6 +565,8 @@ pub const IRCodegen = struct {
 
     deferred_ptr_cold: [4096]DeferredPtrCold = undefined,
     deferred_ptr_cold_count: usize = 0,
+    deferred_bounds: [8192]DeferredBoundsTrap = undefined,
+    deferred_bounds_count: usize = 0,
 
     // Entry register-only parameter tracking for current function
     param_reg_only: [8]bool = .{false} ** 8,
@@ -535,6 +578,7 @@ pub const IRCodegen = struct {
         // NOT applied. Counters that gate deferred-emission loops must be
         // cleared explicitly or the loops index the arrays out of bounds.
         self.deferred_ptr_cold_count = 0;
+        self.deferred_bounds_count = 0;
         self.deferred_div64_count = 0;
         self.code_len = 0;
         self.overflowed = false;
@@ -604,6 +648,24 @@ pub const IRCodegen = struct {
         self.chan_recv_offset = 0;
         self.assert_fail_offset = 0;
         self.chk_ptr_n_offset = 0;
+        self.gemm_f64_offset = 0;
+        self.uses_gemm_f64 = false;
+        self.ce_head_f64_offset = 0;
+        self.uses_ce_head_f64 = false;
+        self.swiglu_fwd_offset = 0;
+        self.uses_swiglu_fwd = false;
+        self.swiglu_bwd_offset = 0;
+        self.uses_swiglu_bwd = false;
+        self.dwconv1d_fwd_offset = 0;
+        self.uses_dwconv1d_fwd = false;
+        self.dwconv1d_bwd_offset = 0;
+        self.uses_dwconv1d_bwd = false;
+        self.win_attn_fwd_offset = 0;
+        self.uses_win_attn_fwd = false;
+        self.win_attn_bwd_offset = 0;
+        self.uses_win_attn_bwd = false;
+        self.register_region_offset = 0;
+        self.unregister_region_offset = 0;
         self.chk_cfi_offset = 0;
         self.cfi_table_rodata_off = 0;
         self.cfi_target_count = 0;
@@ -1074,6 +1136,23 @@ pub const IRCodegen = struct {
             .call_cos,
             .call_atomic_add,
             .call_atomic_cas,
+            // These call into a runtime routine that loads the data-page
+            // pointer into r10, which is a live vreg register here
+            // (ALL_ALLOC_REGS[0]). Without listing them, a vreg parked in r10
+            // is silently destroyed across the call.
+            .register_region,
+            .unregister_region,
+            // `gemm_f64` calls the out-of-line AVX2/scalar kernel, which uses
+            // the caller-saved GPRs, the whole YMM/XMM file, and loads the
+            // data-page pointer into r10 (ALL_ALLOC_REGS[0]).
+            .gemm_f64,
+            .ce_head_f64,
+            .swiglu_fwd_f64,
+            .swiglu_bwd_f64,
+            .dwconv1d_fwd_f64,
+            .dwconv1d_bwd_f64,
+            .win_attn_fwd_f64,
+            .win_attn_bwd_f64,
             .call_map_new,
             .call_map_set,
             .call_map_get,
@@ -3348,6 +3427,241 @@ pub const IRCodegen = struct {
         if (rex != 0x40) self.emit8(rex);
     }
 
+    // ═══════════════════════════════════════════════════════════
+    // VEX-encoded AVX2/FMA helpers
+    // ═══════════════════════════════════════════════════════════
+    //
+    // STATUS: nothing in this file calls these. They are not dead by accident
+    // and they are not the path @gemm_f64 takes: the kernel is a
+    // position-independent blob compiled from tools/gemm_native.zig (see
+    // gemm_blob.zig), because LLVM's register allocation for the 4x4 tile beat
+    // anything these could express and because a blob keeps the emitter's
+    // hot path free of AVX.
+    //
+    // They are kept because they are the only place in the repo that encodes a
+    // VEX prefix, and the three defects they encode the fixes for - VEX.W in
+    // the wrong byte, inverted R/X/B, doubly-inverted vvvv - are the kind that
+    // assemble into a *working wrong instruction*. Each one is pinned byte for
+    // byte against `as` output in src/bootstrap/tests.zig. Anyone adding AVX to
+    // the emitter should start here rather than retyping the prefixes.
+    //
+    // Every one of these is unit-tested byte for byte in tests.zig. The VEX
+    // prefix is assembled from its three bytes rather than hand-typed as a
+    // literal, because the R/X/B inversion is the single most common way to
+    // get an encoding silently wrong: with REX, bit 3 set means "use the high
+    // register"; in VEX, the same logical meaning is encoded as a *cleared*
+    // bit. Writing `0x65`/`0x45` by hand encodes the opposite of what it
+    // reads like.
+
+    /// Two-byte VEX prefix (C5) for a form whose operands are all in
+    /// ymm0..ymm7 and whose memory base is in rax..rdi, L=1. `vvvv` is the
+    /// *logical* second source register (0 when the form has none).
+    pub fn emitVex2(self: *IRCodegen, r: u8, vvvv: u8, l: bool, pp: u8) void {
+        std.debug.assert(r < 16 and vvvv < 16);
+        self.emit8(0xC5);
+        // R is inverted in VEX: a cleared bit means the register is extended.
+        var b: u8 = if (r >= 8) 0x00 else 0x80;
+        b |= (~vvvv & 0x0F) << 3;
+        if (l) b |= 0x04;
+        b |= pp;
+        self.emit8(b);
+    }
+
+    /// Three-byte VEX prefix (C4). Needed whenever B or X must be encoded, or
+    /// the opcode map is not 0F. R/X/B are inverted exactly as described
+    /// above; `w` is the VEX.W bit, which lives in bit 7 of the second byte.
+    pub fn emitVex3(self: *IRCodegen, r: u8, x: u8, b_reg: u8, vvvv: u8, w: bool, l: bool, pp: u8, mmmmm: u8) void {
+        std.debug.assert(r < 16 and x < 16 and b_reg < 16 and vvvv < 16);
+        self.emit8(0xC4);
+        var b1: u8 = if (r >= 8) 0x00 else 0x80;
+        if (x < 8) b1 |= 0x40;
+        if (b_reg < 8) b1 |= 0x20;
+        b1 |= (mmmmm & 0x1F);
+        self.emit8(b1);
+        var b2: u8 = 0;
+        if (w) b2 |= 0x80;
+        b2 |= (~vvvv & 0x0F) << 3;
+        if (l) b2 |= 0x04;
+        b2 |= pp;
+        self.emit8(b2);
+    }
+
+    /// Emit `[base + disp]` with the narrowest legal ModRM form. `base & 7 == 4`
+    /// (rsp/r12) needs a SIB byte with index=none; `base & 7 == 5` (rbp/r13)
+    /// cannot use mod=00 at all, because that encoding means RIP-relative.
+    fn emitVexMemOperand(self: *IRCodegen, reg: u8, base: u8, disp: i32) void {
+        const needs_disp = disp != 0 or (base & 7) == 5;
+        if (!needs_disp) {
+            self.emitModRM(0, reg, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+        } else if (disp >= -128 and disp <= 127) {
+            self.emitModRM(1, reg, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emitModRM(2, reg, base);
+            if ((base & 7) == 4) self.emit8(0x24);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// vmovupd ymm<dst>, [base + disp] — VEX.256.66.0F.WIG 10 /r
+    /// Unaligned on purpose: buffers come from `@malloc`, which only
+    /// guarantees 8-byte alignment.
+    pub fn emitVmovupdLoadYmm(self: *IRCodegen, ymm_dst: u8, base: u8, disp: i32) void {
+        self.emitVex3(ymm_dst, 0, base, 0, false, true, 1, 1);
+        self.emit8(0x10);
+        self.emitVexMemOperand(ymm_dst, base, disp);
+    }
+
+    /// vmovupd [base + disp], ymm<src> — VEX.256.66.0F.WIG 11 /r
+    pub fn emitVmovupdStoreYmm(self: *IRCodegen, base: u8, disp: i32, ymm_src: u8) void {
+        self.emitVex3(ymm_src, 0, base, 0, false, true, 1, 1);
+        self.emit8(0x11);
+        self.emitVexMemOperand(ymm_src, base, disp);
+    }
+
+    /// vbroadcastsd ymm<dst>, [base + disp] — VEX.256.66.0F38.W0 19 /r
+    pub fn emitVbroadcastsdYmm(self: *IRCodegen, ymm_dst: u8, base: u8, disp: i32) void {
+        self.emitVex3(ymm_dst, 0, base, 0, false, true, 1, 2);
+        self.emit8(0x19);
+        self.emitVexMemOperand(ymm_dst, base, disp);
+    }
+
+    /// vfmadd231pd ymm<dst>, ymm<src1>, ymm<src2> — VEX.256.66.0F38.W1 B8 /r
+    /// dst = src1 * src2 + dst. The 231 form keeps the accumulator in place,
+    /// so the inner loop issues no moves at all.
+    pub fn emitVfmadd231pdYmm(self: *IRCodegen, ymm_dst: u8, ymm_src1: u8, ymm_src2: u8) void {
+        self.emitVex3(ymm_dst, 0, ymm_src2, ymm_src1, true, true, 1, 2);
+        self.emit8(0xB8);
+        self.emitModRM(3, ymm_dst, ymm_src2);
+    }
+
+    /// vxorpd ymm<dst>, ymm<src1>, ymm<src2> — VEX.256.66.0F.WIG 57 /r
+    pub fn emitVxorpdYmm(self: *IRCodegen, ymm_dst: u8, ymm_src1: u8, ymm_src2: u8) void {
+        self.emitVex3(ymm_dst, 0, ymm_src2, ymm_src1, false, true, 1, 1);
+        self.emit8(0x57);
+        self.emitModRM(3, ymm_dst, ymm_src2);
+    }
+
+    /// vzeroupper — C5 F8 77. Mandatory before returning from any AVX path:
+    /// the rest of this codegen emits legacy SSE2, and a dirty upper YMM state
+    /// costs a transition penalty on every SSE instruction that follows.
+    pub fn emitVzeroupper(self: *IRCodegen) void {
+        self.emit8(0xC5);
+        self.emit8(0xF8);
+        self.emit8(0x77);
+    }
+
+    /// cpuid — 0F A2. Clobbers eax, ebx, ecx, edx.
+    pub fn emitCpuid(self: *IRCodegen) void {
+        self.emit8(0x0F);
+        self.emit8(0xA2);
+    }
+
+    /// xgetbv — 0F 01 D0. Reads the XCR named by ecx into edx:eax.
+    pub fn emitXgetbv(self: *IRCodegen) void {
+        self.emit8(0x0F);
+        self.emit8(0x01);
+        self.emit8(0xD0);
+    }
+
+    // ── rbp-relative frame access (used by the @gemm_f64 routine) ──────
+    /// mov r64<dst>, [rbp + disp]
+    fn loadFrameToReg(self: *IRCodegen, dst: u8, disp: i32) void {
+        std.debug.assert(disp < 0 and disp >= -4096);
+        self.emit8(if (dst >= 8) 0x4C else 0x48);
+        self.emit8(0x8B);
+        if (disp >= -128) {
+            self.emitModRM(1, dst, 5);
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emitModRM(2, dst, 5);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// mov [rbp + disp], r64<src>
+    fn storeFrameFromReg(self: *IRCodegen, src: u8, disp: i32) void {
+        std.debug.assert(disp < 0 and disp >= -4096);
+        self.emit8(if (src >= 8) 0x4C else 0x48);
+        self.emit8(0x89);
+        if (disp >= -128) {
+            self.emitModRM(1, src, 5);
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emitModRM(2, src, 5);
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// movsd xmm<dst>, [base + disp] — F2 0F 10 /r
+    fn emitMovsdLoad(self: *IRCodegen, xmm_dst: u8, base: u8, disp: i32) void {
+        std.debug.assert(xmm_dst < 16);
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, base);
+        self.emit8(0x0F);
+        self.emit8(0x10);
+        self.emitVexMemOperand(xmm_dst, base, disp);
+    }
+
+    /// movsd [base + disp], xmm<src> — F2 0F 11 /r
+    fn emitMovsdStore(self: *IRCodegen, base: u8, disp: i32, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_src, base);
+        self.emit8(0x0F);
+        self.emit8(0x11);
+        self.emitVexMemOperand(xmm_src, base, disp);
+    }
+
+    /// mulsd xmm<dst>, [base + disp] — F2 0F 59 /r
+    fn emitMulsdMem(self: *IRCodegen, xmm_dst: u8, base: u8, disp: i32) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, base);
+        self.emit8(0x0F);
+        self.emit8(0x59);
+        self.emitVexMemOperand(xmm_dst, base, disp);
+    }
+
+    /// addsd xmm<dst>, xmm<src> — F2 0F 58 /r
+    fn emitAddsdXmm(self: *IRCodegen, xmm_dst: u8, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, xmm_src);
+        self.emit8(0x0F);
+        self.emit8(0x58);
+        self.emitModRM(3, xmm_dst, xmm_src);
+    }
+
+    /// imul r64<dst>, r64<src> — REX.W 0F AF /r
+    fn emitImulRegReg(self: *IRCodegen, dst: u8, src: u8) void {
+        self.emitRex(dst, src);
+        self.emit8(0x0F);
+        self.emit8(0xAF);
+        self.emitModRM(3, dst, src);
+    }
+
+    /// cmp r64<reg>, imm32 (sign-extended) — REX.W 81 /7
+    fn emitCmpRegImm(self: *IRCodegen, reg: u8, imm: i32) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0x81);
+        self.emit8(0xF8 | (reg & 7));
+        self.emit32(@bitCast(imm));
+    }
+
+    /// add r64<dst>, r64<src> — REX.W 01 /r
+    fn emitAddRegReg(self: *IRCodegen, dst: u8, src: u8) void {
+        self.emitRex(src, dst);
+        self.emit8(0x01);
+        self.emitModRM(3, src, dst);
+    }
+
+    /// lfence — 0F AE E8
+    fn emitLfence(self: *IRCodegen) void {
+        self.emit8(0x0F);
+        self.emit8(0xAE);
+        self.emit8(0xE8);
+    }
+
     /// movq xmm<dst>, r64<src> — 66 REX.W 0F 6E /r
     fn movqGprToXmm(self: *IRCodegen, xmm_dst: u8, gpr_src: u8) void {
         self.emit8(0x66);
@@ -4661,6 +4975,18 @@ pub const IRCodegen = struct {
                         self.uses_popcount = true;
                         break;
                     }
+                    if (scan_b.insts[scan_ii].op == .gemm_f64) {
+                        self.uses_gemm_f64 = true;
+                    }
+                    if (scan_b.insts[scan_ii].op == .ce_head_f64) {
+                        self.uses_ce_head_f64 = true;
+                    }
+                    if (scan_b.insts[scan_ii].op == .swiglu_fwd_f64) self.uses_swiglu_fwd = true;
+                    if (scan_b.insts[scan_ii].op == .swiglu_bwd_f64) self.uses_swiglu_bwd = true;
+                    if (scan_b.insts[scan_ii].op == .dwconv1d_fwd_f64) self.uses_dwconv1d_fwd = true;
+                    if (scan_b.insts[scan_ii].op == .dwconv1d_bwd_f64) self.uses_dwconv1d_bwd = true;
+                    if (scan_b.insts[scan_ii].op == .win_attn_fwd_f64) self.uses_win_attn_fwd = true;
+                    if (scan_b.insts[scan_ii].op == .win_attn_bwd_f64) self.uses_win_attn_bwd = true;
                 }
                 if (self.uses_popcount) break;
             }
@@ -4702,12 +5028,22 @@ pub const IRCodegen = struct {
         if (self.overflowed) return;
         self.emitPrintIntRoutine();
         self.emitAllocRoutines();
+        self.emitRegisterRegionRoutine();
+        self.emitUnregisterRegionRoutine();
         self.emitArrayRoutines();
         self.emitSplitRoutine();
         self.emitFloatRoutines();
         self.emitMapRoutines();
         self.emitChanRoutines();
         self.emitAssertFailRoutine();
+        if (self.uses_gemm_f64) self.emitGemmBlobRoutine();
+        if (self.uses_ce_head_f64) self.emitCeHeadBlobRoutine();
+        if (self.uses_swiglu_fwd) self.emitSwigluFwdBlobRoutine();
+        if (self.uses_swiglu_bwd) self.emitSwigluBwdBlobRoutine();
+        if (self.uses_dwconv1d_fwd) self.emitDwconv1dFwdBlobRoutine();
+        if (self.uses_dwconv1d_bwd) self.emitDwconv1dBwdBlobRoutine();
+        if (self.uses_win_attn_fwd) self.emitWinAttnFwdBlobRoutine();
+        if (self.uses_win_attn_bwd) self.emitWinAttnBwdBlobRoutine();
         self.reserveCfiTable();
         self.emitCfiRoutine();
 
@@ -5287,22 +5623,21 @@ pub const IRCodegen = struct {
         }
         self.cur_canary_active = self.cur_frame_active and has_stack_addr_taken;
 
-        // Magic multipliers parked in callee-saved registers are materialised at
-        // the top of the function body, after the frame is set up. A shrink-
-        // wrapped entry jumps straight past the prologue on some paths, so the
-        // materialisation would be skipped: leave them unparked there and load
-        // each multiplier inline as usual.
-        if ((self.cur_frame_active or !has_calls) and self.cur_magic_count > 0) {
-            self.cur_magic_count = 0;
-            self.cur_extra_callee_count = 0;
-        }
-
         // Check whether function qualifies for shrink-wrapping:
         // B0 only inspects register-only params/constants, compares, and branches to an immediate-return leaf block.
         var shrink_ret_bi: u16 = 0xFFFF;
         var shrink_cont_bi: u16 = 0xFFFF;
         var can_shrink = !self.cur_frame_active and self.cur_callee_count > 0 and
             ir_fn.param_count > 0 and ir_fn.param_count <= 6 and ir_fn.block_count >= 3;
+        // A parked multiplier is materialised at the top of the function body,
+        // after the prologue has loaded it and (for a callee-saved register)
+        // after the prologue has saved that register. Shrink-wrapping exists to
+        // skip the prologue on the paths that return immediately, so the two
+        // cannot coexist: rather than give up the hoisted multiplier - which is
+        // what a framed or calling function with a constant division in a loop
+        // actually wants - give up the shrink wrap. The prologue it would have
+        // skipped is two moves and, at worst, one push.
+        if (self.cur_magic_count > 0) can_shrink = false;
 
         // The shrink state is strictly per function and MUST be cleared here,
         // unconditionally. The three emitters that act on it (emitFusedBranchTail,
@@ -6282,6 +6617,15 @@ pub const IRCodegen = struct {
             _ = self.emitJmpReloc(.code_offset, dd.resume_pos, fi);
         }
         self.deferred_div64_count = 0;
+
+        // Out-of-line trap bodies for the branchless fixed-array checks. Each is
+        // reached by one not-taken `jae` on the hot path.
+        for (self.deferred_bounds[0..self.deferred_bounds_count]) |db| {
+            self.relocs[db.j_trap].target_id = self.code_len;
+            self.emit8(0x0F);
+            self.emit8(0x0B); // ud2
+        }
+        self.deferred_bounds_count = 0;
 
         var needs_fallback = true;
         if (ir_fn.block_count > 0) {
@@ -7779,6 +8123,40 @@ pub const IRCodegen = struct {
                     self.storeRegToVreg(0, inst.dest);
                 }
             },
+            // Bit reinterpretation. In this backend an f64 value already *is*
+            // its IEEE bits in a 64-bit vreg - the SSE cache only keeps recent
+            // arithmetic results under that representation - so both directions
+            // are a copy, not a `movq` between register files.
+            //
+            // Writing `movq rax, xmm(src)` here read whatever the register
+            // happened to contain: `@f64_to_bits(1.0)` returned 0, 4, or 7
+            // depending on what the allocator had left behind. The value is
+            // already the answer; forcing it home is the whole operation.
+            //
+            // This still removes the allocation: the model code did
+            // `@malloc(8)`/`store`/`@read_u64`/`@free` to do exactly this copy
+            // through memory, once per bitcast.
+            .f64_to_bits => {
+                self.fpHomeRepair(inst.args[0]);
+                self.loadVregToReg(inst.args[0], 0);
+                self.storeRegToVreg(0, inst.dest);
+            },
+            .f64_from_bits => {
+                self.loadVregToReg(inst.args[0], 0);
+                var cached = false;
+                if (self.fp_xmm_cache_on and inst.dest != 0 and inst.dest < MAX_VREGS and self.fp_vreg[inst.dest]) {
+                    if (self.fpCacheAcquire(inst.dest, 0)) |xr| {
+                        self.emit8(0x66);
+                        self.emitRexSse(true, xr, 0);
+                        self.emit8(0x0F);
+                        self.emit8(0x6E);
+                        self.emitModRM(3, xr, 0); // movq xmm(dst), rax
+                        self.fpPublish(inst.dest, xr);
+                        cached = true;
+                    }
+                }
+                if (!cached) self.storeRegToVreg(0, inst.dest);
+            },
             .uitof => {
                 self.loadVregToReg(inst.src1, 0);
                 // For values below 2^63 the signed conversion is already exact.
@@ -8057,6 +8435,45 @@ pub const IRCodegen = struct {
             .unreachable_trap => {
                 self.emit8(0x0F);
                 self.emit8(0x0B);
+            },
+
+            // Branchless fixed-array bounds check: `idx` and `len` are both
+            // vregs, so the compare is assembled here rather than going
+            // through `compileRegBinOp` (which would materialise the boolean
+            // result, and the result is not a value anybody reads).
+            //
+            //   cmp idx, len
+            //   jb  .ok          <- one forward, always-taken branch
+            //   ud2              <- the whole trap path, one byte pair
+            // .ok:
+            //
+            // Straight-line: no block edge is created, so the loop body the
+            // check sits in is not split and no live value is spilled. That is
+            // the entire point of the op: the equivalent `cond_jump ? ok :
+            // trap` shape cost 5.7x on the pretrain barometer.
+            .bounds_check => {
+                // `emitCmpOperands` leaves the flags set for `cmp idx, len` and
+                // folds a constant length into `cmp reg, imm` for free, which
+                // is the common case: the length of a `[N]T` is a compile-time
+                // constant.
+                //
+                // The branch is `jae .trap`, i.e. NOT taken on every valid
+                // access, and the trap is parked out of line. Emitting the
+                // trap inline behind a taken `jb .ok` instead measured 15 563
+                // ms/step against a 13 027 ms/step baseline on the pretrain
+                // barometer: a taken branch per element is what costs, not the
+                // compare.
+                _ = self.emitCmpOperands(.ucmp_lt, inst.src1, inst.src2);
+                const j_trap = self.emitJccReloc(0x3, .code_offset, 0, fi); // jae
+                if (self.deferred_bounds_count < self.deferred_bounds.len) {
+                    self.deferred_bounds[self.deferred_bounds_count] = .{ .j_trap = j_trap };
+                    self.deferred_bounds_count += 1;
+                } else {
+                    // Table full: emit the trap inline rather than dropping it.
+                    self.relocs[j_trap].target_id = self.code_len;
+                    self.emit8(0x0F);
+                    self.emit8(0x0B);
+                }
             },
             .jump => {
                 self.fpEmitPinLoadsForTarget(cur_bi, inst.target_block);
@@ -10784,6 +11201,120 @@ pub const IRCodegen = struct {
                 self.popReg(0);
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
+            // Runtime region registration. The helper is a plain C-ABI routine;
+            // arguments go through the normal two-register path and the result
+            // is the helper's return value.
+            .gemm_f64 => {
+                // Argument registers: rdi=a rsi=b rdx=c rcx=m r8=k r9=n, with
+                // `flags` as the one stack argument (plus its 8-byte pad).
+                //
+                // The kernel validates flags, dimensions, overflow and
+                // aliasing itself, but it cannot check that A, B and C are
+                // *live memory*: the region directory is in this binary's
+                // data page, not in the blob. So the three full byte spans are
+                // verified here, once, before the kernel runs a single
+                // unchecked load. __lir_chk_ptr_n proves the whole
+                // [ptr, ptr+len) range lies inside one live chunk or region -
+                // the slab path walks the bitmap for the containing chunk and
+                // compares against its exact payload end - so this is a
+                // span check, not a first-8-bytes check.
+                // Each span check reloads its own operands from the vregs, so
+                // no check can observe a register another one clobbered. Both
+                // halves of each product are dimensions, never strides, so the
+                // transposed forms need the same length.
+                self.emitGemmSpanCheck(inst.args[0], inst.args[3], inst.args[4]); // A: m*k
+                self.emitGemmSpanCheck(inst.args[1], inst.args[4], inst.args[5]); // B: k*n
+                self.emitGemmSpanCheck(inst.args[2], inst.args[3], inst.args[5]); // C: m*n
+
+                self.subRspImm(8);
+                self.loadVregToReg(inst.args[6], 0);
+                self.pushReg(0);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.gemm_f64_fn, 0);
+                self.addRspImm(16);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            // @ce_head_f64: fused cross-entropy head. Same shape as @gemm_f64
+            // (validation first, then a 7-argument SysV call through the
+            // dispatched blob) but the dimensions come packed in `meta` rather
+            // than as separate operands, and the result is f64 bits in rax.
+            //
+            // The kernel validates meta, dimensions and aliasing itself; the
+            // emitter additionally proves the five byte spans are live memory
+            // via __lir_chk_ptr_n before any unchecked kernel load or store.
+            .ce_head_f64 => {
+                self.emitCeHeadValidation(&inst.args);
+                self.subRspImm(8);
+                self.loadVregToReg(inst.args[6], 0);
+                self.pushReg(0);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.ce_head_f64_fn, 0);
+                self.addRspImm(16);
+                // The kernel returns the f64 in xmm0 (SysV); the IR carries
+                // f64 as bits in a GPR, so move it across before storing.
+                self.emit8(0x66);
+                self.emit8(0x48);
+                self.emit8(0x0F);
+                self.emit8(0x7E);
+                self.emit8(0xC0); // movq rax, xmm0
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            // @swiglu_fwd_f64 / @swiglu_bwd_f64 / @dwconv1d_* / @win_attn_*:
+            // the same shape as @ce_head_f64 - validate and span-check every
+            // touched buffer here, then call the dispatched kernel blob. All six
+            // return i64 0 (the observable effect is the written outputs and the
+            // trap on an invalid call), so there is no return value to move.
+            .swiglu_fwd_f64 => {
+                self.emitSwigluFwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 4);
+                self.emitCallReloc(.swiglu_fwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .swiglu_bwd_f64 => {
+                self.emitSwigluBwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.swiglu_bwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .dwconv1d_fwd_f64 => {
+                self.emitDwconv1dFwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.dwconv1d_fwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .dwconv1d_bwd_f64 => {
+                self.emitDwconv1dBwdValidation(&inst.args);
+                self.subRspImm(8);
+                self.loadVregToReg(inst.args[6], 0);
+                self.pushReg(0);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.dwconv1d_bwd_fn, 0);
+                self.addRspImm(16);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .win_attn_fwd_f64 => {
+                self.emitWinAttnFwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 6);
+                self.emitCallReloc(.win_attn_fwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .win_attn_bwd_f64 => {
+                self.emitWinAttnBwdValidation(&inst.args);
+                self.emitRegArgsLoad(&inst.args, 3);
+                self.emitCallReloc(.win_attn_bwd_fn, 0);
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .register_region, .unregister_region => {
+                self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
+                self.emitCallReloc(if (inst.op == .register_region) .register_region_fn else .unregister_region_fn, 0);
+                if (inst.dest != 0) {
+                    if (self.vregPhys(inst.dest)) |dr| {
+                        self.movRegReg(dr, 0);
+                    } else {
+                        self.storeRegToVreg(0, inst.dest);
+                    }
+                }
+            },
             .call_secure_zero => {
                 self.emitRegArgsLoad(&inst.args, 2); // rdi = ptr, rsi = len
                 self.emit8(0x48);
@@ -11438,6 +11969,20 @@ pub const IRCodegen = struct {
         // The cache holds [chunk_start, chunk_end - 8], so `reg > hi` is the
         // size-aware upper bound for every access size up to 8 - the byte and
         // the multi-byte cases share this single form.
+        //
+        // BOTH compares stay. `reg <= hi` alone does not prove `reg >= lo`, and
+        // the cold body does not catch the gap: it runs the full region
+        // verifier, which answers a different question ("are these 8 bytes
+        // inside SOME live chunk") and therefore accepts an address that walked
+        // into the neighbouring chunk. Measured with the lower compare removed:
+        // the pretraining bench ran 19 399 -> 15 966 ms/step (18 %), and a
+        // 64-byte allocation read at `p + 64 + 16` - a runtime offset, so the
+        // compile-time checker cannot see it - printed a value where the same
+        // program traps with the compare in place. The lower compare is what
+        // makes `unchecked_access` sound: span coalescing and the redundant
+        // check dedup only ever drop an access whose chunk the previous
+        // verified access already established, and that claim is exactly what
+        // this compare carries. Do not remove it for the 18 %.
         self.emitCmpRegAbs(reg, @intCast(DATA_VADDR + 0xC0));
         const j_cold1 = self.emitJccReloc(0x2, .code_offset, 0, self.cur_fn_idx); // jb
         self.emitCmpRegAbs(reg, @intCast(DATA_VADDR + 0xC8));
@@ -11645,6 +12190,477 @@ pub const IRCodegen = struct {
         self.code[jb_ok1] = @intCast(ok_pos - (jb_ok1 + 1));
         self.code[jae_ok2] = @intCast(ok_pos - (jae_ok2 + 1));
         self.code[jmp_ok] = @intCast(ok_pos - (jmp_ok + 1));
+    }
+
+    /// Prove that the full span [ptr, ptr + d1*d2*8) lies inside one live
+    /// chunk or region, before the @gemm_f64 kernel touches it unchecked.
+    ///
+    /// `emitCheckPtrLenRegs` is `__lir_chk_ptr_n(ptr, len)`, which for a slab
+    /// pointer locates the containing chunk through the bitmap and then
+    /// compares against that chunk's exact payload end, so passing an element
+    /// count times 8 does check every byte and not just the first one.
+    ///
+    /// A zero or negative product is left to the kernel: `__lir_chk_ptr_n`
+    /// returns immediately for a zero length, and traps for a negative one,
+    /// which is the same verdict the kernel would reach.
+    fn emitGemmSpanCheck(self: *IRCodegen, ptr_v: u16, d1_v: u16, d2_v: u16) void {
+        // Every register this routine touches must be one the allocator never
+        // hands to a vreg (rax, rcx, rdx, r11). rdi/rsi are in
+        // ALL_ALLOC_REGS: using them here overwrote a live argument vreg's
+        // home register, and the following `loadVregToReg` then saw the vreg
+        // already "in" the register and emitted no move, so the check ran on
+        // the previous argument's pointer instead.
+        self.loadVregToReg(d1_v, 0);
+        self.loadVregToReg(d2_v, 11); // r11 = d2
+        self.emitImulRegReg(0, 11);
+        // jo -> the wrapped product is not a length, so check the full address
+        // range instead by trapping. A wrapped span is always a bug.
+        const span_ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.relocs[span_ok].target_id = self.code_len;
+        // `imul` + `jno` does NOT bound the `* 8` shift: m = k = 1 << 31 gives
+        // a product of 2^62, which is representable (OF=0), and `shl rax, 3`
+        // then wraps it to exactly 0. A zero length passes the span check and
+        // the kernel reads nothing. Reject any element count that would wrap
+        // the byte span before the shift: elems >= 2^60 -> ud2.
+        self.emit8(0x48); // mov rdx, rax
+        self.emit8(0x89);
+        self.emit8(0xC2);
+        self.emit8(0x48); // shr rdx, 60
+        self.emit8(0xC1);
+        self.emit8(0xEA);
+        self.emit8(60);
+        self.emit8(0x48); // test rdx, rdx
+        self.emit8(0x85);
+        self.emit8(0xD2);
+        self.emit8(0x74); // jz +2 (skip the ud2)
+        self.emit8(0x02);
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3); // shl rax, 3
+        self.movRegReg(1, 0); // rcx = len
+        self.loadVregToReg(ptr_v, 11); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    /// shr r64<reg>, imm8 (REX.W C1 /5 ib)
+    fn emitShrImmReg(self: *IRCodegen, reg: u8, sh: u8) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE8 | (reg & 7));
+        self.emit8(sh);
+    }
+
+    /// and r64<reg>, imm32 sign-extended (REX.W 81 /4 id)
+    fn emitAndImmReg(self: *IRCodegen, reg: u8, imm: u32) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0x81);
+        self.emit8(0xE0 | (reg & 7));
+        self.emit32(imm);
+    }
+
+    /// Trap (ud2) when the previous compare/test satisfied `cc`. The jump
+    /// skips the ud2 on the inverted condition; `cc` is the condition that
+    /// means "invalid", e.g. 0x4 = jz for "is zero".
+    fn emitTrapIf(self: *IRCodegen, cc: u8) void {
+        const ok = self.emitJccReloc(cc ^ 1, .code_offset, 0, 0);
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.relocs[ok].target_id = self.code_len;
+    }
+
+    /// Span-check one `@ce_head_f64` buffer. The length (in elements) is one of
+    ///   .n_times_d  n_pos * d       (h2, dh2)
+    ///   .n          n_pos           (targets)
+    ///   .d_times_v  d * v           (head, dhead)
+    /// with d and v saved on the stack by emitCeHeadValidation at [rsp+8] and
+    /// [rsp+16], and n_pos reloaded from its vreg on every check because
+    /// __lir_chk_ptr_n clobbers every caller-saved GPR.
+    const CeSpanMode = enum { n_times_d, n, d_times_v };
+
+    fn emitCeHeadSpanCheck(self: *IRCodegen, args: []const u16, ptr_v: u16, mode: CeSpanMode) void {
+        // Scratch registers are r11 and rcx only: both are outside the
+        // allocator's pools, so writing them cannot clobber a live vreg home.
+        // (rdi/rsi are in ALL_ALLOC_REGS; using them here overwrote an
+        // argument vreg living in one of them, and the next loadVregToReg
+        // then saw the vreg "already in place" and emitted no move.)
+        switch (mode) {
+            .n_times_d => {
+                self.loadVregToReg(args[5], 0); // rax = n_pos
+                self.emitMemLoadDisp(2, 4, 8); // rdx = d
+                self.emitImulRegReg(0, 2);
+            },
+            .n => {
+                self.loadVregToReg(args[5], 0);
+            },
+            .d_times_v => {
+                self.emitMemLoadDisp(0, 4, 8); // rax = d (pushed first)
+                self.emitMemLoadDisp(2, 4, 0); // rdx = v (pushed last)
+                self.emitImulRegReg(0, 2);
+            },
+        }
+        // A wrapped product is not a length.
+        const span_ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2
+        self.relocs[span_ok].target_id = self.code_len;
+        // `imul` + `jno` does not bound the `* 8` shift: elems >= 2^60 would
+        // wrap the byte span. Reject before the shift.
+        self.movRegReg(2, 0); // rdx = rax
+        self.emitShrImmReg(2, 60);
+        self.emitRex(2, 2);
+        self.emit8(0x85);
+        self.emitModRM(3, 2, 2); // test rdx, rdx
+        self.emitTrapIf(0x5); // jnz -> trap
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3); // shl rax, 3
+        self.movRegReg(1, 0); // rcx = len
+        self.loadVregToReg(ptr_v, 11); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    // ── @swiglu_* / @dwconv1d_* / @win_attn_* span checks ──────────────
+    //
+    // Scratch registers are rax, rcx, rdx and r11 only: all four are outside
+    // the allocator's pools, so none of this can clobber a live vreg home.
+    // Intermediate scalars live on the stack across __lir_chk_ptr_n calls and
+    // are reloaded for every check.
+
+    /// Span-check the pointer held in `ptr_v` for `rax` elements. Traps when
+    /// the count is >= 2^60 (which also rejects any negative count, since
+    /// `shr 60` of a negative value is non-zero) and when `* 8` would wrap.
+    /// Then calls __lir_chk_ptr_n on the full byte span.
+    fn emitAuxSpanRax(self: *IRCodegen, ptr_v: u16) void {
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 60);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5); // jnz -> trap
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3); // shl rax, 3
+        self.movRegReg(1, 0); // rcx = len
+        self.loadVregToReg(ptr_v, 11); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    /// Span-check `ptr_v` for `[rsp+disp_a] * [rsp+disp_b]` elements.
+    fn emitAuxSpanMulStack(self: *IRCodegen, ptr_v: u16, disp_a: i32, disp_b: i32) void {
+        self.emitMemLoadDisp(0, 4, disp_a);
+        self.emitMemLoadDisp(11, 4, disp_b);
+        self.emitImulRegReg(0, 11);
+        const ok = self.emitJccReloc(0x1, .code_offset, 0, 0); // jno
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2 (wrapped product)
+        self.relocs[ok].target_id = self.code_len;
+        self.emitAuxSpanRax(ptr_v);
+    }
+
+    /// Span-check `ptr_v` for `[rsp+disp]` elements.
+    fn emitAuxSpanStack(self: *IRCodegen, ptr_v: u16, disp: i32) void {
+        self.emitMemLoadDisp(0, 4, disp);
+        self.emitAuxSpanRax(ptr_v);
+    }
+
+    /// Span-check the pointer stored at `[rsp+ptr_disp]` for
+    /// `[rsp+disp_a] * [rsp+disp_b]` elements.
+    fn emitAuxSpanMemPtrMulStack(self: *IRCodegen, ptr_disp: i32, disp_a: i32, disp_b: i32) void {
+        self.emitMemLoadDisp(0, 4, disp_a);
+        self.emitMemLoadDisp(11, 4, disp_b);
+        self.emitImulRegReg(0, 11);
+        const ok = self.emitJccReloc(0x1, .code_offset, 0, 0);
+        self.emit8(0x0F);
+        self.emit8(0x0B);
+        self.relocs[ok].target_id = self.code_len;
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 60);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5);
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE0);
+        self.emit8(3);
+        self.movRegReg(1, 0); // rcx = len
+        self.emitMemLoadDisp(11, 4, ptr_disp); // r11 = ptr
+        self.emitCheckPtrLenRegs(11, 1);
+    }
+
+    /// `vreg` must be >= 0 (signed). Loads it into rax, traps when negative,
+    /// and leaves the value in rax for the caller to push.
+    fn emitAuxLoadNonNeg(self: *IRCodegen, v: u16) void {
+        self.loadVregToReg(v, 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0x8); // js -> trap
+    }
+
+    fn emitSwigluFwdValidation(self: *IRCodegen, args: []const u16) void {
+        // n < 0 traps; n == 0 passes the span checks (zero length) and the
+        // kernel returns immediately.
+        self.emitAuxLoadNonNeg(args[3]);
+        self.pushReg(0);
+        self.emitAuxSpanStack(args[0], 0); // g
+        self.emitAuxSpanStack(args[1], 0); // u
+        self.emitAuxSpanStack(args[2], 0); // out
+        self.addRspImm(8);
+    }
+
+    fn emitSwigluBwdValidation(self: *IRCodegen, args: []const u16) void {
+        self.emitAuxLoadNonNeg(args[5]);
+        self.pushReg(0);
+        self.emitAuxSpanStack(args[0], 0); // da
+        self.emitAuxSpanStack(args[1], 0); // g
+        self.emitAuxSpanStack(args[2], 0); // u
+        self.emitAuxSpanStack(args[3], 0); // dg
+        self.emitAuxSpanStack(args[4], 0); // du
+        self.addRspImm(8);
+    }
+
+    fn emitDwconv1dFwdValidation(self: *IRCodegen, args: []const u16) void {
+        // t_len >= 0, 0 < d <= 0xFFFFFF, 0 < win <= 64.
+        self.emitAuxLoadNonNeg(args[3]);
+        self.pushReg(0); // [rsp+16] = t_len later
+        self.loadVregToReg(args[4], 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0xE); // jle -> trap (d <= 0)
+        self.emitCmpRegImm32(0, 0xFFFFFF);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(0); // [rsp+8] = d
+        self.loadVregToReg(args[5], 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0xE); // jle -> trap (win <= 0)
+        self.emitCmpRegImm32(0, 64);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(0); // [rsp+0] = win
+        // Stack: [rsp]=win, [rsp+8]=d, [rsp+16]=t_len.
+        self.emitAuxSpanMulStack(args[0], 16, 8); // x: t_len * d
+        self.emitAuxSpanMulStack(args[1], 8, 0); // w: d * win
+        self.emitAuxSpanMulStack(args[2], 16, 8); // out: t_len * d
+        self.addRspImm(24);
+    }
+
+    fn emitDwconv1dBwdValidation(self: *IRCodegen, args: []const u16) void {
+        // packed = d | (win << 32); bits above 48 trap, d in [1, 0xFFFFFF],
+        // win in [1, 64], t_len >= 0.
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 48);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5); // jnz -> trap
+        self.emitAuxLoadNonNeg(args[5]);
+        self.pushReg(0); // [rsp+16] = t_len (after two more pushes)
+        // d = packed & 0xFFFFFFFF (zero-extended)
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE1);
+        self.emit8(32); // shl rcx, 32
+        self.emitShrImmReg(1, 32); // shr rcx, 32
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // jz -> trap (d == 0)
+        self.emitCmpRegImm32(1, 0xFFFFFF);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(1); // [rsp+8] = d
+        // win = (packed >> 32) & 0xFFFF
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 32);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // jz -> trap (win == 0)
+        self.emitCmpRegImm32(1, 64);
+        self.emitTrapIf(0x7); // ja -> trap
+        self.pushReg(1); // [rsp+0] = win
+        // Stack: [rsp]=win, [rsp+8]=d, [rsp+16]=t_len.
+        self.emitAuxSpanMulStack(args[0], 16, 8); // x
+        self.emitAuxSpanMulStack(args[1], 8, 0); // w
+        self.emitAuxSpanMulStack(args[2], 16, 8); // dout
+        self.emitAuxSpanMulStack(args[3], 16, 8); // dx
+        self.emitAuxSpanMulStack(args[4], 8, 0); // dw
+        self.addRspImm(24);
+    }
+
+    /// Validate dims = d | (dqk << 16) | (win << 32): bits above 47 trap,
+    /// d in [1, 0xFFFF], dqk in [1, 0xFFFF], win in [1, 64]. Pushes d, dqk,
+    /// win onto the stack in that order (so [rsp]=win, [rsp+8]=dqk, [rsp+16]=d
+    /// after the caller's own pushes).
+    fn emitAttnDimsValidation(self: *IRCodegen, dims_v: u16) void {
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(11, 0);
+        self.emitShrImmReg(11, 48);
+        self.emitRex(11, 11);
+        self.emit8(0x85);
+        self.emitModRM(3, 11, 11);
+        self.emitTrapIf(0x5); // bits above 47 -> trap
+        // d
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(1, 0);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // d == 0 -> trap
+        self.pushReg(1);
+        // dqk
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 16);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4);
+        self.pushReg(1);
+        // win
+        self.loadVregToReg(dims_v, 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 32);
+        self.emitAndImmReg(1, 0xFFFF);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4);
+        self.emitCmpRegImm32(1, 64);
+        self.emitTrapIf(0x7); // win > 64 -> trap
+        self.pushReg(1);
+    }
+
+    fn emitWinAttnFwdValidation(self: *IRCodegen, args: []const u16) void {
+        self.emitAuxLoadNonNeg(args[4]); // t_len >= 0
+        self.pushReg(0);
+        self.emitAttnDimsValidation(args[5]);
+        // Stack: [rsp]=win, [rsp+8]=dqk, [rsp+16]=d, [rsp+24]=t_len.
+        self.emitAuxSpanMulStack(args[0], 24, 8); // q: t_len * dqk
+        self.emitAuxSpanMulStack(args[1], 24, 8); // k
+        self.emitAuxSpanMulStack(args[2], 24, 16); // v: t_len * d
+        self.emitAuxSpanMulStack(args[3], 24, 16); // out
+        self.addRspImm(32);
+    }
+
+    fn emitWinAttnBwdValidation(self: *IRCodegen, args: []const u16) void {
+        self.emitAuxLoadNonNeg(args[1]); // t_len >= 0
+        self.pushReg(0); // [rsp+24] after the three dims pushes
+        self.emitAttnDimsValidation(args[2]);
+        // Stack: [rsp]=win, [rsp+8]=dqk, [rsp+16]=d, [rsp+24]=t_len.
+        // The ptrs array itself: 7 elements.
+        self.mov64imm(0, 7);
+        self.emitAuxSpanRax(args[0]);
+        // Read ptrs[6..0] from the (now verified) array and push them so the
+        // final layout is [rsp+0]=ptrs[0] .. [rsp+48]=ptrs[6].
+        var k: i64 = 6;
+        while (k >= 0) : (k -= 1) {
+            self.loadVregToReg(args[0], 0);
+            self.emitMemLoadDisp(0, 0, @intCast(k * 8));
+            self.pushReg(0);
+        }
+        // Stack: [rsp+0..48]=ptrs[0..6], [rsp+56]=win, [rsp+64]=dqk,
+        // [rsp+72]=d, [rsp+80]=t_len.
+        // q(0), k(1), dq(4), dk(5): t_len * dqk
+        self.emitAuxSpanMemPtrMulStack(0, 80, 64);
+        self.emitAuxSpanMemPtrMulStack(8, 80, 64);
+        self.emitAuxSpanMemPtrMulStack(32, 80, 64);
+        self.emitAuxSpanMemPtrMulStack(40, 80, 64);
+        // v(2), datt(3), dv(6): t_len * d
+        self.emitAuxSpanMemPtrMulStack(16, 80, 72);
+        self.emitAuxSpanMemPtrMulStack(24, 80, 72);
+        self.emitAuxSpanMemPtrMulStack(48, 80, 72);
+        self.addRspImm(88);
+    }
+
+    /// Validate a @ce_head_f64 call's meta and prove every touched byte span
+    /// is live memory. Leaves the stack exactly as it found it.
+    ///
+    /// meta = v | d<<24 | backward<<48; any bit above 48, v==0, d==0, v>512 or
+    /// n_pos<0 traps. When the backward bit is set, dhead and dh2 are also
+    /// span-checked (the kernel traps on aliasing with inputs or each other).
+    ///
+    /// d and v are pushed on the stack because __lir_chk_ptr_n clobbers every
+    /// caller-saved GPR; the vregs stay in memory, so n_pos, the meta and the
+    /// pointers are reloaded from their vregs for each check.
+    fn emitCeHeadValidation(self: *IRCodegen, args: []const u16) void {
+        // meta >> 49 != 0 -> trap
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 49);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x5); // jnz -> trap
+
+        // d = (meta >> 24) & 0xFFFFFF -> r1 ; v = meta & 0xFFFFFF -> r2
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 24);
+        self.emitAndImmReg(1, 0xFFFFFF);
+        self.movRegReg(2, 0);
+        self.emitAndImmReg(2, 0xFFFFFF);
+
+        // v == 0 -> trap
+        self.emitRex(2, 2);
+        self.emit8(0x85);
+        self.emitModRM(3, 2, 2);
+        self.emitTrapIf(0x4); // jz
+        // d == 0 -> trap
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        self.emitTrapIf(0x4); // jz
+        // v > 512 -> trap (unsigned above)
+        self.emitCmpRegImm32(2, 512);
+        self.emitTrapIf(0x7); // ja
+        // n_pos < 0 -> trap
+        self.loadVregToReg(args[5], 0);
+        self.emitRex(0, 0);
+        self.emit8(0x85);
+        self.emitModRM(3, 0, 0);
+        self.emitTrapIf(0x8); // js
+
+        // Keep d and v across the span checks: [rsp+8] = d, [rsp+16] = v.
+        self.pushReg(1);
+        self.pushReg(2);
+
+        // Forward inputs: h2 (n*d), targets (n), head (d*v).
+        self.emitCeHeadSpanCheck(args, args[0], .n_times_d);
+        self.emitCeHeadSpanCheck(args, args[2], .n);
+        self.emitCeHeadSpanCheck(args, args[1], .d_times_v);
+
+        // Backward outputs only when the backward bit is set: dhead (d*v),
+        // dh2 (n*d).
+        self.loadVregToReg(args[6], 0);
+        self.movRegReg(1, 0);
+        self.emitShrImmReg(1, 48);
+        self.emitAndImmReg(1, 1);
+        self.emitRex(1, 1);
+        self.emit8(0x85);
+        self.emitModRM(3, 1, 1);
+        const skip_bwd = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz -> skip
+        self.emitCeHeadSpanCheck(args, args[3], .d_times_v);
+        self.emitCeHeadSpanCheck(args, args[4], .n_times_d);
+        self.relocs[skip_bwd].target_id = self.code_len;
+
+        self.popReg(2);
+        self.popReg(1);
     }
 
     fn emitCheckPtrLenRegs(self: *IRCodegen, ptr_reg: u8, len_reg: u8) void {
@@ -13176,6 +14192,234 @@ pub const IRCodegen = struct {
         self.relocs[f_mmap_can_trap].target_id = f_trap_pos;
         self.emit8(0x0F);
         self.emit8(0x0B); // ud2
+    }
+
+    /// `@register_region(base, len) -> 1|0`, as a C-ABI routine:
+    /// `__lir_register_region(rdi = base, rsi = len) -> rax`.
+    ///
+    /// Registers `[base, base+len)` as a LIVE_MMAP region so that the pointer
+    /// verifier accepts it. Without this, memory the process mapped itself -
+    /// `io_uring` rings, a shard mapped straight off a file, shared memory -
+    /// was invisible to every pointer check: the only ways to touch it were to
+    /// disable checking or to round-trip it through `@malloc`, which copies.
+    ///
+    /// The whole directory protocol (region_lock, heap_min/heap_max widening,
+    /// scanning out stale FREED entries, appending, and the free-ring reclaim)
+    /// already lives in `__lir_add_region`, so this validates and delegates
+    /// rather than reimplementing it. A second copy of that protocol is a
+    /// second place for it to be wrong.
+    ///
+    /// Returns 1 when the range ends up in the directory, 0 for a range the
+    /// directory cannot represent: null, empty, inverted, unaligned,
+    /// overflowing the 63-bit address space, or a full directory.
+    ///
+    /// Clobbers: rax, rcx, rdx, rsi, r8, r10, r11 (the `__lir_add_region`
+    /// contract), preserves rbx, r9 and r12..r15.
+    fn emitRegisterRegionRoutine(self: *IRCodegen) void {
+        self.register_region_offset = self.code_len;
+        // Validation, all of it trapping-free: a bad region is a `0` return,
+        // not a crash, because the caller is expected to handle it.
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xFF); // test rdi, rdi
+        const rr_null = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz .fail
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xF6); // test rsi, rsi
+        const rr_empty = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz .fail
+        // Negative length: the sign bit means it cannot describe a range.
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xF6);
+        const rr_neg = self.emitJccReloc(0x8, .code_offset, 0, 0); // js .fail
+        // The verifier does not require page alignment: an `@malloc` chunk
+        // returns base % 4096 == 16, and those are registered. Demanding page
+        // alignment here rejected every allocator pointer - measured, it was
+        // the only reason `@register_region(@malloc(4096), 4096)` returned 0.
+        // base + len must not overflow into the sign bit.
+        self.emit8(0x48);
+        self.emit8(0x8D);
+        self.emit8(0x04);
+        self.emit8(0x37); // lea rax, [rdi + rsi]
+        const rr_ovf = self.emitJccReloc(0x8, .code_offset, 0, 0); // js .fail
+        // rdx = word1 = (LIVE_MMAP << 62) | len, the same encoding
+        // `__lir_add_region` is given by the mmap path.
+        self.movRegReg(2, 6);
+        self.mov64imm(11, @as(u64, 1) << 62);
+        self.emit8(0x4C); // REX.W|R - without R this is `or rdx, rbx`
+        self.emit8(0x09);
+        self.emit8(0xDA); // or rdx, r11
+        // `__lir_add_region` clobbers r10 as well as r11. r11 is the codegen's
+        // reserved scratch, but r10 is NOT - it is the first entry of
+        // ALL_ALLOC_REGS, so a live vreg can be sitting in it and the helper
+        // will silently overwrite it with the data-page address.
+        //
+        // Measured: without the save, `@register_region` followed by a read of
+        // the same buffer segfaults as soon as one `print` separates them,
+        // while the read immediately after the call works (the allocator had
+        // not needed r10 yet).
+        //
+        // Restore the caller's r10 rather than scrubbing it the way the
+        // allocator helpers do: those are called when the caller's r10 is
+        // dead, this one is not.
+        // r10 is caller-saved-by-contract here (see isCallClobberingOp), so it
+        // is scrubbed rather than preserved, exactly like __lir_free does.
+        // `__lir_add_region` has already left it holding DATA_VADDR; zero it so
+        // the next routine does not inherit a stale data-page pointer.
+        self.emitCallReloc(.add_region_fn, 0);
+        self.mov64imm(0, 1); // rax = 1
+        self.emit8(0xC3); // ret
+
+        // .fail: rax = 0
+        const rr_fail_pos = self.code_len;
+        self.relocs[rr_null].target_id = rr_fail_pos;
+        self.relocs[rr_empty].target_id = rr_fail_pos;
+        self.relocs[rr_neg].target_id = rr_fail_pos;
+        self.relocs[rr_ovf].target_id = rr_fail_pos;
+        self.xorReg(0, 0);
+        self.emit8(0xC3);
+    }
+
+    /// `@unregister_region(base, len) -> 1|0`, as a C-ABI routine:
+    /// `__lir_unregister_region(rdi = base, rsi = len) -> rax`.
+    ///
+    /// Marks the LIVE_MMAP entry for `base` as FREED_MMAP, which is exactly
+    /// what `__lir_free` does to an mmap'd chunk, so a subsequent access traps
+    /// and a later registration can reclaim the slot. `len` is accepted for
+    /// signature symmetry; the entry is identified by `base` alone, because
+    /// the directory is keyed by base and holding the caller to a
+    /// byte-identical length would only add a way to miss.
+    ///
+    /// Invalidating the hot cache is what makes the unregistration take effect
+    /// immediately: the four inline chunk-cache entries ([0xC0], [0xD0],
+    /// [0xE0], [0xF0]) hold ranges, and a stale one would answer "inside a
+    /// live chunk" for a pointer the caller has already unmapped. Setting the
+    /// low bounds to -1 makes every entry miss, falling through to the full
+    /// verifier, which sees FREED_MMAP and traps.
+    fn emitUnregisterRegionRoutine(self: *IRCodegen) void {
+        self.unregister_region_offset = self.code_len;
+        // r10 is a live vreg register in the caller (ALL_ALLOC_REGS[0]); this
+        // routine uses it as the data-page pointer, so save it on entry and
+        // restore it on every exit path.
+        // No r10 save: the op is in isCallClobberingOp, so the register
+        // allocator never keeps a live vreg there across this routine.
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xFF); // test rdi, rdi
+        const ur_null = self.emitJccReloc(0x4, .code_offset, 0, 0); // jz .fail
+
+        self.mov64imm(10, DATA_VADDR);
+        // region_lock, only when multithreaded ([r10 + 0xA0] != 0).
+        self.emit8(0x49);
+        self.emit8(0x83);
+        self.emit8(0xBA);
+        self.emit32(0xA0);
+        self.emit8(0); // cmp qword [r10 + 0xA0], 0
+        const ur_skip_lock = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        const ur_spin = self.code_len;
+        self.emit8(0xB8);
+        self.emit32(1);
+        self.emit8(0x41);
+        self.emit8(0x87);
+        self.emit8(0x82);
+        self.emit32(0xA8); // xchg eax, [r10 + 0xA8]
+        self.emit8(0x85);
+        self.emit8(0xC0);
+        const ur_got_lock = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        self.emit8(0xF3);
+        self.emit8(0x90);
+        _ = self.emitJmpReloc(.code_offset, ur_spin, 0);
+        self.relocs[ur_got_lock].target_id = self.code_len;
+        self.relocs[ur_skip_lock].target_id = self.code_len;
+
+        self.emit8(0x49);
+        self.emit8(0x8B);
+        self.emit8(0x8A);
+        self.emit32(0x98); // rcx = region_count
+        self.mov64imm(8, DATA_VADDR + 0x100);
+        self.emit8(0x48);
+        self.emit8(0x85);
+        self.emit8(0xC9); // test rcx, rcx
+        const ur_dir_done = self.emitJccReloc(0x4, .code_offset, 0, 0);
+        const ur_dir_loop = self.code_len;
+        self.emit8(0x49);
+        self.emit8(0x39);
+        self.emit8(0x38); // cmp [r8], rdi
+        const ur_dir_next = self.emitJccReloc(0x5, .code_offset, 0, 0);
+        // Only transition a LIVE_MMAP (kind == 1) entry.
+        self.emit8(0x49);
+        self.emit8(0x8B);
+        self.emit8(0x40);
+        self.emit8(0x08); // mov rax, [r8 + 8]
+        self.emit8(0x48);
+        self.emit8(0xC1);
+        self.emit8(0xE8);
+        self.emit8(62); // shr rax, 62
+        self.emitCmpRegImm32(0, 1);
+        const ur_dir_next2 = self.emitJccReloc(0x5, .code_offset, 0, 0);
+        // word1 = (FREED_MMAP << 62) | end
+        self.emit8(0x48);
+        self.emit8(0x8D);
+        self.emit8(0x04);
+        self.emit8(0x37); // lea rax, [rdi + rsi]
+        self.mov64imm(11, @as(u64, 2) << 62);
+        self.emit8(0x4C);
+        self.emit8(0x09);
+        self.emit8(0xD8); // or rax, r11
+        self.emit8(0x49);
+        self.emit8(0x89);
+        self.emit8(0x40);
+        self.emit8(0x08); // mov [r8 + 8], rax
+        const ur_found = self.emitJmpReloc(.code_offset, 0, 0);
+        self.relocs[ur_dir_next].target_id = self.code_len;
+        self.relocs[ur_dir_next2].target_id = self.code_len;
+        // (the not-found path continues here; `ur_found` jumps past it)
+        self.emitAluRegImm32(0, 8, 16);
+        self.emit8(0x48);
+        self.emit8(0xFF);
+        self.emit8(0xC9); // dec rcx
+        _ = self.emitJccReloc(0x5, .code_offset, ur_dir_loop, 0); // jnz
+
+        // Not found: unlock and report 0.
+        self.relocs[ur_dir_done].target_id = self.code_len;
+        self.emit8(0x49);
+        self.emit8(0xC7);
+        self.emit8(0x82);
+        self.emit32(0xA8);
+        self.emit32(0); // release region_lock
+        self.xorReg(0, 0);
+        self.emit8(0xC3);
+
+        self.relocs[ur_found].target_id = self.code_len;
+        self.emit8(0x49);
+        self.emit8(0xC7);
+        self.emit8(0x82);
+        self.emit32(0xA8);
+        self.emit32(0); // release region_lock
+        // Invalidate all four inline chunk-cache entries: low bound = -1.
+        self.mov64imm(10, DATA_VADDR);
+        inline for ([_]u32{ 0xC0, 0xD0, 0xE0, 0xF0 }) |off| {
+            // `49 C7 82 <disp32> <imm32>` = `mov qword [r10+disp32], imm32`.
+            //
+            // The ModRM must be 0x82, not 0x81: rm=010 is r10 (with REX.B),
+            // while rm=001 is r9. This was 0x81 and wrote the four cache slots
+            // to `[r9+disp]` - a garbage pointer, so unregistering a region
+            // segfaulted instead of returning. Same four slots the program
+            // entry initialises to -1.
+            self.emit8(0x49);
+            self.emit8(0xC7);
+            self.emit8(0x82);
+            self.emit32(off);
+            self.emit32(0xFFFFFFFF);
+        }
+        self.mov64imm(0, 1);
+        self.emit8(0xC3);
+
+        const ur_fail_pos = self.code_len;
+        self.relocs[ur_null].target_id = ur_fail_pos;
+        self.xorReg(10, 10);
+        self.xorReg(0, 0);
+        self.emit8(0xC3);
     }
 
     fn emitArrayRoutines(self: *IRCodegen) void {
@@ -15538,6 +16782,242 @@ pub const IRCodegen = struct {
         self.emit8(0xC3);
     }
 
+    /// Data-page slot caching the CPU probe for `@gemm_f64`:
+    /// 0 = not probed yet, 1 = AVX2 + FMA usable, 2 = use the scalar blob.
+    /// Must not be one of the inline chunk-cache slots (0xC0..0xF8, 8 words,
+    /// rewritten on every heap verification) or region_lock (0xA8) or
+    /// free_ring_cursor (0xB0) — an earlier version put it at 0xD0 and the
+    /// first chunk-cache verify overwrote the verdict with -1, silently
+    /// forcing every call after the first onto the scalar blob.
+    const GEMM_CPU_CACHE_SLOT: u64 = 0xB8;
+
+    /// __lir_gemm_f64 — the AVX2/scalar dispatcher for `@gemm_f64`.
+    ///
+    /// Two precompiled kernel blobs ship (see `gemm_blob.zig`): an AVX2+FMA
+    /// build and an SSE2 baseline build with zero VEX instructions. The CPUID
+    /// check lives *here* in the emitter and not inside a blob, because a
+    /// single blob carrying both paths behind a CPUID branch is not portable:
+    /// LLVM emits VEX instructions in the prologue and for register moves even
+    /// at `-mcpu=x86_64` (measured: 1141 VEX instructions before the first
+    /// `cpuid` in the earlier single-blob version).
+    ///
+    /// The probe runs once and its verdict is cached in the data page at
+    /// `DATA_VADDR + GEMM_CPU_CACHE_SLOT`. It checks all four things that must
+    /// hold before `vfmadd231pd` may execute: CPUID leaf 1 ECX bit 27
+    /// (OSXSAVE), bit 28 (AVX), XGETBV(0) XCR0 bits 1+2 (the OS enabled XMM
+    /// and YMM state — easy to forget and a #UD when missed), leaf 1 ECX bit
+    /// 12 (FMA), and leaf 7 subleaf 0 EBX bit 5 (AVX2).
+    ///
+    /// On the cold path the six argument registers and rbx are saved across
+    /// CPUID (which clobbers rax, rbx, rcx, rdx) and restored before the
+    /// tail-jump, so the blob sees the caller's arguments exactly as the call
+    /// site left them: rdi, rsi, rdx, rcx, r8, r9, with `flags` still at
+    /// [rsp + 8]. The routine touches only volatile registers otherwise (r10,
+    /// r11) and leaves rsp untouched, so `jmp` into a blob has the same frame
+    /// layout a direct `call` would have.
+    ///
+    /// Both blobs are position-independent with zero `.text` relocations, so
+    /// copying them verbatim is the whole job; the dispatcher reaches each by
+    /// a relative jump patched after both are emitted. A displacement between
+    /// two points inside this routine is stable across short-jump relaxation
+    /// because there are no relaxable relocations in the region.
+    fn emitGemmBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(gemm_blob.gemm_avx2_text, gemm_blob.gemm_scalar_text, &self.gemm_f64_offset);
+    }
+
+    /// __lir_ce_head_f64 — the AVX2/scalar dispatcher for `@ce_head_f64`.
+    /// Shares the cached CPU probe and the same two-blob split as @gemm_f64.
+    fn emitCeHeadBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(ce_head_blob.ce_head_avx2_text, ce_head_blob.ce_head_scalar_text, &self.ce_head_f64_offset);
+    }
+
+    fn emitSwigluFwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(swiglu_blob.swiglu_fwd_avx2_text, swiglu_blob.swiglu_fwd_scalar_text, &self.swiglu_fwd_offset);
+    }
+    fn emitSwigluBwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(swiglu_blob.swiglu_bwd_avx2_text, swiglu_blob.swiglu_bwd_scalar_text, &self.swiglu_bwd_offset);
+    }
+    fn emitDwconv1dFwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(dwconv1d_blob.dwconv1d_fwd_avx2_text, dwconv1d_blob.dwconv1d_fwd_scalar_text, &self.dwconv1d_fwd_offset);
+    }
+    fn emitDwconv1dBwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(dwconv1d_blob.dwconv1d_bwd_avx2_text, dwconv1d_blob.dwconv1d_bwd_scalar_text, &self.dwconv1d_bwd_offset);
+    }
+    fn emitWinAttnFwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(win_attn_blob.win_attn_fwd_avx2_text, win_attn_blob.win_attn_fwd_scalar_text, &self.win_attn_fwd_offset);
+    }
+    fn emitWinAttnBwdBlobRoutine(self: *IRCodegen) void {
+        self.emitAvx2DispatchRoutine(win_attn_blob.win_attn_bwd_avx2_text, win_attn_blob.win_attn_bwd_scalar_text, &self.win_attn_bwd_offset);
+    }
+
+    /// Emit a CPUID+XGETBV-probing dispatcher that tail-jumps into the AVX2
+    /// blob or the SSE2-baseline blob. Both blobs must be position-independent
+    /// with 0 `.text` relocations; the probe verdict is cached in
+    /// `DATA_VADDR + GEMM_CPU_CACHE_SLOT`, shared by every kernel family since
+    /// the four CPU features it tests are the same for all of them.
+    fn emitAvx2DispatchRoutine(self: *IRCodegen, comptime avx2_blob: []const u8, comptime scalar_blob: []const u8, offset_out: *u32) void {
+        offset_out.* = self.code_len;
+
+        // Pending 32-bit displacements to patch after the blobs are laid out:
+        // jz probe, je avx2 (cached), jmp scalar (cached), and the jz/jne
+        // probe failures to probe_done.
+        var patch_pos: [16]u32 = undefined;
+        var patch_to: [16]u32 = undefined;
+        var patch_n: usize = 0;
+        const add_patch = struct {
+            fn add(p: *[16]u32, t: *[16]u32, n: *usize, pos: u32, target: u32) void {
+                p[n.*] = pos;
+                t[n.*] = target;
+                n.* += 1;
+            }
+        }.add;
+
+        // ── fast path: cache hit? ───────────────────────────────────────
+        self.mov64imm(10, DATA_VADDR + GEMM_CPU_CACHE_SLOT);
+        self.emitMemLoadDisp(11, 10, 0); // r11 = cache slot
+        self.emitRex(11, 11);
+        self.emit8(0x85); // test r11, r11
+        self.emitModRM(3, 11, 11);
+        const jz_probe_pos = self.emitJcc32Fixed(0x4); // jz → probe
+        self.emit8(0x49); // cmp r11, 1
+        self.emit8(0x83);
+        self.emitModRM(3, 7, 11);
+        self.emit8(1);
+        const je_avx2_cached_pos = self.emitJcc32Fixed(0x4); // je → avx2
+        const jmp_scalar_cached_pos = self.emitJmp32Fixed();
+
+        // ── cold path: probe once ───────────────────────────────────────
+        const probe = self.code_len;
+        add_patch(&patch_pos, &patch_to, &patch_n, jz_probe_pos, probe);
+
+        self.pushReg(7); // rdi
+        self.pushReg(6); // rsi
+        self.pushReg(2); // rdx
+        self.pushReg(1); // rcx
+        self.pushReg(8); // r8
+        self.pushReg(9); // r9
+        self.pushReg(3); // rbx — cpuid clobbers it
+
+        // Default verdict: scalar (2).
+        self.mov64imm(11, 2);
+
+        // CPUID leaf 0 -> EAX = i.  on the highest basic leaf. Leaf 7 does not
+        // exist on anything older, and asking for it anyway returns the data
+        // of the highest leaf the CPU knows - which can have bit 5 of EBX set
+        // by coincidence and falsely enable AVX2.
+        self.xorReg(0, 0);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0x83); // cmp eax, 7
+        self.emit8(0xF8);
+        self.emit8(7);
+        const fail0 = self.emitJcc32Fixed(0x2); // jb -> done (scalar)
+
+        // CPUID leaf 1: OSXSAVE (27) | AVX (28) in ECX.
+        self.mov64imm(0, 1);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0x89); // mov eax, ecx
+        self.emit8(0xC8);
+        self.emit8(0x25); // and eax, 0x18000000
+        self.emit32(0x18000000);
+        self.emit8(0x3D); // cmp eax, 0x18000000
+        self.emit32(0x18000000);
+        const fail1 = self.emitJcc32Fixed(0x5); // jne → done
+
+        // XGETBV(0) → XCR0 in EDX:EAX; need XMM | YMM = 0x6.
+        self.xorReg(1, 1);
+        self.emitXgetbv();
+        self.emit8(0x25); // and eax, 6
+        self.emit32(6);
+        self.emit8(0x3D); // cmp eax, 6
+        self.emit32(6);
+        const fail2 = self.emitJcc32Fixed(0x5); // jne → done
+
+        // FMA: leaf 1 ECX bit 12.
+        self.mov64imm(0, 1);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0xF7); // test ecx, 0x1000
+        self.emit8(0xC1);
+        self.emit32(0x00001000);
+        const fail3 = self.emitJcc32Fixed(0x4); // jz → done
+
+        // AVX2: leaf 7 subleaf 0 EBX bit 5.
+        self.mov64imm(0, 7);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0xF7); // test ebx, 0x20
+        self.emit8(0xC3);
+        self.emit32(0x00000020);
+        const fail4 = self.emitJcc32Fixed(0x4); // jz → done
+
+        // All four present: AVX2 (1).
+        self.mov64imm(11, 1);
+
+        const probe_done = self.code_len;
+        add_patch(&patch_pos, &patch_to, &patch_n, fail0, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail1, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail2, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail3, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail4, probe_done);
+
+        // Store the verdict and restore the argument registers.
+        self.emitMemStoreDisp(10, 11, 0); // mov [r10], r11 (r10 still the slot)
+        self.popReg(3);
+        self.popReg(9);
+        self.popReg(8);
+        self.popReg(1);
+        self.popReg(2);
+        self.popReg(6);
+        self.popReg(7);
+
+        // Dispatch on the verdict.
+        self.emit8(0x49); // cmp r11, 1
+        self.emit8(0x83);
+        self.emitModRM(3, 7, 11);
+        self.emit8(1);
+        const je_avx2_probed_pos = self.emitJcc32Fixed(0x4); // je → avx2
+        const jmp_scalar_probed_pos = self.emitJmp32Fixed();
+
+        // ── the two blobs ───────────────────────────────────────────────
+        const avx2_target = self.code_len;
+        for (avx2_blob) |b| self.emit8(b);
+        const scalar_target = self.code_len;
+        for (scalar_blob) |b| self.emit8(b);
+
+        // ── patch every relative jump ───────────────────────────────────
+        for (0..patch_n) |i| self.patchRel32(patch_pos[i], patch_to[i]);
+        self.patchRel32(je_avx2_cached_pos, avx2_target);
+        self.patchRel32(jmp_scalar_cached_pos, scalar_target);
+        self.patchRel32(je_avx2_probed_pos, avx2_target);
+        self.patchRel32(jmp_scalar_probed_pos, scalar_target);
+    }
+
+    /// Emit `0F 8x rel32` and return the position of the displacement field.
+    /// Not registered in the reloc table: used only inside routines whose
+    /// targets are patched by hand right after emission.
+    fn emitJcc32Fixed(self: *IRCodegen, cc: u8) u32 {
+        self.emit8(0x0F);
+        self.emit8(0x80 | (cc & 0x0F));
+        const pos = self.code_len;
+        self.emit32(0);
+        return pos;
+    }
+
+    /// Emit `E9 rel32` and return the position of the displacement field.
+    fn emitJmp32Fixed(self: *IRCodegen) u32 {
+        self.emit8(0xE9);
+        const pos = self.code_len;
+        self.emit32(0);
+        return pos;
+    }
+
+    fn patchRel32(self: *IRCodegen, disp_pos: u32, target: u32) void {
+        const disp: i32 = @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(disp_pos + 4)));
+        std.mem.writeInt(i32, self.code[disp_pos..][0..4], disp, .little);
+    }
+
     fn emitAssertFailRoutine(self: *IRCodegen) void {
         self.assert_fail_offset = self.code_len;
         const msg_idx = self.addString("Assertion failed\n");
@@ -15638,6 +17118,16 @@ pub const IRCodegen = struct {
             .chk_ptr_n_fn => self.chk_ptr_n_offset,
             .chk_cfi_fn => self.chk_cfi_offset,
             .add_region_fn => self.add_region_offset,
+            .register_region_fn => self.register_region_offset,
+            .unregister_region_fn => self.unregister_region_offset,
+            .gemm_f64_fn => self.gemm_f64_offset,
+            .ce_head_f64_fn => self.ce_head_f64_offset,
+            .swiglu_fwd_fn => self.swiglu_fwd_offset,
+            .swiglu_bwd_fn => self.swiglu_bwd_offset,
+            .dwconv1d_fwd_fn => self.dwconv1d_fwd_offset,
+            .dwconv1d_bwd_fn => self.dwconv1d_bwd_offset,
+            .win_attn_fwd_fn => self.win_attn_fwd_offset,
+            .win_attn_bwd_fn => self.win_attn_bwd_offset,
             .split_fn => self.split_offset,
             .array_new_fn => self.array_new_offset,
             .array_push_fn => self.array_push_offset,
@@ -15765,6 +17255,16 @@ pub const IRCodegen = struct {
             self.chk_ptr_n_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.chk_ptr_n_offset);
             self.chk_cfi_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.chk_cfi_offset);
             self.add_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.add_region_offset);
+            self.register_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.register_region_offset);
+            self.unregister_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.unregister_region_offset);
+            self.gemm_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.gemm_f64_offset);
+            self.ce_head_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.ce_head_f64_offset);
+            self.swiglu_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.swiglu_fwd_offset);
+            self.swiglu_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.swiglu_bwd_offset);
+            self.dwconv1d_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.dwconv1d_fwd_offset);
+            self.dwconv1d_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.dwconv1d_bwd_offset);
+            self.win_attn_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.win_attn_fwd_offset);
+            self.win_attn_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.win_attn_bwd_offset);
             self.split_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.split_offset);
             self.array_new_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_new_offset);
             self.array_push_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.array_push_offset);

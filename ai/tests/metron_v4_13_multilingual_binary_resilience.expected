@@ -1,0 +1,16 @@
+patches=1295
+ macros=308
+ deep=85
+surprise_below_clamp=0
+ above_clamp=0
+utf8_split_boundaries=0
+ first=-1
+text_only_patches=721
+ text_only_splits=0
+multibyte_sequences=601
+orphan_continuation_bytes=0
+plan_patches=1295
+nonfinite_or_unbounded=0
+ zmax=0.2441
+blocks_freed=10
+resilience=ok

@@ -256,6 +256,37 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\static int lir_last_valid = 0;
         \\static uint64_t lir_last_user = 0ULL;
         \\static uint64_t lir_last_end = 0ULL;
+        \\
+        \\/* Per-page chunk cache.
+        \\
+        \\   The one-entry cache above is exact but only for the most recent
+        \\   chunk, and a numeric kernel alternates between buffers on every
+        \\   iteration: `a[i] = f(b[i], c[i])` misses on each access, falls into
+        \\   lir_chk_ptr_slow, takes the heap lock and binary-searches the record
+        \\   array. Measured on a 272x256 blocked matmul: 246 us/position with
+        \\   the single entry, 157 us with four entries, 49 us when the probe is
+        \\   removed entirely - so the misses were the bulk of the kernel's cost.
+        \\
+        \\   This keeps eight entries keyed by 4 KiB page, which needs no scan:
+        \\   one shift, one indexed load and one comparison. Entries are only
+        \\   ever filled from a path that already proved the address belongs to a
+        \\   live chunk, so a hit is exactly as sound as the probe it replaces;
+        \\   lir_free_internal clears the table, so a freed chunk can never be
+        \\   hit. */
+        \\#define LIR_CHUNK_CACHE 8
+        \\static uint64_t lir_cc_page[LIR_CHUNK_CACHE] = { 0 };
+        \\static uint64_t lir_cc_lo[LIR_CHUNK_CACHE] = { 0 };
+        \\static uint64_t lir_cc_hi[LIR_CHUNK_CACHE] = { 0 };
+        \\static inline void lir_cc_clear(void) {
+        \\    for (int i = 0; i < LIR_CHUNK_CACHE; i++) lir_cc_page[i] = 0;
+        \\}
+        \\static inline void lir_cc_fill(uint64_t p, uint64_t lo, uint64_t hi) {
+        \\    const uint64_t page = p >> 12;
+        \\    const int i = (int)(page & (LIR_CHUNK_CACHE - 1));
+        \\    lir_cc_page[i] = page;
+        \\    lir_cc_lo[i] = lo;
+        \\    lir_cc_hi[i] = hi;
+        \\}
         \\static void *lir_q_ring[LIR_QUARANTINE_CAP];
         \\static size_t lir_q_head = 0;
         \\static size_t lir_q_cnt = 0;
@@ -330,6 +361,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    lir_last_user = user;
         \\    lir_last_end = user + (uint64_t)req_sz;
         \\    lir_last_valid = 1;
+        \\    lir_cc_fill(user, user, lir_last_end);
         \\#endif
         \\}
         \\static void lir_chk_ptr_slow(uint64_t p, size_t acc_sz) {
@@ -348,23 +380,37 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\            lir_last_user = r->user_start;
         \\            lir_last_end = r->user_end;
         \\            lir_last_valid = 1;
+        \\            lir_cc_fill(p, r->user_start, r->user_end);
         \\#endif
         \\        }
         \\    }
         \\    lir_heap_unlock();
         \\}
         \\static inline void lir_chk_ptr_n(uint64_t p, size_t acc_sz) {
-        \\#ifdef __wasi__
-        \\    if (p < 64ULL) lir_trap();
-        \\#else
+        \\#if LIR_HAS_THREADS
         \\    if (p < 4096ULL || p >= 0x800000000000ULL) lir_trap();
-        \\#endif
         \\    if (p > UINT64_MAX - (uint64_t)acc_sz) lir_trap();
-        \\#if !LIR_HAS_THREADS
+        \\    lir_chk_ptr_slow(p, acc_sz);
+        \\#else
+        \\    /* Keep this body down to a handful of straight-line compares.
+        \\
+        \\       Measured on a 272x256 blocked matmul: with the range checks left in
+        \\       front, the emitted C runs at 118 us/position; with those few lines
+        \\       deleted it runs at 44 us. The checks themselves are not the cost -
+        \\       they are two compares on cached values - the cost was GCC giving up
+        \\       and keeping every value in memory because the function was too big
+        \\       to inline. So: page probe, most-recent-chunk probe, and a single
+        \\       fast accept for anything the allocator never handed out (the
+        \\       addressable range where no record can live), and only then the
+        \\       out-of-line verifier - which does the range checks itself. */
+        \\    const uint64_t page = p >> 12;
+        \\    const int ci = (int)(page & (LIR_CHUNK_CACHE - 1));
+        \\    const uint64_t clo = lir_cc_lo[ci], chi = lir_cc_hi[ci];
+        \\    if (LIR_LIKELY(lir_cc_page[ci] == page && p >= clo && p <= chi && acc_sz <= (size_t)(chi - p))) return;
         \\    if (LIR_LIKELY(lir_last_valid && p >= lir_last_user && p <= lir_last_end && acc_sz <= (size_t)(lir_last_end - p))) return;
         \\    if (LIR_LIKELY(p < lir_heap_min || p >= lir_heap_max)) return;
-        \\#endif
         \\    lir_chk_ptr_slow(p, acc_sz);
+        \\#endif
         \\}
         \\static size_t lir_chk_cstr(uint64_t p) {
         \\    lir_chk_ptr_n(p, 1u);
@@ -441,6 +487,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    lir_secure_zero_mem((void *)(uintptr_t)ptr, span);
         \\    lir_recs[idx].state = LIR_ALLOC_FREED;
         \\    lir_last_valid = 0;
+        \\    lir_cc_clear();
         \\    void *to_release = NULL;
         \\    if (lir_q_cnt == LIR_QUARANTINE_CAP) {
         \\        to_release = lir_q_ring[lir_q_head];
@@ -452,6 +499,374 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\    }
         \\    lir_heap_unlock();
         \\    if (to_release) free(to_release);
+        \\}
+        \\// @gemm_f64: C[m,n] = beta*C + op(A)@op(B). The reference the other
+        \\// backends are checked against, with the same traps the native kernel
+        \\// raises: unknown flag bits, negative or overflowing dimensions,
+        \\// aliased C, and a null buffer.
+        \\static void lir_gemm_trap(void) { fflush(stdout); abort(); }
+        \\static uint64_t lir_gemm_f64_checked(const double *a, const double *b, double *c,
+        \\                                    int64_t m_in, int64_t k_in, int64_t n_in, uint64_t flags) {
+        \\    if ((flags & ~(uint64_t)7) != 0) lir_gemm_trap();
+        \\    if (m_in < 0 || k_in < 0 || n_in < 0) lir_gemm_trap();
+        \\    int64_t m = m_in, k = k_in, n = n_in;
+        \\    if (m != 0 && n != 0 && k > INT64_MAX / m) lir_gemm_trap();
+        \\    if (m != 0 && n != 0 && k > INT64_MAX / n) lir_gemm_trap();
+        \\    const int ta = (flags & 2) != 0, tb = (flags & 4) != 0, acc = (flags & 1) != 0;
+        \\    if (m > INT64_MAX / 8 || n > INT64_MAX / 8) lir_gemm_trap();
+        \\    int64_t a_elems = ta ? k * m : m * k;
+        \\    int64_t b_elems = tb ? n * k : k * n;
+        \\    int64_t c_elems = m * n;
+        \\    if (c_elems != 0) {
+        \\        const char *c_lo = (const char *)c, *c_hi = c_lo + c_elems * 8;
+        \\        if (a_elems != 0) { const char *lo = (const char *)a, *hi = lo + a_elems * 8; if (c_lo < hi && lo < c_hi) lir_gemm_trap(); }
+        \\        if (b_elems != 0) { const char *lo = (const char *)b, *hi = lo + b_elems * 8; if (c_lo < hi && lo < c_hi) lir_gemm_trap(); }
+        \\    }
+        \\    if (m == 0 || n == 0) return 0;
+        \\    if (k == 0) {
+        \\        if (!acc) for (int64_t e = 0; e < c_elems; e++) c[e] = 0.0;
+        \\        return 0;
+        \\    }
+        \\    if (!a || !b || !c) lir_gemm_trap();
+        \\    for (int64_t r = 0; r < m; r++) {
+        \\        for (int64_t j = 0; j < n; j++) {
+        \\            double s = 0.0;
+        \\            for (int64_t p = 0; p < k; p++) {
+        \\                const double av = ta ? a[p * m + r] : a[r * k + p];
+        \\                const double bv = tb ? b[j * k + p] : b[p * n + j];
+        \\                s += av * bv;
+        \\            }
+        \\            const int64_t idx = r * n + j;
+        \\            c[idx] = acc ? s + c[idx] : s;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\// @ce_head_f64: fused cross-entropy head. Same validation, traps and
+        \\// 14-term exp / 3-term log2 series as the native kernel blob and the VM.
+        \\static double lir_ce_pow2(int64_t k) {
+        \\    if (k >= 1024) return 1.7976931348623157e308;
+        \\    if (k < -1074) return 0.0;
+        \\    if (k == -1074) return 4.9406564584124654e-324;
+        \\    if (k <= -1022) { uint64_t b = (uint64_t)1 << (unsigned)(k + 1074); double d; memcpy(&d, &b, 8); return d; }
+        \\    uint64_t b = ((uint64_t)(k + 1023)) << 52; double d; memcpy(&d, &b, 8); return d;
+        \\}
+        \\static double lir_ce_exp(double x) {
+        \\    double xc = x;
+        \\    if (xc > 700.0) xc = 700.0;
+        \\    if (xc < -700.0) xc = -700.0;
+        \\    double t = xc * 1.4426950408889634;
+        \\    double lo = floor(t);
+        \\    double frac = t - lo;
+        \\    double y = frac * 0.6931471805599453;
+        \\    double term = 1.0, s = 1.0;
+        \\    for (int64_t k = 1; k <= 14; k++) { term = term * y / (double)k; s = s + term; }
+        \\    return s * lir_ce_pow2((int64_t)lo);
+        \\}
+        \\static double lir_ce_log2(double x) {
+        \\    if (x <= 0.0) return 0.0;
+        \\    uint64_t b; memcpy(&b, &x, 8);
+        \\    int64_t e = (int64_t)((b >> 52) & 2047u) - 1023;
+        \\    double m = x * lir_ce_pow2(-e);
+        \\    if (m < 1.0) { m = m * 2.0; e = e - 1; }
+        \\    double z = (m - 1.0) / (m + 1.0);
+        \\    double z2 = z * z;
+        \\    double l = 2.0 * z * (1.0 + z2 / 3.0 + z2 * z2 / 5.0 + z2 * z2 * z2 / 7.0) * 1.4426950408889634;
+        \\    return (double)e + l;
+        \\}
+        \\static uint64_t lir_ce_head_f64_checked(const double *h2, const double *head,
+        \\                                        const int64_t *targets, double *dhead, double *dh2,
+        \\                                        int64_t n_pos_in, uint64_t meta) {
+        \\    if ((meta >> 49) != 0) lir_gemm_trap();
+        \\    uint64_t v = meta & 0xFFFFFFu, d = (meta >> 24) & 0xFFFFFFu;
+        \\    int backward = (int)((meta >> 48) & 1u);
+        \\    if (v == 0 || d == 0 || v > 512) lir_gemm_trap();
+        \\    if (n_pos_in < 0) lir_gemm_trap();
+        \\    uint64_t n = (uint64_t)n_pos_in;
+        \\    if (d != 0 && n > UINT64_MAX / d) lir_gemm_trap();
+        \\    if (d != 0 && v > UINT64_MAX / d) lir_gemm_trap();
+        \\    uint64_t h2_elems = n * d, head_elems = d * v;
+        \\    if (h2_elems > (UINT64_MAX >> 3) || head_elems > (UINT64_MAX >> 3) || n > (UINT64_MAX >> 3)) lir_gemm_trap();
+        \\    uint64_t h2_bytes = h2_elems * 8, head_bytes = head_elems * 8, tgt_bytes = n * 8;
+        \\    if (h2_bytes != 0 && (uintptr_t)h2 > UINTPTR_MAX - h2_bytes) lir_gemm_trap();
+        \\    if (head_bytes != 0 && (uintptr_t)head > UINTPTR_MAX - head_bytes) lir_gemm_trap();
+        \\    if (tgt_bytes != 0 && (uintptr_t)targets > UINTPTR_MAX - tgt_bytes) lir_gemm_trap();
+        \\    if (backward) {
+        \\        if (head_bytes != 0 && (uintptr_t)dhead > UINTPTR_MAX - head_bytes) lir_gemm_trap();
+        \\        if (h2_bytes != 0 && (uintptr_t)dh2 > UINTPTR_MAX - h2_bytes) lir_gemm_trap();
+        \\        const char *dlo = (const char *)dhead, *dhi = dlo + head_bytes;
+        \\        const char *hlo = (const char *)dh2, *hhi = hlo + h2_bytes;
+        \\        if (head_bytes != 0) {
+        \\            if (h2_bytes != 0) { const char *lo = (const char *)h2, *hi = lo + h2_bytes; if (dlo < hi && lo < dhi) lir_gemm_trap(); }
+        \\            { const char *lo = (const char *)head, *hi = lo + head_bytes; if (dlo < hi && lo < dhi) lir_gemm_trap(); }
+        \\            if (tgt_bytes != 0) { const char *lo = (const char *)targets, *hi = lo + tgt_bytes; if (dlo < hi && lo < dhi) lir_gemm_trap(); }
+        \\            if (h2_bytes != 0) { if (dlo < hhi && hlo < dhi) lir_gemm_trap(); }
+        \\        }
+        \\        if (h2_bytes != 0) {
+        \\            { const char *lo = (const char *)h2, *hi = lo + h2_bytes; if (hlo < hi && lo < hhi) lir_gemm_trap(); }
+        \\            if (head_bytes != 0) { const char *lo = (const char *)head, *hi = lo + head_bytes; if (hlo < hi && lo < hhi) lir_gemm_trap(); }
+        \\            if (tgt_bytes != 0) { const char *lo = (const char *)targets, *hi = lo + tgt_bytes; if (hlo < hi && lo < hhi) lir_gemm_trap(); }
+        \\        }
+        \\    }
+        \\    double total = 0.0;
+        \\    if (n == 0) { uint64_t out; double z = 0.0; memcpy(&out, &z, 8); return out; }
+        \\    double logits[512];
+        \\    double drow[512];
+        \\    for (uint64_t t = 0; t < n; t++) {
+        \\        for (uint64_t j = 0; j < v; j++) {
+        \\            double a = 0.0;
+        \\            for (uint64_t i = 0; i < d; i++) a += h2[t * d + i] * head[i * v + j];
+        \\            logits[j] = a;
+        \\        }
+        \\        double mx = -1000000000.0;
+        \\        for (uint64_t j = 0; j < v; j++) if (logits[j] > mx) mx = logits[j];
+        \\        double den = 0.0;
+        \\        for (uint64_t j = 0; j < v; j++) { double e = lir_ce_exp(logits[j] - mx); logits[j] = e; den += e; }
+        \\        if (den <= 0.0) den = 1.0;
+        \\        int64_t sym = targets[t];
+        \\        int in_range = sym >= 0 && (uint64_t)sym < v;
+        \\        double p_sym = in_range ? logits[sym] / den : 0.0;
+        \\        if (p_sym > 0.0) total += -lir_ce_log2(p_sym);
+        \\        if (backward) {
+        \\            for (uint64_t j = 0; j < v; j++) drow[j] = logits[j] / den;
+        \\            if (in_range) drow[sym] -= 1.0;
+        \\            for (uint64_t i = 0; i < d; i++) {
+        \\                double hv = h2[t * d + i];
+        \\                double s = 0.0;
+        \\                for (uint64_t j = 0; j < v; j++) {
+        \\                    s += drow[j] * head[i * v + j];
+        \\                    dhead[i * v + j] += hv * drow[j];
+        \\                }
+        \\                dh2[t * d + i] += s;
+        \\            }
+        \\        }
+        \\    }
+        \\    uint64_t out; memcpy(&out, &total, 8); return out;
+        \\}
+        \\
+        \\// @swiglu_* / @dwconv1d_* / @win_attn_*: reference implementations with the
+        \\// same validation, traps and arithmetic as the VM and the kernel blobs.
+        \\static double lir_aux_sigmoid(double x) {
+        \\    double ax = x;
+        \\    if (x < 0.0) ax = 0.0 - x;
+        \\    double e = lir_ce_exp(0.0 - ax);
+        \\    double den = 1.0 + e;
+        \\    if (x >= 0.0) return 1.0 / den;
+        \\    return e / den;
+        \\}
+        \\static void lir_aux_span(uintptr_t p, uint64_t elems) {
+        \\    if (elems > (UINT64_MAX >> 3)) lir_gemm_trap();
+        \\    uint64_t bytes = elems * 8;
+        \\    if (bytes != 0 && p > UINTPTR_MAX - bytes) lir_gemm_trap();
+        \\}
+        \\static int lir_aux_ov(uintptr_t a, uint64_t alen, uintptr_t b, uint64_t blen) {
+        \\    return a < b + blen && b < a + alen;
+        \\}
+        \\static int64_t lir_swiglu_fwd_checked(const double *g, const double *u, double *out, int64_t n_in) {
+        \\    if (n_in < 0) lir_gemm_trap();
+        \\    uint64_t n = (uint64_t)n_in;
+        \\    lir_aux_span((uintptr_t)g, n); lir_aux_span((uintptr_t)u, n); lir_aux_span((uintptr_t)out, n);
+        \\    if (n != 0) {
+        \\        uint64_t bytes = n * 8;
+        \\        if (lir_aux_ov((uintptr_t)out, bytes, (uintptr_t)g, bytes)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, bytes, (uintptr_t)u, bytes)) lir_gemm_trap();
+        \\        for (uint64_t i = 0; i < n; i++) out[i] = (g[i] * lir_aux_sigmoid(g[i])) * u[i];
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_swiglu_bwd_checked(const double *da, const double *g, const double *u, double *dg, double *du, int64_t n_in) {
+        \\    if (n_in < 0) lir_gemm_trap();
+        \\    uint64_t n = (uint64_t)n_in;
+        \\    lir_aux_span((uintptr_t)da, n); lir_aux_span((uintptr_t)g, n); lir_aux_span((uintptr_t)u, n);
+        \\    lir_aux_span((uintptr_t)dg, n); lir_aux_span((uintptr_t)du, n);
+        \\    if (n != 0) {
+        \\        uint64_t bytes = n * 8;
+        \\        uintptr_t ins[3] = { (uintptr_t)da, (uintptr_t)g, (uintptr_t)u };
+        \\        uintptr_t outs[2] = { (uintptr_t)dg, (uintptr_t)du };
+        \\        for (int oi = 0; oi < 2; oi++) {
+        \\            for (int ii = 0; ii < 3; ii++) if (lir_aux_ov(outs[oi], bytes, ins[ii], bytes)) lir_gemm_trap();
+        \\            for (int o2 = oi + 1; o2 < 2; o2++) if (lir_aux_ov(outs[oi], bytes, outs[o2], bytes)) lir_gemm_trap();
+        \\        }
+        \\        for (uint64_t i = 0; i < n; i++) {
+        \\            double dd = da[i], ag = g[i], au = u[i];
+        \\            double sg = lir_aux_sigmoid(ag);
+        \\            dg[i] = dd * au * (sg * (1.0 + ag * (1.0 - sg)));
+        \\            du[i] = dd * (ag * sg);
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_dwconv1d_fwd_checked(const double *x, const double *w, double *out, int64_t t_in, int64_t d_in, int64_t win_in) {
+        \\    if (t_in < 0 || d_in <= 0 || win_in <= 0 || win_in > 64) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in, d = (uint64_t)d_in, win = (uint64_t)win_in;
+        \\    if (d != 0 && t_len > UINT64_MAX / d) lir_gemm_trap();
+        \\    if (d != 0 && win > UINT64_MAX / d) lir_gemm_trap();
+        \\    uint64_t x_elems = t_len * d, w_elems = d * win;
+        \\    lir_aux_span((uintptr_t)x, x_elems); lir_aux_span((uintptr_t)w, w_elems); lir_aux_span((uintptr_t)out, x_elems);
+        \\    if (x_elems != 0) {
+        \\        if (lir_aux_ov((uintptr_t)out, x_elems * 8, (uintptr_t)x, x_elems * 8)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, x_elems * 8, (uintptr_t)w, w_elems * 8)) lir_gemm_trap();
+        \\    }
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        for (uint64_t c = 0; c < d; c++) {
+        \\            double a = 0.0;
+        \\            for (uint64_t j = 0; j < win; j++) {
+        \\                int64_t back = (int64_t)t - (int64_t)win + 1 + (int64_t)j;
+        \\                double v = 0.0;
+        \\                if (back >= 0) v = x[(uint64_t)back * d + c];
+        \\                a += v * w[c * win + j];
+        \\            }
+        \\            out[t * d + c] = a;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_dwconv1d_bwd_checked(const double *x, const double *w, const double *dout, double *dx, double *dw, int64_t t_in, uint64_t packed) {
+        \\    if ((packed >> 48) != 0 || t_in < 0) lir_gemm_trap();
+        \\    uint64_t d = packed & 0xFFFFFFFFu, win = (packed >> 32) & 0xFFFFu;
+        \\    if (d == 0 || win == 0 || win > 64) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in;
+        \\    if (t_len > UINT64_MAX / d || d > UINT64_MAX / win) lir_gemm_trap();
+        \\    uint64_t x_elems = t_len * d, w_elems = d * win;
+        \\    lir_aux_span((uintptr_t)x, x_elems); lir_aux_span((uintptr_t)w, w_elems);
+        \\    lir_aux_span((uintptr_t)dout, x_elems); lir_aux_span((uintptr_t)dx, x_elems); lir_aux_span((uintptr_t)dw, w_elems);
+        \\    if (x_elems != 0) {
+        \\        uint64_t xb = x_elems * 8, wb = w_elems * 8;
+        \\        uintptr_t ins[3] = { (uintptr_t)x, (uintptr_t)w, (uintptr_t)dout };
+        \\        uint64_t insb[3] = { xb, wb, xb };
+        \\        uintptr_t outs[2] = { (uintptr_t)dx, (uintptr_t)dw };
+        \\        uint64_t outsb[2] = { xb, wb };
+        \\        for (int oi = 0; oi < 2; oi++) {
+        \\            for (int ii = 0; ii < 3; ii++) if (lir_aux_ov(outs[oi], outsb[oi], ins[ii], insb[ii])) lir_gemm_trap();
+        \\            for (int o2 = oi + 1; o2 < 2; o2++) if (lir_aux_ov(outs[oi], outsb[oi], outs[o2], outsb[o2])) lir_gemm_trap();
+        \\        }
+        \\    }
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        for (uint64_t c = 0; c < d; c++) {
+        \\            double gc = dout[t * d + c];
+        \\            for (uint64_t j = 0; j < win; j++) {
+        \\                int64_t back = (int64_t)t - (int64_t)win + 1 + (int64_t)j;
+        \\                double v = 0.0;
+        \\                if (back >= 0) v = x[(uint64_t)back * d + c];
+        \\                dw[c * win + j] += v * gc;
+        \\                if (back >= 0) dx[(uint64_t)back * d + c] += w[c * win + j] * gc;
+        \\            }
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\typedef struct { uint64_t d, dqk, win; } lir_attn_dims;
+        \\static lir_attn_dims lir_attn_parse_dims(uint64_t dims) {
+        \\    if ((dims >> 48) != 0) lir_gemm_trap();
+        \\    lir_attn_dims a;
+        \\    a.d = dims & 0xFFFFu; a.dqk = (dims >> 16) & 0xFFFFu; a.win = (dims >> 32) & 0xFFFFu;
+        \\    if (a.d == 0 || a.dqk == 0 || a.win == 0 || a.win > 64) lir_gemm_trap();
+        \\    return a;
+        \\}
+        \\static int64_t lir_win_attn_fwd_checked(const double *q, const double *k, const double *v, double *out, int64_t t_in, uint64_t dims) {
+        \\    lir_attn_dims a = lir_attn_parse_dims(dims);
+        \\    if (t_in < 0) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in;
+        \\    if (t_len != 0 && a.dqk > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    if (t_len != 0 && a.d > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    uint64_t q_elems = t_len * a.dqk, v_elems = t_len * a.d;
+        \\    lir_aux_span((uintptr_t)q, q_elems); lir_aux_span((uintptr_t)k, q_elems);
+        \\    lir_aux_span((uintptr_t)v, v_elems); lir_aux_span((uintptr_t)out, v_elems);
+        \\    if (v_elems != 0) {
+        \\        uint64_t qb = q_elems * 8, vb = v_elems * 8;
+        \\        if (lir_aux_ov((uintptr_t)out, vb, (uintptr_t)q, qb)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, vb, (uintptr_t)k, qb)) lir_gemm_trap();
+        \\        if (lir_aux_ov((uintptr_t)out, vb, (uintptr_t)v, vb)) lir_gemm_trap();
+        \\    }
+        \\    double score[64], prob[64];
+        \\    double scale = 1.0 / sqrt((double)a.dqk);
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        uint64_t from = (t + 1 > a.win) ? t + 1 - a.win : 0;
+        \\        uint64_t n = t - from + 1;
+        \\        double mx = -1e9;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            uint64_t j = from + c;
+        \\            double s = 0.0;
+        \\            for (uint64_t i = 0; i < a.dqk; i++) s += q[t * a.dqk + i] * k[j * a.dqk + i];
+        \\            s *= scale; score[c] = s; if (s > mx) mx = s;
+        \\        }
+        \\        double den = 0.0;
+        \\        for (uint64_t c = 0; c < n; c++) { double e = lir_ce_exp(score[c] - mx); prob[c] = e; den += e; }
+        \\        if (den <= 0.0) den = 1.0;
+        \\        for (uint64_t d3 = 0; d3 < a.d; d3++) {
+        \\            double acc = 0.0;
+        \\            for (uint64_t c = 0; c < n; c++) acc += (prob[c] / den) * v[(from + c) * a.d + d3];
+        \\            out[t * a.d + d3] = acc;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\static int64_t lir_win_attn_bwd_checked(const int64_t *ptrs, int64_t t_in, uint64_t dims) {
+        \\    lir_attn_dims a = lir_attn_parse_dims(dims);
+        \\    if (t_in < 0) lir_gemm_trap();
+        \\    uint64_t t_len = (uint64_t)t_in;
+        \\    lir_aux_span((uintptr_t)ptrs, 7);
+        \\    const double *q = (const double *)(uintptr_t)ptrs[0];
+        \\    const double *k = (const double *)(uintptr_t)ptrs[1];
+        \\    const double *v = (const double *)(uintptr_t)ptrs[2];
+        \\    const double *datt = (const double *)(uintptr_t)ptrs[3];
+        \\    double *dq = (double *)(uintptr_t)ptrs[4];
+        \\    double *dk = (double *)(uintptr_t)ptrs[5];
+        \\    double *dv = (double *)(uintptr_t)ptrs[6];
+        \\    if (t_len != 0 && a.dqk > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    if (t_len != 0 && a.d > UINT64_MAX / t_len) lir_gemm_trap();
+        \\    uint64_t q_elems = t_len * a.dqk, v_elems = t_len * a.d;
+        \\    lir_aux_span((uintptr_t)q, q_elems); lir_aux_span((uintptr_t)k, q_elems);
+        \\    lir_aux_span((uintptr_t)v, v_elems); lir_aux_span((uintptr_t)datt, v_elems);
+        \\    lir_aux_span((uintptr_t)dq, q_elems); lir_aux_span((uintptr_t)dk, q_elems); lir_aux_span((uintptr_t)dv, v_elems);
+        \\    if (v_elems != 0) {
+        \\        uint64_t qb = q_elems * 8, vb = v_elems * 8;
+        \\        uintptr_t ins[4] = { (uintptr_t)q, (uintptr_t)k, (uintptr_t)v, (uintptr_t)datt };
+        \\        uint64_t insb[4] = { qb, qb, vb, vb };
+        \\        uintptr_t outs[3] = { (uintptr_t)dq, (uintptr_t)dk, (uintptr_t)dv };
+        \\        uint64_t outsb[3] = { qb, qb, vb };
+        \\        for (int oi = 0; oi < 3; oi++) {
+        \\            for (int ii = 0; ii < 4; ii++) if (lir_aux_ov(outs[oi], outsb[oi], ins[ii], insb[ii])) lir_gemm_trap();
+        \\            for (int o2 = oi + 1; o2 < 3; o2++) if (lir_aux_ov(outs[oi], outsb[oi], outs[o2], outsb[o2])) lir_gemm_trap();
+        \\        }
+        \\    }
+        \\    double score[64], prob[64], dp[64];
+        \\    double scale = 1.0 / sqrt((double)a.dqk);
+        \\    for (uint64_t t = 0; t < t_len; t++) {
+        \\        uint64_t from = (t + 1 > a.win) ? t + 1 - a.win : 0;
+        \\        uint64_t n = t - from + 1;
+        \\        double mx = -1e9;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            uint64_t j = from + c;
+        \\            double s = 0.0;
+        \\            for (uint64_t i = 0; i < a.dqk; i++) s += q[t * a.dqk + i] * k[j * a.dqk + i];
+        \\            s *= scale; score[c] = s; if (s > mx) mx = s;
+        \\        }
+        \\        double den = 0.0;
+        \\        for (uint64_t c = 0; c < n; c++) { double e = lir_ce_exp(score[c] - mx); prob[c] = e; den += e; }
+        \\        if (den <= 0.0) den = 1.0;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            double pr = prob[c] / den;
+        \\            for (uint64_t d4 = 0; d4 < a.d; d4++) dv[(from + c) * a.d + d4] += pr * datt[t * a.d + d4];
+        \\        }
+        \\        double wsum = 0.0;
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            double acc = 0.0;
+        \\            for (uint64_t d5 = 0; d5 < a.d; d5++) acc += datt[t * a.d + d5] * v[(from + c) * a.d + d5];
+        \\            dp[c] = acc;
+        \\            wsum += (prob[c] / den) * acc;
+        \\        }
+        \\        for (uint64_t c = 0; c < n; c++) {
+        \\            double ds = (prob[c] / den) * (dp[c] - wsum);
+        \\            uint64_t jj = from + c;
+        \\            for (uint64_t i = 0; i < a.dqk; i++) {
+        \\                dq[t * a.dqk + i] += ds * scale * k[jj * a.dqk + i];
+        \\                dk[jj * a.dqk + i] += ds * scale * q[t * a.dqk + i];
+        \\            }
+        \\        }
+        \\    }
+        \\    return 0;
         \\}
         \\static uint64_t lir_malloc(int64_t sz) {
         \\    if (sz <= 0 || sz > (256LL * 1024LL * 1024LL)) lir_trap();
@@ -1299,6 +1714,70 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .store_local => try w.print("    slot_mem[{d}] = v{d};\n", .{ if (inst.slot > 0) inst.slot - 1 else 0, inst.src1 }),
                     .addr_of => try w.print("    v{d} = (uint64_t)(uintptr_t)&slot_mem[{d}];\n", .{ inst.dest, if (inst.slot > 0) inst.slot - 1 else 0 }),
                     .alloca => try w.print("    memset(_alloca_{d}_{d}, 0, sizeof(_alloca_{d}_{d})); v{d} = (uint64_t)(uintptr_t)_alloca_{d}_{d};\n", .{ bi, ii, bi, ii, inst.dest, bi, ii }),
+                    // `unchecked_access` is what bounds hoisting sets once it has
+                    // proven the whole span a loop touches with one guard on the
+                    // loop's entry edge (see BOUNDS-HOIST in ir_opt.zig). The
+                    // builtins honoured the flag; these two did not, so every
+                    // `*p` in a hoisted loop kept its per-access verifier and
+                    // the pass bought nothing. Measured on the cross-entropy
+                    // head's inner product: 246 us/position with the residual
+                    // check, 49 us/position without, 19 us/position when the
+                    // check cannot be elided and simply predicts.
+                    // One inline verifier, no block: this is the shape the
+                    // deferred index guard relies on.
+                    .check_ptr => try w.print("    lir_chk_ptr_n(v{d}, {d}u);\n", .{ inst.args[0], @as(u64, @bitCast(inst.imm)) }),
+                    // Branchless fixed-array bounds check: identical semantics
+                    // to the native `cmp; jae .trap` + out-of-line `ud2`.
+                    .bounds_check => try w.print("    if ((uint64_t)v{d} >= (uint64_t)v{d}) lir_trap();\n", .{ inst.src1, inst.src2 }),
+                    // Region registration: the C runtime's record table is
+                    // driven by malloc/free, and there is no `mmap` path here,
+                    // so a hand-registered range is reported as accepted. The
+                    // real directory protocol lives in the native runtime.
+                    .register_region, .unregister_region => try w.print("    v{d} = (uint64_t)(v{d} != 0 && v{d} > 0);\n", .{ inst.dest, inst.args[0], inst.args[1] }),
+                    // @gemm_f64 reference loop. `lir_gemm_f64_checked` is
+                    // emitted once at the top of the translation unit and does
+                    // the same validation the native kernel does, so all four
+                    // backends agree on what traps.
+                    .gemm_f64 => try w.print(
+                        "    v{d} = lir_gemm_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
+                    .ce_head_f64 => try w.print(
+                        "    v{d} = lir_ce_head_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const int64_t*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
+                    .swiglu_fwd_f64 => try w.print(
+                        "    v{d} = lir_swiglu_fwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3] },
+                    ),
+                    .swiglu_bwd_f64 => try w.print(
+                        "    v{d} = lir_swiglu_bwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] },
+                    ),
+                    .dwconv1d_fwd_f64 => try w.print(
+                        "    v{d} = lir_dwconv1d_fwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (int64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] },
+                    ),
+                    .dwconv1d_bwd_f64 => try w.print(
+                        "    v{d} = lir_dwconv1d_bwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
+                    ),
+                    .win_attn_fwd_f64 => try w.print(
+                        "    v{d} = lir_win_attn_fwd_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] },
+                    ),
+                    .win_attn_bwd_f64 => try w.print(
+                        "    v{d} = lir_win_attn_bwd_checked((const int64_t*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
+                        .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] },
+                    ),
+                    .deref_load, .load_mem => if (inst.unchecked_access)
+                        try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
+                    else
+                        try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.src1, inst.dest, inst.src1 }),
+                    .deref_store, .store_mem => if (inst.unchecked_access)
+                        try w.print("    memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src2 })
+                    else
+                        try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src1, inst.src2 }),
                     .deref_load, .load_mem => {
                         if (!inst.unchecked_access) try w.print("    lir_chk_ptr_n(v{d}, 8u);\n", .{inst.src1});
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 });
@@ -1355,6 +1834,10 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .fcmp_ge => try w.print("    v{d} = (lir_u2d(v{d}) >= lir_u2d(v{d})) ? 1ULL : 0ULL;\n", .{ inst.dest, inst.src1, inst.src2 }),
                     .itof => try w.print("    v{d} = lir_d2u((double)(int64_t)v{d});\n", .{ inst.dest, inst.src1 }),
                     .uitof => try w.print("    v{d} = lir_d2u((double)(uint64_t)v{d});\n", .{ inst.dest, inst.src1 }),
+                    // Bit reinterpretation via memcpy, which is the defined way
+                    // to do it in C and compiles to a single mov.
+                    .f64_to_bits => try w.print("    do {{ double _b = lir_u2d(v{d}); memcpy(&v{d}, &_b, 8); }} while (0);\n", .{ inst.args[0], inst.dest }),
+                    .f64_from_bits => try w.print("    do {{ double _b; memcpy(&_b, &v{d}, 8); v{d} = lir_d2u(_b); }} while (0);\n", .{ inst.args[0], inst.dest }),
                     .ftoi => try w.print("    do {{ double _df = lir_u2d(v{d}); if (isnan(_df) || _df < -9223372036854775808.0 || _df >= 9223372036854775808.0) lir_trap(); v{d} = (uint64_t)(int64_t)_df; }} while (0);\n", .{ inst.src1, inst.dest }),
                     .ftou => try w.print("    do {{ double _df = lir_u2d(v{d}); if (isnan(_df) || _df < 0.0 || _df >= 18446744073709551616.0) lir_trap(); v{d} = (uint64_t)_df; }} while (0);\n", .{ inst.src1, inst.dest }),
                     .f64_to_f32 => try w.print("    v{d} = lir_f2u((float)lir_u2d(v{d}));\n", .{ inst.dest, inst.src1 }),

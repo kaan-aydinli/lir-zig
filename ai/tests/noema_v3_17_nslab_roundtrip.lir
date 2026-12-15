@@ -1,0 +1,151 @@
+// backends: native
+// NOEMA v3 — `.nslab` v2 bit-exact roundtrip against the 5-file SoA loader.
+//
+// What this proves, per shard directory:
+//   1. conversion succeeds (a shard the 5-file path rejects is never converted)
+//   2. stream bytes match byte-for-byte
+//   3. weights match bit-pattern-for-bit-pattern (f32 bits, not "close enough")
+//   4. reset bits match bit-for-bit
+//   5. prov bytes match byte-for-byte, from the cold sidecar
+//   6. docs.idx records match field-for-field (offset, length, hash)
+//   7. a truncated or bit-flipped container is rejected (checksum gate)
+//   8. the hot-only reader works without the cold file being present
+import "../src/noema_v3/noema_v3_nslab.lir"
+
+fn f32bits(w: *f64, i: i64) -> i64 {
+    return (@read_u32(@ptr_add(w as *u8, i * 8)) as i64) & 4294967295
+}
+
+fn roundtrip_one(dir: string) -> i64 {
+    let sh = nv3_soa_load(dir, 67108864)
+    if sh.ok != 1 {
+        print("  SKIP_UNREADABLE ") print(dir) println("")
+        return 1 // an unreadable shard proves nothing; not a failure
+    }
+    let nslab = dir + "/shard.nslab"
+    let ncold = dir + "/shard.ncold"
+    var ok: i64 = 1
+    if nslab_convert(dir, nslab, ncold) != 1 {
+        print("  FAIL_CONVERT ") print(dir) println("")
+        nv3_soa_free(sh)
+        return 0
+    }
+    let v = nslab_load(dir, 67108864)
+    if v.ok != 1 {
+        print("  FAIL_LOAD ") print(dir) print(" err=") printInt(v.error_code) println("")
+        nv3_soa_free(sh)
+        return 0
+    }
+    // 1. token count
+    if v.num_bytes != sh.num_bytes { print("  FAIL_N ") print(dir) println("") ok = 0 }
+    // 2. stream bytes
+    var i: i64 = 0
+    var bad: i64 = 0
+    while i < sh.num_bytes {
+        if (v.src_stream[i] as i64) != ((sh.stream[i] & 255) as i64) { bad = bad + 1 }
+        i = i + 1
+    }
+    if bad != 0 { print("  FAIL_STREAM ") print(dir) print(" bad=") printInt(bad) println("") ok = 0 }
+    // 3. weight bit patterns
+    i = 0
+    bad = 0
+    while i < sh.num_bytes {
+        if f32bits(v.in_weights, i) != f32bits(sh.weights, i) { bad = bad + 1 }
+        i = i + 1
+    }
+    if bad != 0 { print("  FAIL_WEIGHTS ") print(dir) print(" bad=") printInt(bad) println("") ok = 0 }
+    // 4. reset bits
+    i = 0
+    bad = 0
+    while i < sh.num_bytes {
+        if (v.in_reset[i] as i64) != sh.reset[i] { bad = bad + 1 }
+        i = i + 1
+    }
+    if bad != 0 { print("  FAIL_RESET ") print(dir) print(" bad=") printInt(bad) println("") ok = 0 }
+    // 5. prov bytes
+    i = 0
+    bad = 0
+    while i < sh.num_bytes {
+        if v.prov[i] != (sh.prov[i] as u8) { bad = bad + 1 }
+        i = i + 1
+    }
+    if bad != 0 { print("  FAIL_PROV ") print(dir) print(" bad=") printInt(bad) println("") ok = 0 }
+    // 5b. the edge shard must have taken the exact-sidecar path
+    let is_edge = if dir == "ai/noema_v3/fixtures/soa_shard_edge" { 1 } else { 0 }
+    if is_edge == 1 and (v.flags & NSLAB_FLAG_HAS_EXT_F32_WEIGHTS) == 0 {
+        print("  FAIL_NO_EXT_FLAG ") print(dir) println("")
+        ok = 0
+    }
+
+    // 6. doc records
+    if v.num_docs != sh.num_docs { print("  FAIL_NDOCS ") print(dir) println("") ok = 0 }
+    i = 0
+    while i < sh.num_docs and i < v.num_docs {
+        var docbad: i64 = 0
+        if v.doc_offsets[i] != sh.doc_offsets[i] { docbad = 1 }
+        if v.doc_lengths[i] != sh.doc_lengths[i] { docbad = 1 }
+        if v.doc_manifest_hashes[i] != sh.doc_manifest_hashes[i] { docbad = 1 }
+        if docbad == 1 {
+            print("  FAIL_DOC ") print(dir) print(" doc=") printInt(i) println("")
+            ok = 0
+        }
+        i = i + 1
+    }
+    nslab_view_free(v)
+
+    // 7. a bit flip in the payload must be rejected
+    let box = @malloc(8) as *i64
+    let raw = nslab_read_file(nslab, box)
+    let raw_len = box[0]
+    if raw != (0 as *u8) and raw_len > 4200 {
+        let b = @read_u8(@ptr_add(raw, 4200)) as i64
+        @write_u8(@ptr_add(raw, 4200), ((b + 1) & 255) as u8)
+        // overwrite the good file with the corrupted bytes, then reload
+        let _w2 = nslab_write_file(nslab, raw, raw_len)
+        let vc = nslab_load_hot(dir, 67108864)
+        if vc.ok == 1 {
+            print("  FAIL_CORRUPT_ACCEPTED ") print(dir) println("")
+            ok = 0
+            nslab_view_free(vc)
+        } else if vc.error_code != NSLAB_ERR_CHECKSUM {
+            print("  FAIL_CORRUPT_CODE ") print(dir) print(" err=") printInt(vc.error_code) println("")
+            ok = 0
+        }
+        @free(raw)
+    }
+    @free(box as *u8)
+
+    // the corruption test overwrote the container: rebuild it before the
+    // hot-only read, so step 8 measures the real container and not the wreckage
+    if nslab_convert(dir, nslab, ncold) != 1 {
+        print("  FAIL_RECONVERT ") print(dir) println("")
+        nv3_soa_free(sh)
+        return 0
+    }
+
+    // 8. hot-only load works when the cold file is gone
+    let _rm = @unlink(ncold)
+    let vh = nslab_load_hot(dir, 67108864)
+    if vh.ok != 1 { print("  FAIL_HOT_ONLY ") print(dir) println("") ok = 0 }
+    if vh.ok == 1 { nslab_view_free(vh) }
+    let _rm2 = @unlink(nslab)
+    let _rm3 = @unlink(ncold)
+    nv3_soa_free(sh)
+    if ok == 1 { print("  OK ") print(dir) println("") }
+    return ok
+}
+
+fn main() -> i64 {
+    var ok: i64 = 1
+    print("NSLAB_ROUNDTRIP_BEGIN") println("")
+    ok = ok * roundtrip_one("ai/noema_v3/corpus_locked/train_soa")
+    ok = ok * roundtrip_one("ai/noema_v3/corpus_locked/dev_soa")
+    ok = ok * roundtrip_one("ai/noema_v3/corpus_locked/test_soa")
+    ok = ok * roundtrip_one("ai/noema_v3/corpus_v3_multishard/train_shard_0")
+    ok = ok * roundtrip_one("ai/noema_v3/corpus_v3_multishard/train_shard_1")
+    ok = ok * roundtrip_one("ai/noema_v3/fixtures/soa_shard_sample")
+    ok = ok * roundtrip_one("ai/noema_v3/fixtures/soa_shard_heldout")
+    ok = ok * roundtrip_one("ai/noema_v3/fixtures/soa_shard_edge")
+    print("NSLAB_ROUNDTRIP_OK=") printInt(ok) println("")
+    return 0
+}
