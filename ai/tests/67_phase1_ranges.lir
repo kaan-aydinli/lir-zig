@@ -1,0 +1,23 @@
+// Range/SCEV regressions: zero-trip and singleton loops, all lengths 1..65,
+// non-power-of-two invariant remainder, nested changing bounds, signed limits.
+fn main() -> i64 {
+    var total: i64 = 0
+    var empty: i64 = 0
+    while empty < 0 { total = total + 999 empty = empty + 1 }
+    var n: i64 = 1
+    while n <= 65 {
+        var i: i64 = 0
+        while i < n {
+            let v = i * 7 + 3
+            total = total + (v % 11)
+            i = i + 1
+        }
+        n = n + 1
+    }
+    let minv: i64 = -9223372036854775807 - 1
+    let maxv: i64 = 9223372036854775807
+    if minv < 0 { total = total + 1 }
+    if maxv > 0 { total = total + 1 }
+    printInt(total)
+    return 0
+}

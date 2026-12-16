@@ -4,7 +4,7 @@
 const std = @import("std");
 const main = @import("main.zig");
 const parser_mod = @import("parser.zig");
-const ir_mod = @import("ir.zig");
+const ir_mod = @import("kor/ir.zig");
 const ir_verify = @import("ir_verify.zig");
 const ir_native_vectorizer = @import("ir_native_vectorizer.zig");
 const lexer_mod = @import("lexer.zig");
@@ -910,7 +910,7 @@ test "IR verifier rejects uses whose definition does not dominate them" {
     // Why this matters: if such IR ever reaches the VM (the verifier is the
     // gate that must stop it), the undefined path executes as a silent wrong
     // answer instead of failing — this is the 2026-11 wrong-answer bug class.
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const res = try ir_vm_mod.execute(std.testing.allocator, module, "main", &[_][]const u8{}, false, .{});
     try std.testing.expect(!res.trapped);
     try std.testing.expectEqual(@as(i64, 0), res.exit_code); // silently 0, not an error
@@ -976,7 +976,7 @@ test "IR verifier accepts well-formed SSA, post-SSA redefinition and dead code" 
         f.blocks[3].insts[0] = .{ .op = .phi, .dest = 4, .arg_count = 2, .args = .{ 2, 5, 0, 0, 0, 0, 0, 0 }, .phi_blocks = .{ 1, 2, 0, 0, 0, 0, 0, 0 } };
         f.blocks[3].insts[1] = .{ .op = .ret, .src1 = 4 };
         try ir_verify.verify(module, "main");
-        const ir_vm_mod = @import("ir_vm.zig");
+        const ir_vm_mod = @import("kor/vm.zig");
         const res = try ir_vm_mod.execute(std.testing.allocator, module, "main", &[_][]const u8{}, false, .{});
         try std.testing.expect(!res.trapped);
         try std.testing.expectEqual(@as(i64, 20), res.exit_code);
@@ -1058,13 +1058,79 @@ test "Optimizer regression: if-conversion must not move branch bodies above the 
     try std.testing.expectEqualStrings("204\n55\n", res0.stdout);
 }
 
+test "O2 branch conversion removes multi-value unpredictable diamonds without changing results" {
+    const src =
+        \\fn work(n: i64) -> i64 {
+        \\    var x: i64 = 88172645463325252
+        \\    var a: i64 = 1
+        \\    var b: i64 = 2
+        \\    var c: i64 = 3
+        \\    var d: i64 = 4
+        \\    var e: i64 = 5
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        x = x ^ (x << 13)
+        \\        x = x ^ (x >> 7)
+        \\        x = x ^ (x << 17)
+        \\        if (x & 1) == 0 {
+        \\            a = x
+        \\            b = x + 1
+        \\            c = x + 2
+        \\            d = x + 3
+        \\            e = x + 4
+        \\        } else {
+        \\            a = x + 5
+        \\            b = x + 6
+        \\            c = x + 7
+        \\            d = x + 8
+        \\            e = x + 9
+        \\        }
+        \\        i += 1
+        \\    }
+        \\    return a + b + c + d + e
+        \\}
+        \\fn main() -> i64 { printInt(work(128)) return 0 }
+    ;
+
+    const ir_module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(ir_module);
+    var compiler = main.Compiler.initWithOpts(src, "<branch_diamond>", .O2);
+    compiler.quiet = true;
+    try compiler.compileToIR(ir_module);
+    var work_selects: u32 = 0;
+    for (0..ir_module.fn_count) |fi| {
+        const f = &ir_module.fns[fi];
+        const fsrc = ir_module.sourceFor(f.source_id, src);
+        const fname = fsrc[f.name_start..][0..f.name_len];
+        if (!std.mem.eql(u8, fname, "work")) continue;
+        for (0..f.block_count) |bi| {
+            for (f.blocks[bi].insts[0..f.blocks[bi].inst_count]) |inst| {
+                if (inst.op == .select) work_selects += 1;
+            }
+        }
+    }
+    try std.testing.expect(work_selects >= 5);
+
+    const elf0 = try compileSourceWithOpt(src, .O0);
+    defer std.testing.allocator.free(elf0);
+    const run0 = try runElfCapture(std.testing.allocator, elf0, "branch_diamond_o0");
+    defer std.testing.allocator.free(run0.stdout);
+    const elf2 = try compileSourceWithOpt(src, .O2);
+    defer std.testing.allocator.free(elf2);
+    const run2 = try runElfCapture(std.testing.allocator, elf2, "branch_diamond_o2");
+    defer std.testing.allocator.free(run2.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run0.exit_code);
+    try std.testing.expectEqual(run0.exit_code, run2.exit_code);
+    try std.testing.expectEqualStrings(run0.stdout, run2.stdout);
+}
+
 test "VM enforces a non-zero step limit: while true {} fails with StepLimitExceeded" {
     // Issue #4 PoC shape: `fn main() -> i64 { while true {} }` lowers to a
     // single block that jumps to itself. The VM counted `steps` but never
     // compared them to a limit, so this loop ran forever — a deterministic
     // host DoS for anything that interprets untrusted programs. Before the
     // fix this test does not fail, it hangs (verified with timeout(1)).
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
 
     // The default budget must be non-zero: 0 silently meant "unlimited".
     try std.testing.expect(ir_vm_mod.DEFAULT_MAX_STEPS > 0);
@@ -2102,6 +2168,32 @@ test "ELF execution: generics, Option/Result, ?/??, and ADT match with guards ac
         defer std.testing.allocator.free(run_res.stdout);
         try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
         try std.testing.expectEqualStrings("77\ngenstr\n300\n3\n20\n1\n14\n-1\n13\n-2\n", run_res.stdout);
+    }
+}
+
+test "ELF execution: fold constant calls to explicitly comptime functions at every optimization level" {
+    const source =
+        \\comptime fn build_mask(bits: i64) -> i64 {
+        \\    var value = 1
+        \\    var i = 0
+        \\    while i < bits {
+        \\        value = value * 2
+        \\        i += 1
+        \\    }
+        \\    return value - 1
+        \\}
+        \\fn main() -> i64 {
+        \\    printInt(build_mask(6))
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const run_res = try runElfCapture(std.testing.allocator, elf, "comptime_call_fold");
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings("63\n", run_res.stdout);
     }
 }
 
@@ -3940,7 +4032,7 @@ test "Security hardening: compile-time overflow, non-canonical pointers, and VM 
     try std.testing.expectError(error.TypeMismatch, compileSource(upper_ptr_src));
 
     // 4. VM Heap canary smash detection
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const empty_mod = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(empty_mod);
     empty_mod.init();
@@ -3983,7 +4075,7 @@ test "Security hardening: compile-time overflow, non-canonical pointers, and VM 
 }
 
 test "VM heap bounds use physical capacity, not mutable string length metadata" {
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
     module.init();
@@ -4041,7 +4133,7 @@ test "VM heap bounds use physical capacity, not mutable string length metadata" 
 }
 
 test "VM rejects malformed module string-table spans without indexing out of bounds" {
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
 
@@ -4075,7 +4167,7 @@ test "VM rejects malformed module string-table spans without indexing out of bou
 }
 
 test "VM rejects oversized stack allocations before requesting host memory" {
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
 
@@ -4105,7 +4197,7 @@ test "VM rejects oversized stack allocations before requesting host memory" {
 }
 
 test "VM threads receive disjoint stacks and stale stack pointers trap" {
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
     const src =
@@ -5491,7 +5583,7 @@ test "langref: builtin catalogue matches the semantic analyzer" {
 // code), so they get direct assertions on the IR instead of only end-to-end
 // timing.
 
-const ir_opt = @import("ir_opt.zig");
+const ir_opt = @import("kor/opt.zig");
 
 fn buildByteFillLoopModule(module: *ir_mod.IRModule, hi: i64, alloc_size: i64, initial: i64, step: i64) void {
     module.init();
@@ -5953,11 +6045,14 @@ test "dedupAccessChecks shares checks across direct dereferences and equivalent 
     // store until the store itself, after which anchors are deliberately reset.
     try runDedup(std.testing.allocator, &.{
         dedupDerefRead64(9, 7),
+        // Index validation is a trapping check but has no memory side effects;
+        // it must not discard the already-established same-pointer proof.
+        .{ .op = .bounds_check, .src1 = 3, .src2 = 4, .arg_count = 2 },
         dedupDerefWrite64(7, 9),
         dedupDerefRead64(10, 7),
         .{ .op = .ret },
-    }, got[0..4]);
-    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, got[0..4]);
+    }, got[0..5]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, false, false }, got[0..5]);
 
     // Real f64 read-modify-write loops perform floating arithmetic between
     // the load and store. Scalar FP instructions do not invalidate the checked
@@ -7381,7 +7476,7 @@ test "if/else arms writing different variables keep both values (all opt levels)
 //  3. `vvvv` for a form with no second source must be 0 in *logical* terms,
 //     which is 0b1111 after the prefix's inversion.
 
-const ir_codegen_mod = @import("ir_codegen.zig");
+const ir_codegen_mod = @import("kor/native.zig");
 
 const VexProbe = struct {
     cg: *ir_codegen_mod.IRCodegen,
@@ -8320,6 +8415,8 @@ test "@gemm_f64 native: CPUID dispatch picks the AVX2 blob on this host and the 
     defer std.testing.allocator.free(run.stdout);
     try std.testing.expectEqual(@as(u8, 0), run.exit_code);
     try std.testing.expectEqualStrings("-1.0625,-0.90625,-1.0625,-0.90625\n", run.stdout);
+}
+
 test "VM vector operations use checked virtual memory and preserve writes" {
     const source =
         \\fn main() -> i64 {
@@ -8736,7 +8833,7 @@ test "native O2 vectorizes two-scale AXPY loops with source-order tails" {
     }
     try std.testing.expect(has_scaled_axpy);
 
-    const ir_vm_mod = @import("ir_vm.zig");
+    const ir_vm_mod = @import("kor/vm.zig");
     const vm_result = try ir_vm_mod.execute(std.testing.allocator, module, source, &[_][]const u8{}, false, .{});
     try std.testing.expect(!vm_result.trapped);
     try std.testing.expectEqual(@as(i64, 0), vm_result.exit_code);

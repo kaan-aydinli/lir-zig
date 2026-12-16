@@ -2235,7 +2235,7 @@ pub const Sema = struct {
             const pmut: bool = if (pidx < sig.param_count) sig.param_is_mut[pidx] else false;
             // Record the declared type on the param node itself so IRGen can
             // build IRFn.param_ptr_mask (scalar parameters never seed the
-            // retention analysis in ir_opt.zig).
+            // retention analysis in kor/opt.zig).
             if (p < MAX_AST_NODES) self.info.node_types[p] = pty;
             self.addVar(pname, pty, pmut, pn.source_id, pn.line, pn.col);
             if (self.var_count > 0) {

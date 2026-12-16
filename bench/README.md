@@ -41,6 +41,8 @@ guarantees, target tuning, and process startup differ. Treat results as specific
 to these programs, compiler versions, and hardware—not a general ranking of
 languages. Record system details when sharing measurements.
 
+The branch-diamond workload in `speed_compare/branch_diamond_5.lir` uses a deterministic xorshift stream to drive an unpredictable condition and selects five live values in each arm. On an Intel Xeon @ 2.60 GHz (Linux, Zig 0.13.0), widening the safe if-conversion budget from 5/8 to 6/10 instructions changed its LIR median from 182.574 ms to 107.496 ms across seven alternating runs (same output: `-261694664242301156`). This is a workload-specific result; the optimizer still requires every speculated instruction to pass the existing no-trap/no-side-effect proof, and this figure is not a general claim for all branches.
+
 The native x86-64 `printInt` decimal conversion has a focused workload:
 
 ```sh

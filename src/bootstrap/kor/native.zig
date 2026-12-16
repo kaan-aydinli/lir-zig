@@ -45,14 +45,14 @@ fn hostHasPopcnt() bool {
     );
     return (leaf1[2] >> 23) & 1 == 1; // CPUID.1:ECX.POPCNT[bit 23]
 }
-const util = @import("util.zig");
+const util = @import("../util.zig");
 const ir_mod = @import("ir.zig");
-const sha256_blob = @import("sha256_blob.zig");
-const gemm_blob = @import("gemm_blob.zig");
-const ce_head_blob = @import("ce_head_blob.zig");
-const swiglu_blob = @import("swiglu_blob.zig");
-const dwconv1d_blob = @import("dwconv1d_blob.zig");
-const win_attn_blob = @import("win_attn_blob.zig");
+const sha256_blob = @import("../sha256_blob.zig");
+const gemm_blob = @import("../gemm_blob.zig");
+const ce_head_blob = @import("../ce_head_blob.zig");
+const swiglu_blob = @import("../swiglu_blob.zig");
+const dwconv1d_blob = @import("../dwconv1d_blob.zig");
+const win_attn_blob = @import("../win_attn_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -6306,7 +6306,7 @@ pub const IRCodegen = struct {
                     //
                     // One compare can feed a whole *run* of selects: that is
                     // what a diamond assigning several variables turns into
-                    // (see diamondCopiesToSelect in ir_opt.zig). Every cmov in
+                    // (see diamondCopiesToSelect in kor/opt.zig). Every cmov in
                     // the run reads the same flags, so the compare is emitted
                     // once and each select costs a cmov plus the moves that put
                     // its two arms in place - never a second test, and never a
@@ -6392,7 +6392,7 @@ pub const IRCodegen = struct {
                                 computed_r11 = true;
                             }
                             if (computed_r11) {
-                                // A hoisted span guard (see ir_opt.zig
+                                // A hoisted span guard (see kor/opt.zig
                                 // BOUNDS-HOIST) already proved this access lies
                                 // inside [start, start+len) of one live chunk,
                                 // so the fused form skips its own probe exactly
@@ -7626,8 +7626,40 @@ pub const IRCodegen = struct {
             .div, .mod => {
                 const known_c = inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2];
                 const known_imm: i64 = if (known_c) self.vreg_const_imm[inst.src2] else 0;
-                const known_u: u64 = if (known_imm > 0) @intCast(known_imm) else 0;
-                if (known_c and known_imm > 1 and (known_u & (known_u - 1)) == 0) {
+                if (known_c and (known_imm == 1 or known_imm == -1)) {
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
+                    if (known_imm == -1) {
+                        self.loadVregToReg(inst.src1, 0);
+                        // Signed i64 division and remainder trap for INT64_MIN / -1.
+                        // Keep that language-visible trap even though the result
+                        // can otherwise be expressed as a copy/negate/zero.
+                        self.mov64imm(1, @bitCast(@as(i64, std.math.minInt(i64))));
+                        self.cur_rcx_const = null;
+                        self.cur_r11_const = null;
+                        self.emitBytes(&[_]u8{ 0x48, 0x39, 0xC8 }); // cmp rax, rcx
+                        self.emitBytes(&[_]u8{ 0x75, 0x02 }); // jne past ud2
+                        self.emitBytes(&[_]u8{ 0x0F, 0x0B }); // ud2
+                        if (inst.op == .div) {
+                            self.emitBytes(&[_]u8{ 0x48, 0xF7, 0xD8 }); // neg rax
+                        } else {
+                            self.emitBytes(&[_]u8{ 0x31, 0xC0 }); // xor eax, eax
+                        }
+                    } else if (inst.op == .div) {
+                        self.loadVregToReg(inst.src1, 0);
+                    } else {
+                        self.emitBytes(&[_]u8{ 0x31, 0xC0 }); // x % 1 = 0
+                    }
+                    self.movRegReg(dst_reg, 0);
+                    if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                    return;
+                }
+                const known_u: u64 = if (known_imm > 0)
+                    @intCast(known_imm)
+                else if (known_imm < -1 and known_imm != std.math.minInt(i64))
+                    @intCast(-known_imm)
+                else
+                    0;
+                if (known_c and known_u > 1 and (known_u & (known_u - 1)) == 0) {
                     const sh: u6 = @intCast(@ctz(known_u));
                     const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                     self.loadVregToReg(inst.src1, 0);
@@ -7658,13 +7690,15 @@ pub const IRCodegen = struct {
                         self.emit8(0xC3); // sub r11, rax
                         self.movRegReg(dst_reg, 11);
                     } else {
+                        if (known_imm < 0) self.emitBytes(&[_]u8{ 0x48, 0xF7, 0xD8 }); // negate quotient
                         self.movRegReg(dst_reg, 0);
                     }
                     if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
                     return;
                 }
-                if (known_c and known_imm > 1) {
-                    const magic = signedDivMagic(known_imm);
+                if (known_c and known_u > 1) {
+                    const magic_divisor: i64 = @intCast(known_u);
+                    const magic = signedDivMagic(magic_divisor);
                     const dst_phys = self.vregPhys(inst.dest);
                     const s1_phys = self.vregPhys(inst.src1);
                     // r10 is owned by the register allocator (CALLER_SAVED_POOL
@@ -7724,14 +7758,14 @@ pub const IRCodegen = struct {
                     self.emit8(0x01);
                     self.emit8(0xC2); // add rdx, rax
                     if (inst.op == .mod) {
-                        if (fitsI32NonMin(known_imm)) {
+                        if (fitsI32NonMin(magic_divisor)) {
                             self.emitRex(0, 2);
                             self.emit8(0x69);
                             self.emitModRM(3, 0, 2);
-                            self.emit32(@bitCast(@as(i32, @intCast(known_imm))));
+                            self.emit32(@bitCast(@as(i32, @intCast(magic_divisor))));
                         } else {
                             self.movRegReg(0, 2);
-                            self.mov64imm(1, @bitCast(known_imm));
+                            self.mov64imm(1, @bitCast(magic_divisor));
                             self.cur_rcx_const = null;
                             self.cur_r11_const = null;
                             self.emit8(0x48);
@@ -7750,6 +7784,11 @@ pub const IRCodegen = struct {
                     } else {
                         const dst_reg = dst_phys orelse 2;
                         self.movRegReg(dst_reg, 2);
+                        if (known_imm < 0) {
+                            self.emitRex(0, dst_reg);
+                            self.emit8(0xF7);
+                            self.emitModRM(3, 3, dst_reg); // neg dst_reg
+                        }
                         if (dst_phys == null) self.storeRegToVreg(dst_reg, inst.dest);
                     }
                     return;
@@ -11621,7 +11660,7 @@ pub const IRCodegen = struct {
 
             .bounds_hoist_guard => {
                 // Sound span guard (Issue #2 Option A; see the BOUNDS-HOIST
-                // section of ir_opt.zig). The hoisting pass proved that every
+                // section of kor/opt.zig). The hoisting pass proved that every
                 // access of the loop this guard protects lies inside
                 // [start, start+len), so one call into the chunk verifier
                 // replaces all of their probes:

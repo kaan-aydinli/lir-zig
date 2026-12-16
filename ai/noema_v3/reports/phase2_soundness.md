@@ -16,7 +16,7 @@ A fixed-size local array lowers to `alloca`. The index guard for it was
 recorded on the index vreg by `emitFixedArrayBoundsCheck` and then emitted by
 `emitPtrIndexGuard` as a `check_ptr` instruction — **an op the native backend
 had no lowering for**. It fell into the `else => {}` arm of the op dispatch in
-`ir_codegen.zig` and produced no code at all.
+`kor/native.zig` and produced no code at all.
 
 Measured on `/tmp/g1.lir` (`fn f(i) -> i64 { let a: [3]i64 = [10,20,30] return
 a[i] } fn main() -> i64 { return f(3) }`):
@@ -57,20 +57,20 @@ So the guard needed a different op, not a repaired `check_ptr`:
 bounds_check idx, len        ; traps unless idx < len, unsigned; straight line
 ```
 
-* **`src/bootstrap/ir.zig`** — new op. Unsigned, so a negative index (a huge
+* **`src/bootstrap/kor/ir.zig`** — new op. Unsigned, so a negative index (a huge
   u64) fails too.
 * **`src/bootstrap/ir_gen.zig`** — `emitPtrIndexGuard` emits it instead of
   `check_ptr`. The untyped/pointer branch (the shift-overflow guard) gets the
   same treatment; it was also a `ucmp_lt` with `dest = 0` whose result nobody
   read, i.e. dead code.
-* **`src/bootstrap/ir_codegen.zig`** — `emitCmpOperands(.ucmp_lt, …)` (which
+* **`src/bootstrap/kor/native.zig`** — `emitCmpOperands(.ucmp_lt, …)` (which
   folds a constant length into `cmp reg, imm`), then one **not-taken**
   `jae .trap`. The `ud2` is parked out of line via a new
   `DeferredBoundsTrap` table, flushed after the function's code alongside the
   existing deferred-division bodies. Table overflow emits the trap inline
   rather than dropping it.
-* **`src/bootstrap/ir_vm.zig`** — `if (src1 >= src2) return error.Trap`.
-* **`src/bootstrap/c_backend.zig`** — `if ((uint64_t)v1 >= (uint64_t)v2) lir_trap();`.
+* **`src/bootstrap/kor/vm.zig`** — `if (src1 >= src2) return error.Trap`.
+* **`src/bootstrap/kor/bridge.zig`** — `if ((uint64_t)v1 >= (uint64_t)v2) lir_trap();`.
 * **`src/bootstrap/wasm_backend.zig`** — `i64.ge_u` + `if` + `unreachable`.
   Without this arm the generic `else` lowered the op to Wasm `unreachable`,
   which would have trapped on *every* access — the same class of bug as the

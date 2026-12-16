@@ -7,7 +7,7 @@
 //! prologue and for register moves - the "baseline" build of a dispatch
 //! function is therefore not baseline at all (measured: 1141 VEX instructions
 //! before the first CPUID in the first version of this file). The dispatch
-//! lives in the emitter instead (`__lir_check_avx2_fma` in ir_codegen.zig),
+//! lives in the emitter instead (`__lir_check_avx2_fma` in kor/native.zig),
 //! which picks a whole blob.
 //!
 //! Each flavour defines `fn gemmCompute(...)`; that is the only difference.

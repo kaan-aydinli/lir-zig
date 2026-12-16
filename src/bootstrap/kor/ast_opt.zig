@@ -3,10 +3,10 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
-const util = @import("util.zig");
-const lex = @import("lexer.zig");
-const parser = @import("parser.zig");
-const sema_mod = @import("sema.zig");
+const util = @import("../util.zig");
+const lex = @import("../lexer.zig");
+const parser = @import("../parser.zig");
+const sema_mod = @import("../sema.zig");
 
 const TokenKind = lex.TokenKind;
 const AST = parser.AST;

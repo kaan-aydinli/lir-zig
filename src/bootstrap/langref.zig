@@ -1225,7 +1225,7 @@ pub const features = [_]Feature{
         .category = .expression,
         .status = .supported,
         .syntax = "comptime fn f(n: i64) -> i64 { ... }\nconst V = f(10)\nlet w = comptime(2 + 3)",
-        .notes = "Compile-time evaluation of pure constant expressions and comptime functions. Loops and recursion are supported with fixed bounds; I/O and runtime values are not.",
+        .notes = "Compile-time evaluation of pure constant expressions and comptime functions. Constant-argument calls to explicitly comptime functions in runtime code are evaluated during compilation when the evaluator supports the body; unsupported calls remain runtime calls. Loops and recursion are supported with fixed bounds; I/O and runtime values are not.",
         .example =
         \\comptime fn fib(n: i64) -> i64 {
         \\    if n <= 1 {

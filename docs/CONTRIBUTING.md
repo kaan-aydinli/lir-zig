@@ -15,15 +15,15 @@ src/bootstrap/          the compiler (Zig 0.13)
   parser.zig            AST + recursive-descent parser (ASTNode has 3 children + flags)
   expand.zig            generics/comptime/test expansion, Option/Result synthesis
   sema.zig              name resolution, type checking, borrow/UAF/purity/contract analysis
-  optimizer.zig         AST-level constant folding and simplification
-  ir.zig                SSA IR data structures
+  kor/ast_opt.zig       AST-level constant folding and simplification
+  kor/ir.zig            SSA IR data structures
   ir_gen.zig            AST → IR lowering
-  ir_opt.zig            mem2reg, GVN, LICM, unrolling, magic division, DCE
+  kor/opt.zig            mem2reg, GVN, LICM, unrolling, magic division, DCE
   ir_verify.zig         structural IR verifier (runs before and after optimization)
-  ir_codegen.zig        x86-64 ELF64 emitter
+  kor/native.zig        x86-64 ELF64 emitter
   wasm_backend.zig      wasm32-wasi emitter
-  c_backend.zig         portable C11 emitter / cross-target driver
-  ir_vm.zig             portable in-process VM
+  kor/bridge.zig       portable C11 emitter / cross-target driver
+  kor/vm.zig           portable in-process VM
   target.zig            triples, backends, ABI descriptors
   driver.zig            compile pipeline orchestration
   diag.zig              coded diagnostics + human/short/JSON rendering
@@ -81,8 +81,8 @@ none.
 1. Register it in `sema.zig` (`builtins` table) — that is what type-checking
    consults.
 2. Lower it in `ir_gen.zig` (`builtin_op` table) and emit it in **every** backend
-   it claims to support (`ir_codegen.zig`, `wasm_backend.zig`, `c_backend.zig`,
-   `ir_vm.zig`). A backend that cannot express it must reject it at compile time
+   it claims to support (`kor/native.zig`, `wasm_backend.zig`, `kor/bridge.zig`,
+   `kor/vm.zig`). A backend that cannot express it must reject it at compile time
    with `LIR-E7004`, never trap at runtime.
 3. Document it in `langref.builtins` with a signature and trap notes.
 4. Add a runtime test that exercises it on `--backend=vm`, native and `c`.

@@ -205,9 +205,9 @@ Bu çalışma **ingest capacity ceiling'i kaldırdı** ve **sınırlı bellekli 
 
    **İkinci workaround denemesi (2026-11-26, `@ptr_add` + taze-hesaplama) da yetersiz kaldı — belirleyici Heisenbug kanıtı:** Forward, loop-carried indeks/offset state'i sıfıra indirilip (yalnız `j` + 3 fold accumulator) tüm depth-derived offset'ler her iterasyonda `j`'den **taze skaler** hesaplanıp (`j*t_len*8`, `5+3*j`, `2*n+3*(j-1)`) `@ptr_add` + sabit-indeks ile tüketilecek şekilde yeniden yazıldı. Sonuç: VM bit-exact (referans `loss15=24597195158971296`), **native hâlâ diverge** (`loss15=24576041489276124`, ~%0.02; `patch`/`event`/`surp`/`hier` doğru ama `fuse`/loss/grad sapıyor). Ardından forward'a **geçici debug print'leri** (r_j/s_seq/fuse checksum'ları, aynı `@ptr_add(r_seq, j*t_len*d*8)` pattern'iyle okur) eklendiğinde **native loss bit-exact VM'e döndü** (`24597195158971296`) ve tüm ara checksum'lar (s_sum=-1031763, r0_sum=525415, r1=827150, r2=-4340, fuse=-229440) VM ile eşleşti. Print'ler kaldırılınca divergence geri geliyor. Bu bir **register-allocation Heisenbug'ı**: eklenen print'lerin değiştirdiği register baskısı/spacing, codegen'in `@ptr_add(r_seq, jj*t_len*d*8)` (non-pow2 çarpan `t_len*d=24`, loop-var `jj`) adres hesaplamasını doğru register'a bağlamasını tesadüfen sağlıyor. Debug print'leri production'da bırakılamaz (stdout'u değiştirir + maliyet).
 
-   **Sonuç: hiçbir LIR-düzeyi workaround (direkt-indeks kaçınma, additive-induction, taze-hesaplama `@ptr_add`) gerçek forward fonksiyonunda native-regalloc bug'ını güvenilir şekilde önlemiyor.** Minimal repro'lar (`l1.lir`, `rsread.lir`, `s2.lir`) geçse de, gerçek forward'ın register baskısı altında bug geri geliyor. Kullanıcı kararıyla (2026-11-26) **kök neden `ir_codegen.zig` register allocator'da düzeltildi.**
+   **Sonuç: hiçbir LIR-düzeyi workaround (direkt-indeks kaçınma, additive-induction, taze-hesaplama `@ptr_add`) gerçek forward fonksiyonunda native-regalloc bug'ını güvenilir şekilde önlemiyor.** Minimal repro'lar (`l1.lir`, `rsread.lir`, `s2.lir`) geçse de, gerçek forward'ın register baskısı altında bug geri geliyor. Kullanıcı kararıyla (2026-11-26) **kök neden `kor/native.zig` register allocator'da düzeltildi.**
 
-   **🟢 KÖK NEDEN BULUNDU VE DÜZELTİLDİ (2026-11-26, `ir_codegen.zig`):** Bug sanıldığı gibi genel "loop-carried çarpım adres bağlama" değil, **`mul(3,5,9) + add imm → lea` füzyonunun planlama ve emission aşamaları arasındaki tutarsızlık**tı:
+   **🟢 KÖK NEDEN BULUNDU VE DÜZELTİLDİ (2026-11-26, `kor/native.zig`):** Bug sanıldığı gibi genel "loop-carried çarpım adres bağlama" değil, **`mul(3,5,9) + add imm → lea` füzyonunun planlama ve emission aşamaları arasındaki tutarsızlık**tı:
    - **Planlama** (`allocRegsForFn`, canlı-aralık taraması): bir `mul` (sabit 3/5/9) hemen bir `add` (sabit) tarafından izlendiğinde, multiply'ın canlı-aralığını bastırmak için `vreg_fused_skip[mul.dest] = true` işaretliyordu — ama **yalnız `def_cnt[mul.dest] == 1`'i kontrol ediyordu, multiply'ın BAŞKA okuyucusu var mı diye bakmıyordu.**
    - **Emission** (`compileIRInst`, füzyon bölgesi): lea füzyonunu yalnız multiply'ın **son kullanımı** bu add ise (`next.dest == mul.dest` veya `vreg_last_use[mul.dest] == cur_pos + 1`) ateşliyordu.
    - Repro'da `v11 = mul v57, v5` (=3k) **iki** kez okunuyor: `v12 = add v11, v8` (adres) **ve** `v18 = add v11, v56` (overflow/bounds guard). Planlama v11'i `fused_skip` işaretledi (def_cnt==1) → **v11 canlı-aralık/register alamadı**. Emission guard'ı ise v18 yüzünden (`last_use == cur_pos+3 ≠ cur_pos+1`) füzyonu **reddetti** → ayrı `mul`+`add` emit edildi, ama v11'in home register'ı yoktu. ASM kanıtı: `mov rax,r8; lea rax,[rax+rax*2]` (3k scratch rax'te, **ölü**) ardından `xor r9d,r9d; add r9,0x5` (v12 = 0+5, 3k **kayıp**) → her iterasyon `offs[5]`'e yazıyor (`o5=3 o8=0 o11=0`). Sessiz miscompile, trap/tanı yok.
@@ -223,11 +223,11 @@ Bu çalışma **ingest capacity ceiling'i kaldırdı** ve **sınırlı bellekli 
 
 | Dosya | Değişiklik |
 |---|---|
-| `src/bootstrap/ir.zig` | `call_pread/call_pwrite/call_lseek` IROp + hasSideEffects |
+| `src/bootstrap/kor/ir.zig` | `call_pread/call_pwrite/call_lseek` IROp + hasSideEffects |
 | `src/bootstrap/ir_gen.zig` | `@pread/@pwrite/@lseek` isim→op eşleme |
-| `src/bootstrap/ir_codegen.zig` | native x86-64 syscall emisyonu (ptr/len trap korumalı) |
-| `src/bootstrap/ir_vm.zig` | VM `File.pread/pwrite/seek*` fail-closed |
-| `src/bootstrap/c_backend.zig` | C POSIX `pread/pwrite/lseek` (+ Win `_lseeki64`) |
+| `src/bootstrap/kor/native.zig` | native x86-64 syscall emisyonu (ptr/len trap korumalı) |
+| `src/bootstrap/kor/vm.zig` | VM `File.pread/pwrite/seek*` fail-closed |
+| `src/bootstrap/kor/bridge.zig` | C POSIX `pread/pwrite/lseek` (+ Win `_lseeki64`) |
 | `src/bootstrap/wasm_backend.zig` | wasm `-ENOSYS` (tutarlı) |
 | `src/bootstrap/sema.zig` | arity tablosu (4/4/3) |
 | `src/bootstrap/langref.zig` | builtin dokümantasyonu |
@@ -736,11 +736,11 @@ yolu bunları kullanmıyor (ölü kod, temizlenmedi).
 
 Üç dosya:
 
-* `ir.zig` — `IRInst`'e `struct_alloc: bool = false`: yalnızca struct literal'inin
+* `kor/ir.zig` — `IRInst`'e `struct_alloc: bool = false`: yalnızca struct literal'inin
   `call_malloc`'ında işaretli. Kullanıcı `@malloc`'ı, `array_lit`/`tuple_lit` ve closure
   tahsisleri işaretsiz kalıyor ve bu geçiş onlara **dokunmuyor** (sahiplikleri başka).
 * `ir_gen.zig` — `.struct_init` indirmesi işaretleyi koyuyor.
-* `ir_opt.zig` — `freeProvenLocalStructs`, `optimize()`'ın en sonunda (son CFG üzerinde)
+* `kor/opt.zig` — `freeProvenLocalStructs`, `optimize()`'ın en sonunda (son CFG üzerinde)
   koşuyor. Bloğu son kullanımından hemen sonra bırakıyor, ama yalnızca şu dört koşulun
   hepsi kanıtlanırsa:
   1. değerin ve onun `copy`/`phi`/`@ptr_add` takma adlarının **tüm** kullanımları bloğu
@@ -879,7 +879,7 @@ lir build -O2 ai/noema_v3/perf/mem_bisect.lir --backend=native -o /tmp/vw/mb
 /tmp/vw/mb 2  400    645      # önce 274,46 MB -> sonra 10,13 MB
 /tmp/vw/mb 3  100    645      # önce  72,28 MB -> sonra 10,09 MB
 
-# Üretim yolu A/B: geçişi kapat (ir_opt.zig'deki çağırı), yeniden derle, ölç
+# Üretim yolu A/B: geçişi kapat (kor/opt.zig'deki çağırı), yeniden derle, ölç
 lir build -O2 ai/noema_v3/perf/soa_deep_step.lir --backend=native -o /tmp/vw/sds
 /tmp/vw/sds ai/noema_v3/corpus_locked/train_soa 64   # 47,73 MB -> 9,99 MB
 
@@ -1786,7 +1786,7 @@ etti: 0,33 MB/s saf lineer büyüme, duvar süresinden bağımsız.
 
 ### 15.2 Kök neden — iki aşırı-muhafazakâr kanıt
 
-**A) `fnRetainsArgs` (ir_opt.zig):** "parametre-türevi değer çağrıdan
+**A) `fnRetainsArgs` (kor/opt.zig):** "parametre-türevi değer çağrıdan
 sağ çıkabilir mi?" sorusunu 54 struct-alloc'lu fonksiyonun 41'inde RETAINS
 diye cevaplıyordu; çağıran taraf bu fonksiyonlara geçen struct literal'leri
 serbest bırakamıyordu:
@@ -1809,7 +1809,7 @@ serbest bırakılamıyor) ve tanım-bloğu dışındaki her kullanım CROSS_BLOC
 ile eliyordu (preheader'da kurulan, döngü gövdesinde tüketilen `sw_params`
 gibi wrapper'lar çağrı başına sızıyor).
 
-### 15.3 Düzeltme (derleyici; ir.zig + ir_gen.zig + sema.zig + ir_opt.zig)
+### 15.3 Düzeltme (derleyici; kor/ir.zig + ir_gen.zig + sema.zig + kor/opt.zig)
 
 1. **Slot-taint fixpoint** (`fnRetainsArgs`): `store_local` artık escape
    değil, slot'u taint'liyor; tainted slot'tan `load_local` alias setine
@@ -1912,7 +1912,7 @@ call-dest hiç serbest bırakılmıyordu. Mevcut kanıt yalnız `.call_malloc`
    son kullanım farklı bloklardaysa (`CROSS_BLOCK`) adayı eliyordu — döngü
    gövdesinin bitişik bloklara bölündüğü yaygın şekli reddediyordu.
 
-### 16.3 Düzeltme (derleyici; ir_opt.zig)
+### 16.3 Düzeltme (derleyici; kor/opt.zig)
 
 - **`fnReturnsFreshOnly(module, fi, retains)`** — bir callee'yi "yalnız taze
   struct döndürür" olarak sınıflar: (a) `retains[fi]==false` (hiçbir
@@ -2019,14 +2019,14 @@ kazancını ölçmek. Pass ölçümden sonra geri alındı; üretim derlemelerin
 
 Ölçüm pass'i IR'de `nv3_ek_hnb_fwd_bwd_acc`'i `checked=124 → unchecked=124`'e
 çevirmesine rağmen native binary **bayt-bayt özdeş** kaldı (md5 aynı). Kök neden
-`ir_codegen.zig`'de:
+`kor/native.zig`'de:
 
 - `.deref_load`, `.deref_store`, `.field_access`, `.field_store` (≈ satır
   6237-6290) `emitPtrTrapN(...)`'i **koşulsuz** çağırıyordu — `inst.unchecked_access`'e
   bakmıyordu.
 - Buna karşılık indexed-mem yolu (`load_mem`/`store_mem`, satır 2228) ve
   `call_read_byte/u32/u64` (7258/9427/9460) `if (!inst.unchecked_access)` ile
-  flag'e **uyuyor**; C backend de (`c_backend.zig` 1425-1455) uyuyor.
+  flag'e **uyuyor**; C backend de (`kor/bridge.zig` 1425-1455) uyuyor.
 
 noema fwd yolunun baskın erişimleri struct **field-access** ve pointer
 **deref** olduğundan, kanıtlanmış her elision native'de sessizce çöpe gidiyordu.
@@ -2037,7 +2037,7 @@ instr + 2 branch prediction, **erişim başına, her iterasyonda**.
 ### 17.4 Bulgu 2 — hiçbir IR pass'i bu op'ları zaten işaretlemiyor
 
 - `dedupAccessChecks`'in `accessCheckKind`'ı yalnız `call_read/write_*`
-  builtin'lerini kapsıyor (ir_opt.zig 6169-6173).
+  builtin'lerini kapsıyor (kor/opt.zig 6169-6173).
 - `hoistBoundsChecks`'in `bhAccessWidth`'ı da yalnız `call_read/write_*`
   (6591-6598); ayrıca hoist yalnız **çağrısız, allowlist'li** döngü gövdelerinde
   ateşliyor (`bhLoopOpAllowed` `.call`/`.call_malloc`'ı REDDEDİYOR). fwd hot
@@ -2065,7 +2065,7 @@ erişimlerin ne kadarının sound elide edilebildiğine bağlı.
 
 ### 17.6 Layer 1 — native flag'e uyar (sevk edildi; zero-risk temel)
 
-`ir_codegen.zig`'de 4 op (`deref_load/deref_store/field_access/field_store`)
+`kor/native.zig`'de 4 op (`deref_load/deref_store/field_access/field_store`)
 artık `emitPtrTrapN`'i `if (!inst.unchecked_access)` ile çağırıyor (field
 op'larında offset≠0 ise trap için gereken `lea` da atlanıyor). Bu, native'i
 indexed-mem yolu, `call_read_*` yolu ve C backend ile **tutarlı** hale getiren
@@ -2080,7 +2080,7 @@ başına hız vermez — Layer 2'nin ön koşuludur.
 
 ### 17.7 Layer 2 — base-başına span guard (kapsamlanan sonraki adım, sevk edilMEDİ)
 
-2x'i kurtarmanın **sound** yolu, codebase'in invariant'ına (ir.zig 22-25:
+2x'i kurtarmanın **sound** yolu, codebase'in invariant'ına (kor/ir.zig 22-25:
 "`unchecked_access` yalnız runtime `bounds_hoist_guard`'ın doğruladığı yerde set
 edilir") sadık kalarak: check'i KALDIRMA, **base başına bir kez** runtime
 guard'a indirge.
@@ -2233,7 +2233,7 @@ sevkedildi.**
 "pointer-like" sayıp (`param_ptr_mask`) aynı tutmaktı. Çözüm: sema'nın bu
 ayrımını IR'ye taşımak.
 
-- **`IRFn.param_struct_mask: u8`** (ir.zig): bit pi yalnız param pi `.struct_t`
+- **`IRFn.param_struct_mask: u8`** (kor/ir.zig): bit pi yalnız param pi `.struct_t`
   ise set. sema bilgisi yokken **0** (muhafazakâr: hiç guard emit etme).
 - **ir_gen.zig**: param döngüsünde `si.node_types[p] == .struct_t` ise
   `struct_mask |= 1<<pi`; `param_ptr_mask`'a paralel kurulur.
@@ -2256,7 +2256,7 @@ false-trap eder (§18.1). Bunlar mask'e girmez, per-access check'lerini korur.
 erişimler yalnız guard **geçtikten sonra** elidedir. Yani yanlışlık ancak
 görünür bir crash olarak ortaya çıkar — validation'da yakalanır.
 
-### 19.3 `elideStructParamChecks` (ir_opt.zig)
+### 19.3 `elideStructParamChecks` (kor/opt.zig)
 
 `freeProvenLocalStructs`'tan sonra, O2'de koşar. Her fonksiyonda:
 1. struct-param slot'larını topla (`param_struct_mask` ∧ `param_slots`).
@@ -2271,7 +2271,7 @@ görünür bir crash olarak ortaya çıkar — validation'da yakalanır.
 
 Guard çağrı başına **bir kez**, field erişimleri döngü içinde **her iterasyon**
 koşar → guard fazlasıyla amortize edilir. `bounds_hoist_guard` ayrıca
-`isCallClobberingOp`'a eklendi (ir_codegen.zig): guard bir `__lir_chk_ptr_n`
+`isCallClobberingOp`'a eklendi (kor/native.zig): guard bir `__lir_chk_ptr_n`
 çağrısı olduğundan SSE dosyasını clobber'lar; bu, codegen'in `fpCacheDropAll`'ı
 ile allocator'ın `vreg_crosses_call`'ını (aynı predicate'i paylaşır) inline
 guard'lar için tutarlı kılar.

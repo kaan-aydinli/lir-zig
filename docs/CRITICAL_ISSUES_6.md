@@ -11,11 +11,11 @@
 
 | # | Sorun | Kategori | Şiddet | Konum |
 |---|-------|----------|--------|-------|
-| 1 | `LIR_TRAP_CEIL` ortam değişkeni üretilen binary'de heap sınır denetimini tamamen kaldırıyor | Güvenlik / derleyici | **Kritik** | `ir_codegen.zig:6984-7006` |
-| 2 | `-O2` bounds-hoisting: guard yalnızca *taban* işaretçiyi doğruluyor, sonra tüm erişimler `unchecked_access=true` — **ÇÖZÜLDÜ** (`7830359`, `460a603`): guard artık kanıtlanmış erişim *aralığını* doğruluyor, bkz. bölüm sonundaki çözüm durumu | Doğruluk / bellek güvenliği | **Kritik** | `ir_opt.zig:4616-4860`, `ir_codegen.zig:6732`, `c_backend.zig` |
-| 3 | Native canary + heap secret `rdtsc` ile tohumlanıyor; README "CSPRNG (getrandom)" iddia ediyor | Güvenlik / dokümantasyon ihlali | **Yüksek-Kritik** | `ir_codegen.zig:2210-2320`, `ir_codegen.zig:7310` |
-| 4 | IR VM'de adım (step) limiti yok: `steps` sayılıyor ama hiç karşılaştırılmıyor → sonsuz döngü asılı kalıyor | Kullanılabilirlik / DoS | **Yüksek-Kritik** | `ir_vm.zig:43,130,554,1590` |
-| 5 | vreg sayacı `u16` ve `allocVreg` taşmayı kontrol etmiyor; codegen `min(vreg_count+2, MAX_VREGS)` ile sessizce kırpıyor | Doğruluk / sessiz bozuk derleme | **Yüksek** | `ir.zig:412`, `ir_gen.zig:54,148-155`, `ir_codegen.zig:38,2670-2730` |
+| 1 | `LIR_TRAP_CEIL` ortam değişkeni üretilen binary'de heap sınır denetimini tamamen kaldırıyor | Güvenlik / derleyici | **Kritik** | `kor/native.zig:6984-7006` |
+| 2 | `-O2` bounds-hoisting: guard yalnızca *taban* işaretçiyi doğruluyor, sonra tüm erişimler `unchecked_access=true` — **ÇÖZÜLDÜ** (`7830359`, `460a603`): guard artık kanıtlanmış erişim *aralığını* doğruluyor, bkz. bölüm sonundaki çözüm durumu | Doğruluk / bellek güvenliği | **Kritik** | `kor/opt.zig:4616-4860`, `kor/native.zig:6732`, `kor/bridge.zig` |
+| 3 | Native canary + heap secret `rdtsc` ile tohumlanıyor; README "CSPRNG (getrandom)" iddia ediyor | Güvenlik / dokümantasyon ihlali | **Yüksek-Kritik** | `kor/native.zig:2210-2320`, `kor/native.zig:7310` |
+| 4 | IR VM'de adım (step) limiti yok: `steps` sayılıyor ama hiç karşılaştırılmıyor → sonsuz döngü asılı kalıyor | Kullanılabilirlik / DoS | **Yüksek-Kritik** | `kor/vm.zig:43,130,554,1590` |
+| 5 | vreg sayacı `u16` ve `allocVreg` taşmayı kontrol etmiyor; codegen `min(vreg_count+2, MAX_VREGS)` ile sessizce kırpıyor | Doğruluk / sessiz bozuk derleme | **Yüksek** | `kor/ir.zig:412`, `ir_gen.zig:54,148-155`, `kor/native.zig:38,2670-2730` |
 | 6 | IR verifier def-before-use / dominance / phi-predecessor kontrolü yapmıyor — optimizasyon yanlış-cevap sınıfının kök nedeni | Doğruluk / mimari | **Yüksek** | `ir_verify.zig` (143 satır), `docs/STATUS.md:84-88` |
 
 ---
@@ -25,7 +25,7 @@
 **Ne oluyor:**
 
 ```zig
-// src/bootstrap/ir_codegen.zig:6984
+// src/bootstrap/kor/native.zig:6984
 /// Measurement-only switch: LIR_TRAP_CEIL=1 compiles away the heap-range
 /// screen and the verifier call, i.e. an unsound but maximally fast build.
 fn trapCeil(self: *IRCodegen) bool {
@@ -44,7 +44,7 @@ fn emitPtrTrapN(self: *IRCodegen, reg: u8, access_bytes: u8) void {
     }
 ```
 
-`emitPtrTrapN` en sıcak erişim opkodlarında (`ir_codegen.zig:3672-3714`, `4648-4658`) çağrılıyor — yani **load/store/index/map/slice erişimlerinin büyük kısmı**. Bu yol atlandığında üretilen ELF'te:
+`emitPtrTrapN` en sıcak erişim opkodlarında (`kor/native.zig:3672-3714`, `4648-4658`) çağrılıyor — yani **load/store/index/map/slice erişimlerinin büyük kısmı**. Bu yol atlandığında üretilen ELF'te:
 
 - `heap_min`/`heap_max` aralık kontrolü yok,
 - `__lir_chk_heap{1,4,8}` doğrulayıcı çağrısı yok,
@@ -53,7 +53,7 @@ fn emitPtrTrapN(self: *IRCodegen, reg: u8, access_bytes: u8) void {
 
 **Neden kritik:**
 1. **Kalıcı ve görünmez.** Bayrak derleme anında okunuyor; sonuçta üretilen binary'de hiçbir iz bırakmıyor. CI kabuğunda, bir Docker imajında, bir `Makefile`'da veya bir saldırganın kontrol ettiği build ortamında `LIR_TRAP_CEIL` tanımlıysa, "güvenli" olduğu iddia edilen artifact sessizce savunmasız derlenir. Üstelik değer önemli değil — `!= null` kontrolü, `LIR_TRAP_CEIL=0` için bile **denetimleri kapatır**.
-2. **Repo'nun kendi tehdit modeliyle çelişiyor.** `findZigExe`/`findHostCC` (`c_backend.zig:1490-1540`) de `LIR_ZIG`/`CC` ortam değişkenlerini doğrulamadan `Child.run` argv[0]'ına koyuyor; yani ortam değişkenleri zaten güven sınırının dışında tutulmuyor.
+2. **Repo'nun kendi tehdit modeliyle çelişiyor.** `findZigExe`/`findHostCC` (`kor/bridge.zig:1490-1540`) de `LIR_ZIG`/`CC` ortam değişkenlerini doğrulamadan `Child.run` argv[0]'ına koyuyor; yani ortam değişkenleri zaten güven sınırının dışında tutulmuyor.
 3. **"Measurement-only" yorumu bir güvenlik kontrolü değil.** Uyarı yok, log yok, binary'e işaret yok, `--no-unsafe` gibi bir override yok.
 
 **Öneri:**
@@ -67,18 +67,18 @@ fn emitPtrTrapN(self: *IRCodegen, reg: u8, access_bytes: u8) void {
 
 **Ne oluyor:**
 
-`hoistBoundsChecks` (`ir_opt.zig:4616`) doğal döngü + tek preheader + `loopHasOnlyBulkSideEffects` (`ir_opt.zig:4566`: döngüde call yok ya da memory-pure, bulk dışı store yok) koşullarında bir `bounds_hoist_guard` üretiyor (`ir_opt.zig:4831`). Guard'ın yaptığı kontrol:
+`hoistBoundsChecks` (`kor/opt.zig:4616`) doğal döngü + tek preheader + `loopHasOnlyBulkSideEffects` (`kor/opt.zig:4566`: döngüde call yok ya da memory-pure, bulk dışı store yok) koşullarında bir `bounds_hoist_guard` üretiyor (`kor/opt.zig:4831`). Guard'ın yaptığı kontrol:
 
 | Backend | Guard içeriği |
 |---------|---------------|
-| native x86-64 | `ir_codegen.zig:6732`: `ptr >= heap_min && ptr < heap_max` |
+| native x86-64 | `kor/native.zig:6732`: `ptr >= heap_min && ptr < heap_max` |
 | C | `lir_chk_ptr_n(v, 1u)` — **1 bayt** için chunk geçerliliği |
 | WASM | eşdeğer heap-range ekranı |
 
 Guard'dan sonra döngü gövdesindeki tüm bulk erişimler işaretleniyor:
 
 ```zig
-// src/bootstrap/ir_opt.zig:4849
+// src/bootstrap/kor/opt.zig:4849
 blk.insts[ii2].unchecked_access = true;
 ```
 
@@ -175,7 +175,7 @@ Güvenlik tarafında fail-closed, ama davranış değiştirdiği için kapsam d�
 README, güvenlik bölümünde stack & heap canary'lerinin CSPRNG (`getrandom`) ile üretildiğini söylüyor. Gerçekte native başlangıç kodu:
 
 ```
-// src/bootstrap/ir_codegen.zig:2210-2320
+// src/bootstrap/kor/native.zig:2210-2320
 0x0F 0x31          // rdtsc -> edx:eax
 xor  rsp           // karıştırma
 rol / shl          // karıştırma
@@ -186,12 +186,12 @@ rol / shl          // karıştırma
 ve heap doğrulayıcısı sabit bir tuz kullanıyor:
 
 ```zig
-// src/bootstrap/ir_codegen.zig:7310
+// src/bootstrap/kor/native.zig:7310
 const CANARY_SALT: u64 = 0xA5A5_5A5A_1234_5678;
 ```
 
 Karşılaştırma — diğer yollar **doğru**:
-- `@random_u64` / `@random_bytes` native: `SYS_getrandom` (318), EINTR retry, başarısızlıkta `ud2` (`ir_codegen.zig:6340-6430`) ✔
+- `@random_u64` / `@random_bytes` native: `SYS_getrandom` (318), EINTR retry, başarısızlıkta `ud2` (`kor/native.zig:6340-6430`) ✔
 - WASM: `random_get` ile tohumlama ✔
 - C backend: `lir_heap_secret` `main` içinde `lir_random_u64() | 1` ile yeniden tohumlanıyor; `getrandom`/`arc4random_buf`/`rand_s`/`__wasi_random_get`/`/dev/urandom` zinciri ✔
 
@@ -199,7 +199,7 @@ Karşılaştırma — diğer yollar **doğru**:
 1. **`rdtsc` tahmin edilebilir.** Düşük 32 bit, çekirdek frekansı ve süreç başlatma zamanından türetilir. Aynı makinede tekrar tekrar çalışan bir süreçte entropi birkaç yüz bite değil, pratikte ~10-20 bite düşer. Yerel bir saldırgan (aynı host'ta süreç çalıştıran, ya da fork sonrası child'ı hedef alan) canary'yi brute-force/öngörebilir.
 2. **Sabit `CANARY_SALT`** bu zayıflığı büyütür: canary = f(rdtsc, sabit tuz). Tuz herkese açık, tek bilinmeyen zayıf zamanlama.
 3. **Doğrulanmış bir güvenlik iddiasinin ihlali.** Bu, "güvenli dil" konumlandırmasının çekirdeği; README'ye güvenen kullanıcı yanlış varsayımla kod yazar.
-4. VM tarafında da canary `CANARY_COOKIE ^ size` — süreç başına secret değil (`ir_vm.zig`), yani orada da aynı sınıf.
+4. VM tarafında da canary `CANARY_COOKIE ^ size` — süreç başına secret değil (`kor/vm.zig`), yani orada da aynı sınıf.
 
 **Öneri:**
 - Native `_start`'ta canary/heap_secret tohumlamasını `SYS_getrandom`'a taşıyın (zaten `@random_u64` için çalışan kod yolu var — aynı helper'ı başlangıçta çağırın). `getrandom` başarısız olursa **`ud2` ile açılışı durdurun** (sessiz `rdtsc` fallback'i olmayacak).
@@ -215,14 +215,14 @@ Karşılaştırma — diğer yollar **doğru**:
 **Ne oluyor:**
 
 ```zig
-// src/bootstrap/ir_vm.zig
+// src/bootstrap/kor/vm.zig
  43:    steps: u64 = 0,
 130:    steps: u64 = 0,
 554:                self.steps += 1;     // tek artış noktası
 1590:    result.steps = vm.steps;        // yalnızca raporlama
 ```
 
-`grep -n "steps" src/bootstrap/ir_vm.zig` çıktısında **tek bir karşılaştırma yok**. `MAX_CALL_DEPTH = 2048` (`ir_vm.zig:27`) yalnızca özyineleme derinliğini sınırlıyor; `callFn`'in ana `while (true)` döngüsünde step budget kontrolü yok. Yani:
+`grep -n "steps" src/bootstrap/kor/vm.zig` çıktısında **tek bir karşılaştırma yok**. `MAX_CALL_DEPTH = 2048` (`kor/vm.zig:27`) yalnızca özyineleme derinliğini sınırlıyor; `callFn`'in ana `while (true)` döngüsünde step budget kontrolü yok. Yani:
 
 ```lir
 while true { }     // VM backend: süreç asılı kalır, CPU %100
@@ -259,7 +259,7 @@ Ek VM sertlik eksikleri aynı madde altında:
 - `lir run --backend=vm` ayrıca `ir_verify.zig`'in kapsamadığı IR'leri çalıştırabilir (Issue #6).
 
 **Öneri:**
-- `VMState`'e `max_steps: u64` ekleyin (varsayılan örn. 10^9, `--max-steps` ile ayarlanabilir). `ir_vm.zig:554`'te `self.steps += 1; if (self.steps > self.max_steps) return error.StepLimitExceeded;`. Yeni hata kodunu `ir_vm.zig:1586`'daki trap eşlemesine ekleyin (örn. exit 133).
+- `VMState`'e `max_steps: u64` ekleyin (varsayılan örn. 10^9, `--max-steps` ile ayarlanabilir). `kor/vm.zig:554`'te `self.steps += 1; if (self.steps > self.max_steps) return error.StepLimitExceeded;`. Yeni hata kodunu `kor/vm.zig:1586`'daki trap eşlemesine ekleyin (örn. exit 133).
 - Ayrıca bir duvar-saati bütçesi ekleyin (`std.time.milliTimestamp()` başlangıcı + `--timeout-ms`); step limiti sıkı döngüleri yakalar ama syscall'de bloklayan thread'i yakalamaz.
 - `server.mjs`'de `TRAIN_TIMEOUT_MS || 0` varsayılanını **sıfır olmayan** bir değere çevirin (örn. 600000) ve `0`'ı yalnızca açık `TRAIN_TIMEOUT_MS=unlimited` ile kabul edin.
 - Sunucuya eşzamanlılık sınırı (`activeRuns` zaten sayılıyor, sadece bir tavan ve 429 yanıtı eksik) + temel bir token/rate-limit katmanı ekleyin; `server.listen(port, '0.0.0.0', ...)` yerine varsayılan `127.0.0.1`, `--host` ile açma.
@@ -272,7 +272,7 @@ Ek VM sertlik eksikleri aynı madde altında:
 **Ne oluyor:**
 
 ```zig
-// src/bootstrap/ir.zig:412
+// src/bootstrap/kor/ir.zig:412
 vreg_count: u16,
 
 // src/bootstrap/ir_gen.zig:54
@@ -292,9 +292,9 @@ fn allocVreg(self: *IRGen) u16 {
 Codegen tarafında ise kapasite sabit:
 
 ```zig
-// src/bootstrap/ir_codegen.zig:38
+// src/bootstrap/kor/native.zig:38
 const MAX_VREGS: usize = 8192;
-// ir_codegen.zig:2670-2730 → min(vreg_count + 2, MAX_VREGS), ve `dest < MAX_VREGS` guard'ları
+// kor/native.zig:2670-2730 → min(vreg_count + 2, MAX_VREGS), ve `dest < MAX_VREGS` guard'ları
 ```
 
 İki ayrı kırılma modu var:
@@ -310,7 +310,7 @@ const MAX_VREGS: usize = 8192;
 - `MAX_VREGS` aşımında ne olacağı hiçbir dokümanda yazmıyor; STATUS.md'de sabit limit tablosunda da yok.
 
 **Öneri:**
-- `allocVreg`'i hata döndürecek şekilde değiştirin: `if (self.next_vreg == std.math.maxInt(u16)) return error.VregOverflow;` — ya da daha iyisi, `vreg_count`'u `u32`'e taşıyın (IR layout'unu etkiler; `ir.zig:412`, `ir_gen.zig:54`, verifier ve codegen birlikte).
+- `allocVreg`'i hata döndürecek şekilde değiştirin: `if (self.next_vreg == std.math.maxInt(u16)) return error.VregOverflow;` — ya da daha iyisi, `vreg_count`'u `u32`'e taşıyın (IR layout'unu etkiler; `kor/ir.zig:412`, `ir_gen.zig:54`, verifier ve codegen birlikte).
 - `MAX_VREGS` aşımını **derleme hatası** yapın (`error.TooManyVregs`, "fonksiyonu bölün" önerisiyle), sessiz kırpma yerine. `min(...)` ifadesini kaldırın.
 - `ir_verify.zig`'e ekleyin: (a) `vreg_count <= MAX_VREGS`, (b) her vreg'in **en fazla bir** tanım noktası olduğu (phi'ler hariç) — bu aynı zamanda Issue #6'yı kısmen kapatır.
 - Büyük IR üreten pass'lere (unroll, expand, inline) vreg bütçesi kontrolü koyun; bütçe aşılıyorsa optimizasyonu **geri alın**, yarım uygulamayın.
@@ -360,9 +360,9 @@ Yani **2026-11'de 6 adet yanlış-cevap bug'ı elle bulundu ve bunların 4'ü bi
 | REPL sürüm dizgesi eski | `repl.zig:21` → `v2.2.0`; `main.zig:86` ve `build.zig.zon` → `2.3.0` | Sürüm tutarlılığı testi yalnızca `main.zig`/`zon`'u koruyor; `repl.zig` kapsama alınmalı |
 | "refuses symlinks" test adıyla uyuşmuyor | `tests.zig:1462-1500`, `util.zig:112-145` | Test symlink senaryosu kurmuyor; POSIX `rename` symlink'in kendisini değiştirir, hedefe yazmaz. TOCTOU/öngörülebilirlik analizi eksik |
 | Import döngü tespiti string karşılaştırma | `driver.zig` `containsPath`, `MAX_SOURCES=64` / `SYNTH_SOURCE_ID=63` | Canonical/symlink çözümleme yok; symlink ile döngü bypass edilebilir. `manifest.validRelative`/`project.validName` katı (mutlak yol, `..`, backslash, drive, NUL reddi) — ama driver explicit import'larda mutlak yol ve `../` kabul ediyor |
-| `@ptr_add` denetimsiz wrap aritmetiği | `ir_gen.zig:3485` → `call_ptr_add`; VM `ir_vm.zig:815` `%+`, C `c_backend.zig:1360` `+`, native `add` | Kontrol yalnızca deref anında (`resolveSlice`, `emitPtrTrapN`, `lir_chk_ptr_n`). Geçersiz bir işaretçi deref edilmeden saklanıp iletilebilir → Issue #2 ile birleşince tehlikeli |
+| `@ptr_add` denetimsiz wrap aritmetiği | `ir_gen.zig:3485` → `call_ptr_add`; VM `kor/vm.zig:815` `%+`, C `kor/bridge.zig:1360` `+`, native `add` | Kontrol yalnızca deref anında (`resolveSlice`, `emitPtrTrapN`, `lir_chk_ptr_n`). Geçersiz bir işaretçi deref edilmeden saklanıp iletilebilir → Issue #2 ile birleşince tehlikeli |
 | Sabit kapasite limitleri kullanıcıya belge gibi verilmiyor | `MAX_AST_NODES=65536`, token 65536 (`lex.MAX_TOKENS`, per compilation unit; aşım artık 'invalid character' değil açık kapasite hatası olarak raporlanır), `MAX_PARAMS=8`, `MAX_INSTS_PER_BLOCK=384`, `MAX_BLOCKS_PER_FN=192`, `MAX_FNS=320`, `MAX_STRUCTS=256`, parser recursion 64, sema expr depth 256, `readFileAlloc` 64 MiB | Aşım mesajlarının kalitesi ve "ne yapmalı" rehberi tutarsız; STATUS.md'de tek tablo yok |
-| README "32 KiB per-function stack frame budget" iddiası codegen'de zorlanmıyor | `ir_codegen.zig` frame hesabı: `total_slots = total_locals + spills + callee_count + canary`, `aligned_frame = ((total_slots*8)+15) & ~15`, `subRspImm` | Verifier yalnızca > 16 MiB'ı reddediyor; 32 KiB eşiği hiçbir yerde kontrol edilmiyor → iddia/davranış farkı (Issue #3 ile aynı desen) |
+| README "32 KiB per-function stack frame budget" iddiası codegen'de zorlanmıyor | `kor/native.zig` frame hesabı: `total_slots = total_locals + spills + callee_count + canary`, `aligned_frame = ((total_slots*8)+15) & ~15`, `subRspImm` | Verifier yalnızca > 16 MiB'ı reddediyor; 32 KiB eşiği hiçbir yerde kontrol edilmiyor → iddia/davranış farkı (Issue #3 ile aynı desen) |
 | Taşma sessizce sarıyor | `STATUS.md:43`, `SPEC.md:238`; VM `%+ -% *%`, C `uint64_t` düz op, WASM `i64.add/sub/mul` | **Bilinçli tasarım** ve C tarafında UB yok (`uint64_t` wrap + `(int64_t)` cast). `@checked_*` trap'li; `div`/`mod` sıfır ve `INT64_MIN/-1` trap; shift `>=64` trap. Kritik listede değil, ama `-O2` optimizasyonları (magic divisor vb.) wrap varsayımına dayanıyor — bu varsayımın test kapsamı zayıf |
 | Tam borrow/lifetime analizi yok | ROADMAP Phase 2 açık; `sema.zig` kısmi kontroller | Sema dangling-ref (return/assign/store/spawn), UAF (`res_state` freed/maybe_freed + alias), double-free (defer dahil), loop-leak, defer-conflict kontrol ediyor; ancak `markExprEscaped` sonrası raw pointer escape'te kontroller zayıflıyor. README'deki "borrow analizi" ifadesi bu kısmi kapsamı olduğundan büyük gösteriyor |
 | Web app: `innerHTML` kullanımı | `apps/noema-chat/app.js:233-234, 271-272` | Değerler iç sabit (`'0<small>ms · önbellek</small>'`, `fmtMs` sayısal) — mevcut haliyle XSS değil, ama model çıktısı bu yola hiç girmemeli; `textContent` + `<small>` alt düğümü ile değiştirilmesi güvenli. CSP zaten sıkı (`script-src 'self'`, `style-src 'self'`) |

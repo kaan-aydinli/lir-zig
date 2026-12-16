@@ -31,9 +31,9 @@ Validated status (2026-11): `zig build test` passes 115/115 unit + catalogue-con
 
 ## Phase 3: Advanced Optimizer
 - [x] SSA-based CFG IR with structural verifier (`ir_verify.zig`)
-- [x] Global value numbering (`ir_opt.zig`)
-- [x] Loop invariant code motion (`ir_opt.zig`)
-- [x] Inline expansion (`ir_opt.zig`)
+- [x] Global value numbering (`kor/opt.zig`)
+- [x] Loop invariant code motion (`kor/opt.zig`)
+- [x] Inline expansion (`kor/opt.zig`)
 - [x] Tail call optimization
 - [ ] Escape analysis
 - [ ] Vectorization (SIMD)
@@ -165,9 +165,9 @@ redundant table traffic.
 The changes are all of one kind: several passes are written against
 fixed-capacity tables (4096 vregs, 192x384 instruction slots) and cleared
 them in full on every invocation, many times per function. See
-`src/bootstrap/ir_opt.zig` (`deadCodeElimination` generation stamp,
+`src/bootstrap/kor/opt.zig` (`deadCodeElimination` generation stamp,
 `localConstantFoldAndLVN` dirty list + block-generation stamp,
-`globalCopyPropagateSmall`) and `src/bootstrap/ir_codegen.zig`
+`globalCopyPropagateSmall`) and `src/bootstrap/kor/native.zig`
 (`allocRegsForFn`/`analyzeElidedConsts` bounded by `IRFn.vreg_count`).
 
 Runtime quality is unchanged by this work. Wall-clock ratios on this shared

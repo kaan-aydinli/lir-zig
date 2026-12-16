@@ -36,7 +36,7 @@
 // HARD CONSTRAINT — READ BEFORE CHANGING ANY OF THIS
 //   The native backend turns every raw pointer access into a bounds check
 //   against the runtime's *heap window*, `[heap_min, heap_max]`
-//   (`source: src/bootstrap/ir_codegen.zig`, `emitPtrTrapN`, DATA_VADDR+0x88 /
+//   (`source: src/bootstrap/kor/native.zig`, `emitPtrTrapN`, DATA_VADDR+0x88 /
 //   +0x90). An address inside that window that the region directory does not
 //   describe is a `ud2` -> SIGILL, not a nice error.
 //

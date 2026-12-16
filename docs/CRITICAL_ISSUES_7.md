@@ -23,8 +23,8 @@ yakalanabiliyor.
 
 | # | Sorun | Kategori | Şiddet | Durum | Konum |
 |---|-------|----------|--------|-------|-------|
-| 7 | `-O2` döngüsünde erken konuma eklenen tek bir `simplifyCFG` çağrısı iki fark testini sessizce bozuyor — üç backend'de de (native, VM, C) | Doğruluk / optimizer | **Kritik** | **AÇIK** (çağrı eklenmedi — `45b9f95`, kök neden bulunmadı) | `ir_opt.zig` `optimizeFn` -O2 döngüsü, `simplifyCFG` |
-| 8 | Native codegen'de frame-shrink durumu fonksiyonlar arasında sıfırlanmıyor: shrink yapamayan bir fonksiyon, bir önceki fonksiyonun erken-dönüş sabitini ve blok indeksini miras alıyor | Doğruluk / native codegen | **Kritik** | **ÇÖZÜLDÜ** (`1146c36`) | `ir_codegen.zig:2586-2620, 3522-3552, 4528-4550` |
+| 7 | `-O2` döngüsünde erken konuma eklenen tek bir `simplifyCFG` çağrısı iki fark testini sessizce bozuyor — üç backend'de de (native, VM, C) | Doğruluk / optimizer | **Kritik** | **AÇIK** (çağrı eklenmedi — `45b9f95`, kök neden bulunmadı) | `kor/opt.zig` `optimizeFn` -O2 döngüsü, `simplifyCFG` |
+| 8 | Native codegen'de frame-shrink durumu fonksiyonlar arasında sıfırlanmıyor: shrink yapamayan bir fonksiyon, bir önceki fonksiyonun erken-dönüş sabitini ve blok indeksini miras alıyor | Doğruluk / native codegen | **Kritik** | **ÇÖZÜLDÜ** (`1146c36`) | `kor/native.zig:2586-2620, 3522-3552, 4528-4550` |
 
 ---
 

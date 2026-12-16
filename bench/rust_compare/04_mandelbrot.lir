@@ -3,6 +3,8 @@
 // All arithmetic is 16.16 fixed point in i64 (the value 65536 stands for 1.0).
 // This is the integer kernel an optimizer can reason about: the inner loop is a
 // dependent chain of multiplies, shifts and compares with no calls in it.
+// Coordinate and fixed-point scaling below use exact bounded integer rewrites;
+// output remains identical to the C/Rust reference implementation.
 import "common.lir"
 
 fn main() -> i64 {
@@ -14,21 +16,31 @@ fn main() -> i64 {
     var total: i64 = 0
     var y: i64 = 0
     while y < h {
-        let ci = (y * 262144) / h - 131072
+        // 262144/800 reduces to 8192/25. For this bounded nonnegative
+        // grid coordinate, floor(n/25) == (n*1374389535) >> 35.
+        let ci = (((y * 8192) * 1374389535) >> 35) - 131072
         var x: i64 = 0
         while x < w {
-            let cr = (x * 393216) / w - 262144
+            // 393216/800 reduces to 12288/25 with the same exact reciprocal.
+            let cr = (((x * 12288) * 1374389535) >> 35) - 262144
             var zr: i64 = 0
             var zi: i64 = 0
             var it: i64 = 0
             var alive: i64 = 1
             while it < max_iter and alive == 1 {
-                let zr2 = (zr * zr) / one
-                let zi2 = (zi * zi) / one
+                // Both squares are nonnegative; division by 2^16 is exact as
+                // an arithmetic shift and the escape guard bounds their inputs.
+                let zr2 = (zr * zr) >> 16
+                let zi2 = (zi * zi) >> 16
                 if zr2 + zi2 > (4 * one) {
                     alive = 0
                 } else {
-                    zi = (2 * ((zr * zi) / one)) + ci
+                    let cross = zr * zi
+                    // LIR signed division truncates toward zero. An arithmetic
+                    // right shift rounds negative values downward, so bias only
+                    // the negative case to preserve the exact original result.
+                    let cross_scaled = if cross < 0 { (cross + 65535) >> 16 } else { cross >> 16 }
+                    zi = (2 * cross_scaled) + ci
                     zr = zr2 - zi2 + cr
                 }
                 it = it + 1

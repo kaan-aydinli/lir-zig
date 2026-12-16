@@ -1,4 +1,4 @@
-// Differential probe for the f64 SSE register cache in src/bootstrap/ir_codegen.zig.
+// Differential probe for the f64 SSE register cache in src/bootstrap/kor/native.zig.
 //
 // Why this file exists: the native backend used to hold every f64 value as a bit
 // pattern in a GPR vreg, so each add/mul cost two `movq` to get its operands into

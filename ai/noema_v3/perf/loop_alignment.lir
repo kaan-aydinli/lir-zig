@@ -1,6 +1,6 @@
 // Permanent microbench for the training step's dominant kernel, used to A/B the
 // codegen hot-loop alignment modulus (ALIGN_LOOP_MOD in
-// src/bootstrap/ir_codegen.zig).
+// src/bootstrap/kor/native.zig).
 //
 // Why this file exists: the 2026-11 profile of one training step (see
 // ai/E2E_TEST_REPORT.md section 10.3) put nv3_haib_seq_two_level_fwd_bwd at

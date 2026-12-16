@@ -1,0 +1,36 @@
+// Constant unit divisors: exercise signed / and % at runtime for negative,
+// positive and zero numerators. O2 must preserve truncation and INT_MIN/-1 trap
+// semantics while avoiding the general hardware division path for these cases.
+fn emit(x: i64) {
+    printInt(x / 1)
+    printInt(x % 1)
+    printInt(x / -1)
+    printInt(x % -1)
+    printInt(x / 7)
+    printInt(x % 7)
+    printInt(x / -7)
+    printInt(x % -7)
+}
+
+fn emit_edges(x: i64) {
+    printInt(x / -7)
+    printInt(x % -7)
+    printInt(x / -2)
+    printInt(x % -2)
+}
+
+fn main() -> i64 {
+    emit(-37)
+    emit(37)
+    emit(0)
+    emit_edges(-9223372036854775807 - 1)
+    emit_edges(9223372036854775807)
+    var x: i64 = -1025
+    while x <= 1025 {
+        if x / -7 != 0 - (x / 7) or x % -7 != x % 7 { return 9 }
+        if x / -2 != 0 - (x / 2) or x % -2 != x % 2 { return 10 }
+        x = x + 1
+    }
+    printInt(1)
+    return 0
+}

@@ -224,7 +224,7 @@ and where the kernel chooses to place the next mapping, not on the value of `n`.
 
 ### Why
 
-`src/bootstrap/ir_codegen.zig` (`emitAllocRoutines`, `__lir_free`):
+`src/bootstrap/kor/native.zig` (`emitAllocRoutines`, `__lir_free`):
 
 1. `__lir_free` narrows the *heap window* (`heap_min`/`heap_max`, at
    `DATA_VADDR+0x88`/`+0x90`) to the live chunk it just released, so the window

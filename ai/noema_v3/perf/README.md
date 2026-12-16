@@ -178,6 +178,112 @@ mean of `1.0005` and 5/11 workloads faster—effectively neutral. Do not credit
 this local compiler win toward the ≥2× full-corpus goal; continue watching the
 broad corpus for regressions.
 
+### Reuse across inline pointer guards (2026-12-15)
+
+The hot HAIB backward path contains an inline `check_ptr` before a checked
+access. `dedupAccessChecks` already treats `check_ptr` as an access proof, but
+previously discarded every proof at the guard instruction itself. Since
+`check_ptr` can trap but does not write memory or change pointer values, it is
+safe to keep a same-block proof live across it. Added it to the pass's
+transparent-op whitelist; all checks remain and the change only permits reuse
+of a dominating, same-address proof afterwards.
+
+Validation compared two ReleaseFast compilers differing only by this whitelist
+entry (alternating locked-corpus `train_cli`, 20 pretrain + 8 self-play runs).
+`q6_compute_cost_ms` was 2652, 2622, 2662 ms without reuse and 2619, 2592,
+2589 ms with reuse: median 2652 → 2592 ms (2.26% lower; candidate faster in
+3/3 runs). All six `.npg3` artifacts had the same SHA-256, and
+`train_bpb_final=5.959565`, `test_bpb_final=6.083383`, and
+`trained_steps=36` matched. The HAIB `loop_alignment.lir` microbenchmark was
+essentially neutral for that `check_ptr`-only change (25.211 vs 25.180 ms median
+over 12 alternating runs), so that small end-to-end delta alone is weak evidence.
+
+A separate five-pair ablation compared ReleaseFast compilers differing only
+in whether `.bounds_check` and `check_ptr` are transparent to proof reuse
+(both disabled in baseline, both enabled in candidate). On the full locked-corpus
+training CLI (20 pretrain + 8 self-play), q6 samples were 2622, 2727, 2489,
+2719, 2709 ms baseline and 2109, 1882, 2016, 2201, 1832 ms candidate. Medians:
+**2709 → 2016 ms, 0.744× (25.6% lower); candidate faster in all 5 paired
+rounds**. All ten `.npg3` SHA-256 hashes matched
+(`6d2ca467006d…`); `train_bpb_final=5.959565`, `test_bpb_final=6.083383`,
+`trained_steps=36`, and `q_gate_pass=1` matched on every run. The focused HAIB
+microbenchmark improved from 27.159 to 24.815 ms median over 12 alternating
+runs (0.914×); every run reported `ALIGN_MISMATCH=0` and `ALIGN_RESULT=OK`.
+The changes make the two non-mutating trapping guards transparent to same-block
+proof reuse while retaining all actual guards. `noema_v3_01_finite_diff`,
+`noema_v3_02_seg_ckpt_haib`, `noema_v3_04_ek_hnb_causality`,
+`noema_v3_17_linear_backward_small`, and
+`noema_v3_18_linear_backward_batch` passed. The full `ai/run_tests.py` suite
+had one failure, `metron_v4_09_objective_gradients` (`oscr grad_maxabs=0.125009021`
+instead of `0.000000001`); it reproduced identically with the no-guard-reuse
+compiler, so it is not introduced by this change. More full-suite validation is
+still appropriate before treating the change as fully cleared.
+
+Read-only memory operations (`field_access`, `load_mem`) were also tested as
+proof-transparent instructions, to see whether guards could be reused across
+intervening field/heap reads. The 3-pair training median moved 2210 → 2152 ms
+(2.6% lower; candidate faster in 2/3, output artifacts identical), but the
+paired HAIB microbenchmark regressed 4.3% (20.646 vs 19.803 ms median over 12
+alternating runs). As the full-training difference is small/noisy and the hot
+kernel regressed, these extra transparency rules were **not retained**. Their
+correctness tests passed before rejection.
+
+### HAIB write-backward reduction fusion (2026-12-15)
+
+In `nv3_haib_write_backward`, the `v_old_i` and `ddelta_i` reductions both
+read the same `k[j]` vector. Fused these read-only passes into one loop while
+keeping each accumulator's left-to-right arithmetic order unchanged; no writes
+move across reads. `loop_alignment.lir` was measured in 15 alternating pairs:
+HAIB two-level median **18.548 → 17.102 ms** (candidate/baseline `0.922`,
+7.8% lower). All calls returned `ALIGN_RESULT=OK`, `ALIGN_MISMATCH=0`, and
+exactly matching `ALIGN_CHK_DK=0.025594` / `ALIGN_CHK_RO=-0.089248`.
+Finite-difference, HAIB/checkpoint, causality, and both linear-backward tests
+passed.
+
+End-to-end training remains the decision guardrail. Across 15 total
+alternating `train_cli` runs, q6 medians were 2082 ms baseline and 2038 ms
+candidate (2.1% lower; candidate faster in 7/15 paired rounds), below the
+established ~4% noise threshold. In the first five pairs, all `.npg3` hashes
+and recorded BPB / step / Q-gate metrics matched exactly. This is a measured
+local speedup for the profiled HAIB kernel, not evidence for a ≥3% full-training
+speedup by itself; keep an eye on the end-to-end result as profiling/benchmark
+conditions improve.
+
+A follow-up attempt fused (1) the `dm_rec` copy plus two `axpy` passes in
+`nv3_haib_seq_step_bwd`, and (2) the `dm_work` update plus `dgamma` reduction.
+Although checksums still matched, the same HAIB microbenchmark regressed from
+21.307 to 51.246 ms median (2.41× slower), likely because the larger combined
+loop shapes defeat a profitable backend lowering. Both fusions were reverted;
+the step-backward source remains unchanged.
+
+### Backward-kernel ablation (2026-12-15)
+
+To isolate the largest profiled training operation, copied
+`loop_alignment.lir` to a temporary harness and replaced each timed
+`nv3_haib_seq_two_level_fwd_bwd` call with `nv3_haib_seq_fwd_only`, leaving the
+same sequence, dimensions, inputs, and repetition count. In 7 alternating
+process pairs, the median for five calls was **18.224 ms** with forward+backward
+and **5.167 ms** for forward-only (**71.6% less time in this kernel**). The
+forward read checksum matched exactly (`ALIGN_CHK_RO=-0.089248`); backward
+`dk_seq` was intentionally absent/zero in the ablation (`ALIGN_CHK_DK=0` vs
+`0.025594`). Both modes were deterministic (`ALIGN_MISMATCH=0`).
+
+This is an ablation, not a valid training configuration: it removes gradients
+and cannot preserve learning quality. It quantifies the price of the backward
+work, not a safe optimization to ship. The temporary harness was deleted. The
+step profile in `ai/E2E_TEST_REPORT.md` attributes 42% to these three level
+calls; applying the measured 71.6% kernel saving to that historical profile
+would imply about 30% less step time if all three backward calls were replaced
+with forward-only, but that counterfactual is not a valid trained model.
+
+A second architectural candidate retained each forward step's `v_old` dot
+product in a per-token tape and reused it during backward, to avoid recomputing
+that reduction. It passed the finite-difference, HAIB/checkpoint, causality,
+and linear-backward tests with identical HAIB checksums, but the 15-pair
+`loop_alignment.lir` median regressed **7.5%** (20.361 → 21.885 ms). The tape,
+pointer plumbing, and extended fast-path dispatch were reverted; no additional
+memory is retained by the shipped path.
+
 ### Ordinary-dereference check reuse (2026-12-04)
 
 `dedupAccessChecks` now recognizes checked `.deref_load` / `.deref_store`
@@ -494,6 +600,39 @@ per step), `SOA_TOTAL_MS`, `SOA_BYTE_STEPS` (= `t_len` actually trained),
 `SOA_READ_DOCS` / `SOA_ACCEPTED_DOCS` / `SOA_REJECTED_DOCS`, `SOA_LOSS_NATS`,
 `SOA_BPB`, `SOA_OK` / `SOA_ERR`, `SOA_RESULT` (exit 1 on FAIL).
 
+#### Current measured input throughput (2026-12-15)
+
+Ran 16 full deep steps per process on the committed `corpus_locked/train_soa`
+shard (645 trained byte-steps each) in five fresh processes. The model reported
+`SOA_OK=1`, `SOA_RESULT=OK`, `SOA_ACCEPTED_DOCS=6`, and `SOA_REJECTED_DOCS=0`
+in every run. Each process trained `16 * 645 = 10,320` input bytes; using the
+harness's own `SOA_TOTAL_MS`, throughput was:
+
+| run | deep-step total | trained input | decimal MB/s |
+|---:|---:|---:|---:|
+| 1 | 927.085 ms | 10,320 B | 0.011132 |
+| 2 | 1097.224 ms | 10,320 B | 0.009406 |
+| 3 | 1156.726 ms | 10,320 B | 0.008922 |
+| 4 | 1108.290 ms | 10,320 B | 0.009312 |
+| 5 | 1114.126 ms | 10,320 B | 0.009263 |
+
+Median: **0.009312 decimal MB/s (9.31 KB/s)**; range 0.008922–0.011132 MB/s.
+This is deep-model input throughput on the tiny locked training shard, with the
+same shard replayed for 16 steps—not upload/ingestion throughput and not a
+full-corpus pass. `SOA_BYTE_STEPS * 2048` below is allocation volume for logits,
+not training-input bytes, and must not be used as the throughput numerator.
+
+Two quick configuration checks did not get close to the 1 MB/s goal. On the
+same 16-step workload, five runs each gave portable / `--cpu=host` /
+`--cpu=host --fast-math` median throughput of 0.011333 / 0.011523 / 0.011158
+MB/s; host mode's ~1.7% delta is below noise, while fast-math was not faster.
+A separate 10-pair `chunk_rows=64, step_per_chunk=0` vs whole-shard check was
+5.4% faster by throughput median (0.009716 vs 0.009218 MB/s), but its
+`SOA_BPB` differed (7.790032 vs 7.776416), so it is not an equivalent training
+result and was not made the default. The best measured configuration here is
+`--cpu=host` at 0.011523 MB/s—about 86.8× below 1 MB/s on this
+shape/workload, and the ~1.7% increase over portable mode is within noise.
+
 `SOA_BYTE_STEPS * 2048` is the number of bytes this step asked the allocator for
 in `logits` alone (`t_len * NV3_VOCAB_UTF8 * 8`, `NV3_VOCAB_UTF8 = 256`). That
 single allocation is the wall that decides how large a shard can be trained:
@@ -596,13 +735,13 @@ whether the change is good. The decision metric is `q6_compute_cost_ms` on
 
 ## Why `loop_alignment.lir` exists: the change it pins
 
-`foldProvenCondJumps` (in `src/bootstrap/ir_opt.zig`, run after GVN inside the
+`foldProvenCondJumps` (in `src/bootstrap/kor/opt.zig`, run after GVN inside the
 8-round SSA loop) removes work that GVN provably made redundant. At `-O1` every
 bounds-checked array access emits its own `ucmp_lt` + `cond_jump`. At `-O2` GVN
 recognises the second comparison as equal to the first and DCE deletes the
 `cmp`, but the second `cond_jump` now branches on a *shared* vreg, so
 `vreg_last_use[dest] == cur_pos + 1` no longer holds at
-`src/bootstrap/ir_codegen.zig:4113` and the cmp+branch fusion refuses to fire.
+`src/bootstrap/kor/native.zig:4113` and the cmp+branch fusion refuses to fire.
 The condition gets materialised (`setb` / `movzbq` / `mov`) and tested twice.
 The f64 multiply-accumulate body of the training kernels cost 36 instructions
 for 2 real FP ops (6%).
@@ -642,7 +781,7 @@ What was left is that the padding *modulus* was the problem, not the padding.
 Loop headers were aligned to 16 bytes, which guarantees an instruction boundary
 but leaves the head straddling the 32-byte regions the front end groups
 instructions into. Raising `ALIGN_LOOP_MOD` from 16 to 32 in
-`src/bootstrap/ir_codegen.zig` turned the regression into a win.
+`src/bootstrap/kor/native.zig` turned the regression into a win.
 
 ### Alignment modulus scan, end to end
 
@@ -791,7 +930,7 @@ bir sızıntıyı 10 MB'lık tabanın içinde gizliyor ve bu oturumda tam olarak
 
 ## f64 codegen probes: `fp_backend_bench.lir` and `fp_xmm_cache.lir`
 
-Both files pin the f64 SSE register cache in `src/bootstrap/ir_codegen.zig`
+Both files pin the f64 SSE register cache in `src/bootstrap/kor/native.zig`
 (`fp_xmm`, `xmm4..xmm15`), which replaced the emitter's original scheme of
 holding every f64 as a bit pattern in a GPR vreg and moving it into `xmm0`/`xmm1`
 for each arithmetic instruction — three `movq` per add.

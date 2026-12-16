@@ -172,6 +172,8 @@ fn nv3_soa_from_handle(h: *i64) -> Nv3SoaShard {
         doc_lengths: h[9] as *i64,
         doc_manifest_hashes: h[10] as *i64
     }
+}
+
 // Heap-pointer variant of nv3_soa_load for callers that reuse one loaded shard
 // across many steps. The struct is allocated on the heap so its address is
 // stable, and it is returned as an opaque *u8. This matters because taking the

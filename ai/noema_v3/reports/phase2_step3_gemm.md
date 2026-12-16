@@ -42,10 +42,10 @@ Per phase (µs/step, from the bench's own instrumentation):
 an aliased `C` are all traps; `m == 0` or `n == 0` returns 0 untouched;
 `k == 0` reduces to the beta scaling of `C`.
 
-Wired through `sema.zig` (7 args, i64), `ir.zig` (op + `hasSideEffects` +
-printer arm naming all seven operands), `ir_gen.zig`, `ir_codegen.zig`
+Wired through `sema.zig` (7 args, i64), `kor/ir.zig` (op + `hasSideEffects` +
+printer arm naming all seven operands), `ir_gen.zig`, `kor/native.zig`
 (`isCallClobberingOp`, so `r10`/the SSE cache/the allocator all know), and
-`ir_vm.zig` / `c_backend.zig` / `wasm_backend.zig` as reference loops with the
+`kor/vm.zig` / `kor/bridge.zig` / `wasm_backend.zig` as reference loops with the
 same validation. A program that never calls it compiles to the bytes it did
 before.
 
