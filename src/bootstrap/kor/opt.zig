@@ -46,7 +46,7 @@ const StructParamStats = struct { marked: u32 = 0, guards: u32 = 0, fi_dbg: u32 
 /// SIGILL measured in section 18.1). They keep their per-access checks.
 ///
 /// The guard keeps a real runtime check, honoring the unchecked_access invariant
-/// (ir.zig); native honors the flag for these four ops since section 17 (Layer
+/// (kor/ir.zig); native honors the flag for these four ops since section 17 (Layer
 /// 1). A vreg defined more than once, or passed to call_free, is skipped. The
 /// guard sits right after the unique def, which dominates every use.
 fn elideStructParamChecks(f: *IRFn, st: *StructParamStats) void {
@@ -531,7 +531,29 @@ fn computeLeafClosure(module: *const IRModule, out: *[ir.MAX_FNS]bool) void {
 /// leaf closure will itself become call-free once its own callees are inlined,
 /// so the "must not contain a call" rule does not apply. Everything that makes
 /// splicing hard (phis, stack slots, address-taken locals) still does.
+/// Keep multi-branch floating-point predicates out of the inliner for now.
+/// Cloning such a helper into a loop changes CFG shape in ways that have
+/// triggered O2 differential failures in the phi-wave/ETD regression programs;
+/// single-compare arithmetic helpers remain eligible for inlining.
+fn hasComplexFloatPredicate(f: *const IRFn) bool {
+    var comparisons: u8 = 0;
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            switch (b.insts[ii].op) {
+                .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => {
+                    comparisons += 1;
+                    if (comparisons > 1) return true;
+                },
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
 fn fnInlineEligibleLeaf(f: *const IRFn, max_insts: u32) bool {
+    if (hasComplexFloatPredicate(f)) return false;
     if (f.block_count == 0 or f.block_count > 8) return false;
     if (f.total_locals > 48) return false;
     const total = countFnInsts(f);
@@ -547,6 +569,7 @@ fn fnInlineEligibleLeaf(f: *const IRFn, max_insts: u32) bool {
 }
 
 fn fnInlineEligible(f: *const IRFn, max_insts: u32) bool {
+    if (hasComplexFloatPredicate(f)) return false;
     if (f.block_count == 0 or f.block_count > 8) return false;
     if (f.total_locals > 48) return false;
     const total = countFnInsts(f);
@@ -1378,7 +1401,7 @@ fn isCmpOp(op: IROp) bool {
 /// GVN sees that v22 is v12 and DCE drops the second compare, but the second
 /// branch survives and now reads a vreg defined in another block. That is worse
 /// than the -O1 shape it came from: codegen fuses `cmp` + `cond_jump` into one
-/// jcc only when the branch is the compare's *last* use (ir_codegen.zig checks
+/// jcc only when the branch is the compare's *last* use (kor/native.zig checks
 /// `vreg_last_use[dest] == cur_pos + 1`), so a shared boolean cannot fuse. It is
 /// materialised instead - setb + movzbq + mov - and then tested once per
 /// consumer. Measured on the `s = s + m[i] * k[i]` inner loop of the NOEMA v3
@@ -2432,20 +2455,16 @@ fn ifConversion(f: *IRFn) bool {
         const b_else = &f.blocks[b_else_idx];
         if (b_then.inst_count == 0 or b_else.inst_count == 0) continue;
         // Budget for turning a branch into a select. If-conversion runs both
-        // arms, so it pays only when the arms are cheap; but a limit of three
-        // instructions rejects precisely the shapes that matter most, because a
-        // two-operation arm plus the copy that feeds the merge phi already
-        // costs four. `if n % 2 == 0 { n / 2 } else { 3 * n + 1 }` — the
-        // collatz step, whose parity branch is close to unpredictable and
-        // therefore expensive to mispredict — is exactly that shape. Raise the
-        // per-arm limit to five and the combined to eight. Speculation stays
-        // side-effect and trap free regardless of the budget: every body
-        // instruction must still pass isSimpleSpeculativeOp, which admits no
-        // call, no load and no division or remainder that could trap.
+        // arms, so it pays only when the arms are cheap. Keep a conservative
+        // bound on code growth while admitting moderately sized, total arithmetic
+        // diamonds; all moved instructions still pass the trap/side-effect gate
+        // below. This trades a small amount of extra arithmetic for avoiding a
+        // potentially mispredicted branch, and is validated against branchy
+        // workloads rather than assumed profitable for every source-level `if`.
         const then_body_n = b_then.inst_count - 1;
         const else_body_n = b_else.inst_count - 1;
-        if (then_body_n > 5 or else_body_n > 5) continue;
-        if (then_body_n + else_body_n > 8) continue;
+        if (then_body_n > 6 or else_body_n > 6) continue;
+        if (then_body_n + else_body_n > 10) continue;
 
         const term_then = b_then.insts[b_then.inst_count - 1];
         const term_else = b_else.insts[b_else.inst_count - 1];
@@ -6404,16 +6423,14 @@ fn accessCheckKind(op: IROp) ?AccessCheckKind {
         .call_write_byte => .{ .size = 1, .is_store = true },
         .call_read_u32 => .{ .size = 4, .is_store = false },
         .call_write_u32 => .{ .size = 4, .is_store = true },
-        .call_read_u64 => .{ .size = 8, .is_store = false },
-        .call_write_u64 => .{ .size = 8, .is_store = true },
+        .call_read_u64, .deref_load => .{ .size = 8, .is_store = false },
+        .call_write_u64, .deref_store => .{ .size = 8, .is_store = true },
         // The inline index guard: `check_ptr addr, width`. Treating it as an
         // access lets the dedup pass see it, but it is a *bigger* claim than a
         // single load - it says `width` bytes are in one chunk - so it only ever
         // covers accesses no wider than itself (`checkSizeImplies` already
         // refuses a 1-byte check covering anything).
         .check_ptr => .{ .size = 8, .is_store = false },
-        .call_read_u64, .deref_load => .{ .size = 8, .is_store = false },
-        .call_write_u64, .deref_store => .{ .size = 8, .is_store = true },
         else => null,
     };
 }
@@ -6443,6 +6460,10 @@ fn isCheckTransparentOp(op: IROp) bool {
     return switch (op) {
         .const_int,
         .const_str,
+        // Bounds guards and `check_ptr` may trap but do not mutate the accessed
+        // memory, so a prior same-block proof remains valid after them.
+        .bounds_check,
+        .check_ptr,
         .copy,
         .load_local,
         .call_ptr_add,
@@ -7317,7 +7338,6 @@ fn bhAccessAddr(inst: *const IRInst) u16 {
         .call_write_u64,
         => inst.args[0],
         .deref_load, .load_mem, .deref_store, .store_mem => inst.src1,
-        .call_read_u64, .call_write_u64, .deref_load, .deref_store => 8,
         else => 0,
     };
 }
@@ -8818,7 +8838,6 @@ fn bhTryLoop(
     // the group's widest offset on the loop's last iteration.
     var lin_consts: SpanConsts = .{};
     spanBuildConsts(f, &lin_consts);
-    const Group = struct { base: u16, off: bhSpanOffset, width: i64, header: bool };
     // hoisted. A group is usable only if an access is guaranteed to execute on
     // the final iteration: either in the header (rotated form) or in the
     // backedge block before its exit test.
@@ -8854,7 +8873,6 @@ fn bhTryLoop(
         const inst = f.blocks[s.b].insts[s.i];
         const width = bhAccessWidth(inst.op);
         const addr = bhAccessAddr(&inst);
-        const addr = accessCheckAddress(&inst);
         if (addr == 0 or addr >= MAX_TRACKED_VREGS) continue;
         var base: u16 = 0;
         var off: bhSpanOffset = .{};

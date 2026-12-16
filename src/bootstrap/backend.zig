@@ -8,12 +8,12 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("kor/ir.zig");
 const target_mod = @import("target.zig");
-const ir_codegen_mod = @import("ir_codegen.zig");
-const c_backend_mod = @import("c_backend.zig");
+const ir_codegen_mod = @import("kor/native.zig");
+const c_backend_mod = @import("kor/bridge.zig");
 const wasm_backend_mod = @import("wasm_backend.zig");
-const ir_vm_mod = @import("ir_vm.zig");
+const ir_vm_mod = @import("kor/vm.zig");
 
 pub const Target = target_mod.Target;
 pub const BackendKind = target_mod.BackendKind;

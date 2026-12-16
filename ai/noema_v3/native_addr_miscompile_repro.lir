@@ -1,5 +1,5 @@
 // REGRESSION GUARD (was: minimal repro of a native -O1/-O2 miscompile). FIXED
-// 2026-11-26 in src/bootstrap/ir_codegen.zig; this file now passes on every
+// 2026-11-26 in src/bootstrap/kor/native.zig; this file now passes on every
 // backend and optimization level and is kept so a future change to the
 // mul+add -> lea fusion cannot silently reintroduce the bug.
 //
@@ -14,7 +14,7 @@
 // ROOT CAUSE (confirmed from the emitted asm and the IR): NOT a general
 // "loop-carried multiply address binding" fault but an inconsistency between
 // the PLAN and the EMISSION of the `mul(3,5,9) + add imm -> lea` fusion in
-// ir_codegen.zig.
+// kor/native.zig.
 //   * Planning (allocRegsForFn live-range scan) marked vreg_fused_skip[mul.dest]
 //     whenever a mul-by-{3,5,9} was followed by an add-immediate, checking ONLY
 //     def_cnt[mul.dest] == 1 - it never checked whether anything ELSE read the

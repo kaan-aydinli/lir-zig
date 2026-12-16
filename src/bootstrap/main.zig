@@ -16,17 +16,17 @@ const diag_mod = @import("diag.zig");
 const lex = @import("lexer.zig");
 const parser_mod = @import("parser.zig");
 const sema_mod = @import("sema.zig");
-const optimizer_mod = @import("optimizer.zig");
-const ir_mod = @import("ir.zig");
+const optimizer_mod = @import("kor/ast_opt.zig");
+const ir_mod = @import("kor/ir.zig");
 const ir_gen_mod = @import("ir_gen.zig");
-const ir_opt_mod = @import("ir_opt.zig");
-const ir_codegen_mod = @import("ir_codegen.zig");
+const ir_opt_mod = @import("kor/opt.zig");
+const ir_codegen_mod = @import("kor/native.zig");
 const target_mod = @import("target.zig");
 const backend_mod = @import("backend.zig");
 const driver_mod = @import("driver.zig");
-const c_backend_mod = @import("c_backend.zig");
+const c_backend_mod = @import("kor/bridge.zig");
 const wasm_backend_mod = @import("wasm_backend.zig");
-const ir_vm_mod = @import("ir_vm.zig");
+const ir_vm_mod = @import("kor/vm.zig");
 
 // Re-export public types for tests and library callers
 pub const TokenKind = lex.TokenKind;

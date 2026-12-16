@@ -5,7 +5,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("kor/ir.zig");
 const util = @import("util.zig");
 
 const IRModule = ir.IRModule;

@@ -31,12 +31,12 @@
 //   4. reachable branch targets must be valid block indices (pre-existing).
 //
 // The CFG analysis here is deliberately self-contained: the verifier must not
-// depend on ir_opt.zig, the very component whose passes it audits.
+// depend on kor/opt.zig, the very component whose passes it audits.
 // Unreachable blocks are exempt from the value-flow checks (dead code is the
 // optimizer's business), but everything a reachable execution can touch is
 // checked.
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("kor/ir.zig");
 
 pub const VerifyError = error{
     TooManyFunctions,
@@ -201,7 +201,7 @@ const MAX_PREDS: usize = 32;
 const MAX_VREG_WORDS: usize = (65536 + 63) / 64;
 
 /// Per-call scratch. verify() runs synchronously inside the single-threaded
-/// compiler driver, mirroring the static scratch ir_opt.zig already uses.
+/// compiler driver, mirroring the static scratch kor/opt.zig already uses.
 /// 2 x 192 x 1024 x 8B = 3 MiB of virtual reserve, lazily touched only up to
 /// (block_count x ceil(vreg_count/64)) per function.
 const cfg_scratch = struct {

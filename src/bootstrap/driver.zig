@@ -10,10 +10,10 @@ const parser_mod = @import("parser.zig");
 const sema_mod = @import("sema.zig");
 const expand_mod = @import("expand.zig");
 const stdlib_mod = @import("stdlib.zig");
-const optimizer_mod = @import("optimizer.zig");
-const ir_mod = @import("ir.zig");
+const optimizer_mod = @import("kor/ast_opt.zig");
+const ir_mod = @import("kor/ir.zig");
 const ir_gen_mod = @import("ir_gen.zig");
-const ir_opt_mod = @import("ir_opt.zig");
+const ir_opt_mod = @import("kor/opt.zig");
 const ir_native_vectorizer = @import("ir_native_vectorizer.zig");
 const ir_verify_mod = @import("ir_verify.zig");
 const target_mod = @import("target.zig");
@@ -314,6 +314,11 @@ pub const Compiler = struct {
         sema.analyze() catch |err| {
             return err;
         };
+
+        // Fold opted-in comptime function calls only after sema has validated
+        // their names, arity, and types. Calls that cannot be safely evaluated
+        // remain normal runtime calls.
+        expand_mod.foldComptimeCalls(ast, diag);
 
         // Phase 4: Optimize the AST (when optimization enabled)
         if (self.opt_level != .O0) {

@@ -534,6 +534,55 @@ fn injectStdGenerics(ast: *AST) void {
     }
 }
 
+/// Fold explicitly comptime function calls whose arguments are compile-time
+/// constants. This runs after semantic analysis, so name resolution, arity,
+/// parameter types, and call legality have already been checked. Unsupported
+/// evaluation remains a normal runtime call; it is never guessed or rewritten.
+pub fn foldComptimeCalls(ast: *AST, diag: *DiagList) void {
+    var ce = ComptimeEval{ .ast = ast, .diag = diag };
+    for (1..ast.count) |i| {
+        const call = ast.nodes[i];
+        if (call.kind != .call_expr or call.child0 == 0 or ast.nodes[call.child0].kind != .identifier) continue;
+        const fn_node = ce.findFnNode(ast.nodeText(call.child0)) orelse continue;
+        if ((ast.nodes[fn_node].flags & 16) == 0) continue; // explicitly `comptime fn`
+
+        // Keep the evaluator's current typed-call limitations out of the
+        // optimization path. Sema has checked these calls; named/defaulted
+        // argument forms simply stay as runtime calls for now.
+        var arg = call.child2;
+        var extended = false;
+        while (arg != 0) : (arg = ast.nodes[arg].child1) {
+            if ((ast.nodes[arg].flags & 128) != 0) extended = true;
+        }
+        arg = ast.nodes[fn_node].child0;
+        while (arg != 0) : (arg = ast.nodes[arg].child1) {
+            if (ast.nodes[arg].child2 != 0) extended = true;
+        }
+        if (extended) continue;
+
+        var env = ComptimeEval.Env{};
+        if (ce.evalExpr(@intCast(i), &env)) |value| {
+            switch (value) {
+                .int => |v| {
+                    ast.nodes[i].kind = .int_literal;
+                    ast.nodes[i].int_val = v;
+                },
+                .float => |v| {
+                    ast.nodes[i].kind = .float_literal;
+                    ast.nodes[i].int_val = @bitCast(v);
+                    ast.nodes[i].type_tag = .f64;
+                },
+            }
+            ast.nodes[i].child0 = 0;
+            ast.nodes[i].child1 = 0;
+            ast.nodes[i].child2 = 0;
+        }
+        ce.steps = 0;
+        ce.depth = 0;
+        ce.failed = false;
+    }
+}
+
 fn evalComptimeAll(ast: *AST, diag: *DiagList) void {
     var ce = ComptimeEval{ .ast = ast, .diag = diag };
 

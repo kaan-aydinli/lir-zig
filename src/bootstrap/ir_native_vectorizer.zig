@@ -6,7 +6,7 @@
 // tails/fallbacks. Explicit vector builtins retain their existing semantics.
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("kor/ir.zig");
 
 const IROp = ir.IROp;
 const IRInst = ir.IRInst;

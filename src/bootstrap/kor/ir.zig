@@ -3,7 +3,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
-const util = @import("util.zig");
+const util = @import("../util.zig");
 const eql = util.eql;
 
 fn stringHash(bytes: []const u8) u64 {
@@ -170,7 +170,7 @@ pub const IROp = enum {
     // Bounds-hoist guard: args[0] = start address vreg; the length is `imm`
     // when arg_count == 1, or the runtime vreg args[1] when arg_count == 2.
     // Emitted only by the sound span hoist (Issue #2 Option A, see the
-    // BOUNDS-HOIST section in ir_opt.zig), which proves every access it
+    // BOUNDS-HOIST section in kor/opt.zig), which proves every access it
     // unchecks lies inside [start, start+len). Backends lower it to the same
     // chunk verifier the per-access path uses (__lir_chk_ptr_n / lir_chk_ptr_n
     // / resolveSlice), so the range is checked once per loop entry instead of
@@ -544,14 +544,14 @@ pub const IRInst = struct {
     field_offset: u16 = 0, // for field_access / field_store
     // When false (the default, and what every pass except bounds-hoisting
     // leaves it at) the backends emit the chunk-precise per-access check for
-    // bulk reads/writes. The sound span hoist in ir_opt.zig sets it only for
+    // bulk reads/writes. The sound span hoist in kor/opt.zig sets it only for
     // accesses it proved lie inside the [start, start+len) range that a
     // `bounds_hoist_guard` on the loop's entry edge verifies at runtime.
     unchecked_access: bool = false,
     // Only meaningful on `call_malloc`. Set by IRGen when the allocation backs
     // a struct literal (`S { ... }`), whose block the language never frees:
     // struct values are immutable aggregates with no destructor and no
-    // user-visible `@free`. freeProvenLocalStructs in ir_opt.zig looks for this
+    // user-visible `@free`. freeProvenLocalStructs in kor/opt.zig looks for this
     // marker and releases the block right after its last provably non-escaping
     // use, so a struct literal executed inside a loop stops growing RSS. Every
     // other `call_malloc` (user `@malloc`, arrays, tuples, closures) keeps the
@@ -581,7 +581,7 @@ pub const IRFn = struct {
     param_count: u32 = 0,
     // Bit pi is set when parameter pi has a pointer-like declared type
     // (pointer, string, struct, array, map, chan, fn, tuple, or unknown -
-    // the conservative default). fnRetainsArgs in ir_opt.zig only seeds the
+    // the conservative default). fnRetainsArgs in kor/opt.zig only seeds the
     // parameter alias set from pointer-like parameters: storing a scalar
     // parameter into memory can never retain a caller's block. Set from
     // sema's declared parameter types by IRGen; 0xFF (all pointer-like)
@@ -592,7 +592,7 @@ pub const IRFn = struct {
     // `.ptr_byte`) or a scalar. A struct-value parameter is always a valid,
     // fixed-size, non-null allocation that lives inside one chunk, so the
     // accesses on it can be span-guarded once at the parameter load instead of
-    // probed per access (ir_opt.zig elideStructParamChecks, section 18.4).
+    // probed per access (kor/opt.zig elideStructParamChecks, section 18.4).
     // Raw-pointer parameters are nullable and have a runtime length the
     // compiler cannot see, so they are deliberately NOT in this mask and keep
     // their per-access checks. 0 (no struct params) whenever sema info is

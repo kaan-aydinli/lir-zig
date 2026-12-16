@@ -5,7 +5,7 @@
 // bit pattern in a GPR vreg and move it into xmm0/xmm1 for each arithmetic
 // instruction, so one add cost three movq. On this loop that put native at
 // 2.5x the C backend for the same arithmetic. The f64 SSE register cache in
-// src/bootstrap/ir_codegen.zig (fp_xmm / xmm4..xmm15) is what closes part of
+// src/bootstrap/kor/native.zig (fp_xmm / xmm4..xmm15) is what closes part of
 // that gap, and this file is the measurement that says by how much.
 //
 // The shape is deliberate: pure floating point, no I/O inside the timed region,

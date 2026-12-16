@@ -1,4 +1,4 @@
-//! Native SHA-256 code blob for the freestanding x86-64 backend (`ir_codegen.zig`).
+//! Native SHA-256 code blob for the freestanding x86-64 backend (`kor/native.zig`).
 //!
 //! The native backend emits a standalone ELF with no libc and no dynamic loader,
 //! so it cannot call into Zig's std or OpenSSL. Instead, the SHA-256 compression

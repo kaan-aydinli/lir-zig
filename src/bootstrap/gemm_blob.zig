@@ -12,7 +12,7 @@
 //! moves, so the `-mcpu=x86_64` build of a dispatch function is not baseline at
 //! all (measured on the first version of this file: 1141 VEX instructions
 //! before the first `cpuid`). The dispatch therefore lives in the emitter
-//! (`__lir_check_avx2_fma` in ir_codegen.zig), which selects a whole blob:
+//! (`__lir_check_avx2_fma` in kor/native.zig), which selects a whole blob:
 //!
 //!   `gemm_avx2_text.bin`    built at -mcpu=x86_64_v3, AVX2 + FMA
 //!   `gemm_scalar_text.bin`  built at -mcpu=x86_64, SSE2 baseline, 0 VEX

@@ -1,0 +1,30 @@
+fn work(n: i64) -> i64 {
+    var x: i64 = 88172645463325252
+    var a: i64 = 1
+    var b: i64 = 2
+    var c: i64 = 3
+    var d: i64 = 4
+    var e: i64 = 5
+    var i: i64 = 0
+    while i < n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        if (x & 1) == 0 {
+            a = x
+            b = x + 1
+            c = x + 2
+            d = x + 3
+            e = x + 4
+        } else {
+            a = x + 5
+            b = x + 6
+            c = x + 7
+            d = x + 8
+            e = x + 9
+        }
+        i += 1
+    }
+    return a + b + c + d + e
+}
+fn main() -> i64 { printInt(work(30000000)) return 0 }

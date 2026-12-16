@@ -8,8 +8,8 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
-const util = @import("util.zig");
-const target_mod = @import("target.zig");
+const util = @import("../util.zig");
+const target_mod = @import("../target.zig");
 
 const IRModule = ir.IRModule;
 const IRFn = ir.IRFn;
@@ -1716,7 +1716,7 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .alloca => try w.print("    memset(_alloca_{d}_{d}, 0, sizeof(_alloca_{d}_{d})); v{d} = (uint64_t)(uintptr_t)_alloca_{d}_{d};\n", .{ bi, ii, bi, ii, inst.dest, bi, ii }),
                     // `unchecked_access` is what bounds hoisting sets once it has
                     // proven the whole span a loop touches with one guard on the
-                    // loop's entry edge (see BOUNDS-HOIST in ir_opt.zig). The
+                    // loop's entry edge (see BOUNDS-HOIST in kor/opt.zig). The
                     // builtins honoured the flag; these two did not, so every
                     // `*p` in a hoisted loop kept its per-access verifier and
                     // the pass bought nothing. Measured on the cross-entropy
@@ -1770,14 +1770,6 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                         "    v{d} = lir_win_attn_bwd_checked((const int64_t*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
                         .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] },
                     ),
-                    .deref_load, .load_mem => if (inst.unchecked_access)
-                        try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 })
-                    else
-                        try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.src1, inst.dest, inst.src1 }),
-                    .deref_store, .store_mem => if (inst.unchecked_access)
-                        try w.print("    memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src2 })
-                    else
-                        try w.print("    lir_chk_ptr_n(v{d}, 8u); memcpy((void *)(uintptr_t)v{d}, &v{d}, 8);\n", .{ inst.src1, inst.src1, inst.src2 }),
                     .deref_load, .load_mem => {
                         if (!inst.unchecked_access) try w.print("    lir_chk_ptr_n(v{d}, 8u);\n", .{inst.src1});
                         try w.print("    memcpy(&v{d}, (const void *)(uintptr_t)v{d}, 8);\n", .{ inst.dest, inst.src1 });

@@ -104,7 +104,7 @@ B2: v10 = mod v14, v15 ; v14 = copy v15 ; v15 = copy v10
 
 ### Kök neden
 
-`ir_opt.zig` → `isPureHeaderOp()` listesinde `.@"mod"` ve `.umod` vardı. Bu
+`kor/opt.zig` → `isPureHeaderOp()` listesinde `.@"mod"` ve `.umod` vardı. Bu
 liste **loop rotasyonunun** (`rotateLoops`) koşul bloğunu klonlarken hangi
 op'ları taşıyabileceğini belirler. `mod` gerçek iş yapan bir bölme olduğu
 hâlde listede olduğu için döngü gövdesinden koşul bloğuna taşınıyor ve aynı
@@ -133,6 +133,6 @@ Yani düzeltme yalnızca doğruluk getiriyor; hız iddiası geçersiz. Önceki
 `while a and b` koşulunu doğrudan hedef bloklara dallandıran ayrı bir
 değişiklik (`ir_gen.zig`) bu hatayı **tetikliyor**: tek başına güvenli,
 tek başına `mod` düzeltmesi de güvenli, ama ikisi birlikte `gcd`'yi yine
-bozuyor. Kök neden bulunamadı; o değişiklik **alınmadı**. `ir_opt.zig`'in
+bozuyor. Kök neden bulunamadı; o değişiklik **alınmadı**. `kor/opt.zig`'in
 global copy-propagation'ı tanımdan önceki kullanımları yeniden
 yazabildiği için blok sırasına duyarlı olduğu düşünülüyor.

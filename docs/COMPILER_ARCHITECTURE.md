@@ -14,6 +14,36 @@ The design optimizes in this order:
 
 No engineering process can prove a general compiler has zero defect probability. The goal is to make incorrect output difficult to introduce, easy to detect, and impossible to silently treat as a successful build.
 
+## Project names
+
+The LIR compiler stack has the internal product name **KOR** (a compact, native-code core—not a claim of feature parity with LLVM, GCC, or Clang). Its existing pieces use one consistent naming scheme:
+
+- **KOR-IR** — the verified intermediate representation in `src/bootstrap/kor/ir.zig`.
+- **KOR-Opt** — the SSA-IR optimization pipeline in `src/bootstrap/kor/opt.zig`; AST simplification is separately implemented in `src/bootstrap/kor/ast_opt.zig`.
+- **KOR-Native** — the direct x86-64 ELF code generator in `src/bootstrap/kor/native.zig` / `backend.zig`.
+- **KOR-Bridge** — the optional C11 emitter in `src/bootstrap/kor/bridge.zig`; this emits C and still relies on an external C compiler when targeting a platform through that route.
+- **KOR-VM** — the in-process IR virtual machine in `src/bootstrap/kor/vm.zig`.
+
+The installed compiler remains **ZigLIR** and the command remains `lir`. These names are subsystem branding only: they do not change the command-line interface, language semantics, backend support matrix, or maturity claims. In particular, KOR-Native directly emits supported targets; KOR-Bridge is not a replacement for a general-purpose C compiler.
+
+### Module boundaries and naming
+
+The source filenames now mirror those public subsystem names (`kor/ir.zig`, `kor/opt.zig`, `kor/native.zig`, `kor/bridge.zig`, `kor/vm.zig`). `kor/ast_opt.zig` keeps AST-level simplification distinct from SSA-IR optimization. The generic `backend.zig` remains the dispatch/facade layer: it selects a concrete emitter and should not absorb target-specific instruction encoding or IR transformation logic.
+
+Keep these boundaries explicit when extending the compiler:
+
+1. Frontend lowering constructs KOR-IR; it should not emit target machine instructions.
+2. KOR-Opt transforms IR while preserving its verifier invariants; target-specific emission belongs in a backend.
+3. KOR-Native, the WASM emitter, KOR-Bridge, and KOR-VM consume the shared IR. A capability is not implied to exist across all backends until each backend implements or explicitly rejects it.
+4. KOR-Bridge owns C source emission and external C compiler invocation; the direct emitters remain independent of LLVM/GCC/Clang.
+5. Keep compatibility-facing names such as ZigLIR, `lir`, and existing backend flags stable unless a separate CLI/API change is intended.
+
+Keep KOR implementation modules under lowercase `src/bootstrap/kor/*.zig`, while using the `KOR-*` spelling in user-facing architecture documentation. This keeps imports portable and makes subsystem roles discoverable without renaming public commands or claiming parity with other compiler suites.
+
+### Compile-time work and runtime cost
+
+LIR's `comptime` evaluator can precompute eligible pure constant expressions. After semantic analysis validates calls, explicit `comptime fn` calls with constant positional arguments are evaluated before IR lowering; successful results become literals, while unsupported expressions retain their runtime implementation. This is an opt-in, correctness-first path—not speculative evaluation of arbitrary functions or runtime inputs. Keep the evaluator bounded, and add differential tests across `-O0`, `-O1`, and `-O2` whenever its supported expressions change.
+
 ## Target pipeline
 
 ```text

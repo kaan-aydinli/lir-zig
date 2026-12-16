@@ -1192,7 +1192,7 @@ pub fn observeVariant(body: []const u8, witness: []const u8) Observation {
     var buf: [64 * 1024]u8 = undefined;
     const program = substitute(&buf, body, witness) orelse return .{ .error_name = "expansion_overflow" };
     const alloc = std.heap.page_allocator;
-    const ir_module = alloc.create(@import("ir.zig").IRModule) catch return .{ .error_name = "out_of_memory" };
+    const ir_module = alloc.create(@import("kor/ir.zig").IRModule) catch return .{ .error_name = "out_of_memory" };
     defer alloc.destroy(ir_module);
     ir_module.init();
     var compiler = @import("driver.zig").Compiler.init(program, "<cmf-observe>");
@@ -1296,7 +1296,7 @@ fn verifyProgram(text: []const u8) Verdict {
     const lexer_mod = @import("lexer.zig");
     _ = lexer_mod;
     const alloc = std.heap.page_allocator;
-    const ir_module = alloc.create(@import("ir.zig").IRModule) catch return .ir_failed;
+    const ir_module = alloc.create(@import("kor/ir.zig").IRModule) catch return .ir_failed;
     defer alloc.destroy(ir_module);
     ir_module.init();
     var compiler = @import("driver.zig").Compiler.init(text, "<cmf-variant>");

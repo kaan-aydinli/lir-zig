@@ -62,7 +62,7 @@ This directory is the **isolated** pure-LIR namespace for the NOEMA v3 architect
 ### Phase 7 (Complete — `python3 ai/noema_v3/phase7_audit.py`)
 - [x] Universal `<veriayrimi>` topic-separation framing across `ai/src/noema_pretrain.lir`, `ai/src/noema_v3/noema_v3_soa.lir` (`nv3_soa_pack_veriayrimi`), Turkish corpora, and `apps/noema-chat` (`server.mjs`, `pretraining.html`).
 - [x] Unit-stride row-SAXPY + 4-way ILP unrolled linear forward/backward kernels (`noema_v3_kernels.lir`, IEEE-754 bit-exact with scalar dot products).
-- [x] Paged zero-parse document-window `SoA` streamer (`nv3_soa_stream_window`) + multi-threaded OS worker fork-join data-parallel engine (`noema_v3_scale_mt.lir`, `@thread_create` + `@thread_join`) with canonical ordered gradient reduction (`W=1` vs `W=3` `max_grad_diff < 1e-11`), backed by atomic active-thread refcounting and locked `LIVE_MMAP` region reclamation in `src/bootstrap/ir_codegen.zig` (`ai/tests/noema_v3_10_phase7_mt_multishard.lir`).
+- [x] Paged zero-parse document-window `SoA` streamer (`nv3_soa_stream_window`) + multi-threaded OS worker fork-join data-parallel engine (`noema_v3_scale_mt.lir`, `@thread_create` + `@thread_join`) with canonical ordered gradient reduction (`W=1` vs `W=3` `max_grad_diff < 1e-11`), backed by atomic active-thread refcounting and locked `LIVE_MMAP` region reclamation in `src/bootstrap/kor/native.zig` (`ai/tests/noema_v3_10_phase7_mt_multishard.lir`).
 
 ### Phase 8 (Complete — `python3 ai/noema_v3/phase8_audit.py`)
 - [x] Trainable zero-keyword neural epistemic regime proposal head (`nv3_regime_head_fwd_bwd` in `noema_v3_proof_search.lir`) operating directly on raw UTF-8 byte-structure & transition moments, verified against central finite differences (`< 1e-6`).

@@ -314,7 +314,7 @@ codegen'da **xmm register tahsisi hiç yok**: f64 değerler GPR'da yaşıyor ve 
 vektörleştirme önce FP register allocation istiyor — ayrı ve büyük bir iş, bu turun kapsamı değil.
 
 **Kök neden bulundu.** Bir eleman erişimi 20 talimat tutuyordu; ideal biçimi 7 (uzunluk
-`cmp/jae`, `lea (base,idx,8)`, iki heap-aralık `cmp`, `mov (%rax),%dst`). `ir_codegen.zig`'deki
+`cmp/jae`, `lea (base,idx,8)`, iki heap-aralık `cmp`, `mov (%rax),%dst`). `kor/native.zig`'deki
 `emitFoldedMemAccess` o ucuz biçimi zaten üretebiliyor, ama **kararlı bir base vreg** istiyor
 (`vreg_fold_base[addr]`). `grad.dw[idx]` yazımında base her erişimde struct'ın stack
 slotundan yeniden yükleniyor — dökümde `mov 0x8(%rsi),%rax` art arda iki kez, iki farklı slota —
@@ -371,7 +371,7 @@ değişiklikten önce de aynıydı. (`phase10`'un iki binary'si sandbox sıfırl
 **Derleyiciye kalan iş:** kaynak düzeyindeki hoist bir çalışma etrafı. Kalıcı çözüm, katlamanın
 "fonksiyon içinde hiç atanmayan bir struct alanından yüklenen base"i kararlı base sayması —
 o zaman `grad.dw[idx]` kendiliğinden katlanır ve kernel yazarlarının bunu bilmesi gerekmez.
-Yeri `src/bootstrap/ir_codegen.zig`, `vreg_fold_base`'in yanı. Harness hazır: böyle bir
+Yeri `src/bootstrap/kor/native.zig`, `vreg_fold_base`'in yanı. Harness hazır: böyle bir
 değişiklikten sonra `SHAPE_RATIO` 1,0'a **struct biçimi hızlandığı için** yaklaşmalı,
 hoisted biçim yavaşladığı için değil.
 

@@ -26,6 +26,7 @@ LIR is a systems-language project aiming to combine a small, approachable syntax
 | Capability | Current status |
 |---|---|
 | Bootstrap compiler implementation | Zig (SSA IR + optimizer + x86-64 ELF, Wasm32-WASI, C11, and IR VM backends) |
+| Compiler-stack codename | **KOR** — KOR-IR, KOR-Opt, KOR-Native, KOR-Bridge (C11), KOR-VM; subsystem names only, not LLVM/GCC/Clang feature-parity claims |
 | Native output | Zero-dependency Linux x86-64 ELF64 (`ET_EXEC`) & `wasm32-wasi` (`.wasm`); C11 cross-targets for ARM64/RISC-V/macOS/Windows/FreeBSD |
 | External compiler required at runtime | No for `x86_64-linux`, `wasm32-wasi`, and `--backend=vm`; optional `cc`/`zig cc` for C11 cross-targets |
 | Multi-paradigm features | Generics, ADTs (`Option`/`Result`), `match` + guards, expression `if`/`elif`/`else`, repeat arrays `[val; N]`, compound bitwise/shift ops (`&=`, `|=`, `^=`, `<<=`, `>>=`), `panic(...)`, closures, `trait`/`dyn Trait`, tuples, maps, list comprehensions, string interpolation, unions |
