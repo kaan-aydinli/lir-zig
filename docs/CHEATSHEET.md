@@ -27,7 +27,7 @@ Exactly one `fn main() -> i64`; its return value is the exit code. Newline-separ
 | `type_alias` | `type Alias = i64` | Plain alias; the alias name is interchangeable with the aliased type. |
 | `bounded_range_type` | `type Percent = i64 range 0..100` | Bounded integer type. Constant assignments outside the range are compile errors (LIR-E3004); dynamic values … |
 | `generics` | `fn id<T>(x: T) -> T struct Box<T> { v: T } id<i64>(3) Box<i64> { v: 3 }` | Monomorphized generics: instantiate explicitly with <T> at call/construction sites. Nested generic arguments … |
-| `import` | `import core import math import std::crypto import "../lib/util.lir"` | Resolves to an embedded std module (core, io, os, sys, net, crypto, json, math, str, algo, testing, … |
+| `import` | `import core import math import std::crypto import "../lib/util.lir"` | Resolves to an embedded std module (core, csv, io, os, sys, net, crypto, json, jsonl, math, str, algo, … |
 
 ## Statements
 
@@ -78,7 +78,7 @@ Exactly one `fn main() -> i64`; its return value is the exit code. Newline-separ
 | `spawn` | `let h = spawn worker(arg) let h2 = spawn { body } @thread_join(h)` | Starts an OS thread (host targets only: x86_64/aarch64/riscv64 Linux, macOS, Windows, FreeBSD). The thread … |
 | `channel` | `let c = @chan_new(capacity) @chan_send(c, v)  @chan_recv(c)  @chan_close(c)` | Bounded MPMC channel of 8-byte values. @chan_recv blocks until a value is available. Requires a host target … |
 | `atomic` | `@atomic_add(ptr, v)   @atomic_cas(ptr, old, new)` | Sequentially consistent operations on 8-byte aligned memory. @atomic_add returns the previous value. |
-| `comptime` | `comptime fn f(n: i64) -> i64 { ... } const V = f(10) let w = comptime(2 + 3)` | Compile-time evaluation of pure constant expressions and comptime functions. Loops and recursion are supported … |
+| `comptime` | `comptime fn f(n: i64) -> i64 { ... } const V = f(10) let w = comptime(2 + 3)` | Compile-time evaluation of pure constant expressions and comptime functions. Constant-argument calls to … |
 
 ## Types
 

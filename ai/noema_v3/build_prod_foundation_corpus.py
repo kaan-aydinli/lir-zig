@@ -7,7 +7,7 @@ import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "ai" / "noema_v3"
-BASE_TR = ROOT / "ai" / "noema-training" / "pretrain_corpus.tr.txt"
+BASE_TR = ROOT / "ai" / "noema_v3" / "data" / "prod_foundation_seed.tr.txt"
 
 TOPICS = [
     # 1. Conversational & NOEMA v3 Architecture

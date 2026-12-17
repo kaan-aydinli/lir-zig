@@ -53,7 +53,7 @@ see the known gaps below.
 | `lir builtins` (`--json/--short/--group`) | implemented |
 | `lir explain` (`--list`, `--json`, codes) | implemented |
 | `lir init --ai` (`AGENTS.md`, `lir.agent.json`) | implemented |
-| Embedded stdlib (16 modules, 226 functions) | implemented; see [STDLIB.md](STDLIB.md) |
+| Embedded stdlib (21 modules, 298 functions/methods) | implemented; see [STDLIB.md](STDLIB.md) |
 | Builtins (131 intrinsics in 14 groups) | implemented; `lir builtins --json` |
 | Native debug info | **not implemented** (no DWARF) |
 | Package manager / registry | **not implemented** (local imports only) |

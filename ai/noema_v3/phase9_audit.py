@@ -130,7 +130,8 @@ def main() -> int:
 
     # 6) Live HTTP verification of <veriayrimi> UI + Phase 8 proof telemetry in apps/noema-chat
     port = free_port()
-    env = dict(os.environ, PORT=str(port), HOST="127.0.0.1")
+    # This phase checks inference semantics; server_smoke covers default-on auth.
+    env = dict(os.environ, PORT=str(port), NOEMA_CHAT_HOST="127.0.0.1", NOEMA_CHAT_AUTH="off")
     srv = subprocess.Popen(
         ["node", "apps/noema-chat/server.mjs"],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -3,7 +3,8 @@
 //   2) Fail-closed rejection of corrupted SoA shards (FNV-1a64 mismatch, invalid provenance, missing reset)
 //   3) Streaming SoA training + disjoint held-out bpb descent (zero external optimizer/autodiff/tokenizer)
 //   4) NPG-v3 binary checkpoint roundtrip (f64 exact & binary32 fp32)
-//   5) Fail-closed rejection of legacy .nps and bit-flipped NPG-v3 payloads without mutating weights
+//   5) Fail-closed rejection of invalid checkpoint headers and bit-flipped NPG-v3 payloads
+//      without mutating weights
 //   6) Weight-driven raw UTF-8 generation mode (NOEMA_V3_OUTPUT_WEIGHT_GENERATION)
 
 import "../src/noema_v3/noema_v3_trainer.lir"
@@ -178,13 +179,14 @@ fn run_training_and_checkpoint_suite(out_flags: *i64) {
     }
     @free(pu8) @free(pprov as *u8) @free(gen_a) @free(gen_b)
 
-    // Check 5: Fail-closed rejection of legacy .nps AND corrupted NPG-v3 payload without mutating memory
-    let fake_nps = "/tmp/nv3_legacy_flat.nps"
-    let nps_buf = @malloc(16)
-    @memset(nps_buf, 65, 16)
-    let _wnps = nv3_write_all_file(fake_nps, nps_buf, 16)
-    @free(nps_buf)
-    let rej_nps = nv3_trainer_load_npg(tr_reload, fake_nps)
+    // Check 5: Invalid checkpoint magic and a corrupted NPG-v3 payload both fail
+    // closed without mutating the loaded model.
+    let invalid_path = "/tmp/nv3_invalid_checkpoint.bin"
+    let invalid_buf = @malloc(16)
+    @memset(invalid_buf, 65, 16)
+    let _winvalid = nv3_write_all_file(invalid_path, invalid_buf, 16)
+    @free(invalid_buf)
+    let rej_invalid = nv3_trainer_load_npg(tr_reload, invalid_path)
 
     // Flip 1 bit inside the payload of p_f32 and verify checksum fail-closed rejection
     let lbox = @malloc(8) as *i64
@@ -200,7 +202,7 @@ fn run_training_and_checkpoint_suite(out_flags: *i64) {
         rej_corrupt = nv3_trainer_load_npg(tr_reload, "/tmp/nv3_corrupt.npg3")
     }
 
-    if rej_nps == 0 and rej_corrupt == 0 and tr_reload.params[0] == saved_w0 {
+    if rej_invalid == 0 and rej_corrupt == 0 and tr_reload.params[0] == saved_w0 {
         out_flags[2] = 1
     }
 
@@ -226,7 +228,7 @@ fn main() -> i64 {
     println("npg_v3_roundtrip_f64_and_f32:")
     printInt(flags[1])
 
-    println("npg_v3_reject_legacy_nps_and_corruption:")
+    println("npg_v3_reject_invalid_checkpoint_and_corruption:")
     printInt(flags[2])
 
     println("weight_generation_utf8_mode:")

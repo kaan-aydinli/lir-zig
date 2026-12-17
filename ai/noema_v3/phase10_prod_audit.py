@@ -353,7 +353,8 @@ def main() -> int:
     print("\n[7] Live `apps/noema-chat` HTTP contract")
     if BACKEND_BIN.exists() and (ROOT / "apps" / "noema-chat" / "server.mjs").exists():
         port = free_port()
-        env = dict(os.environ, PORT=str(port), LIR_BIN=str(LIR_BIN))
+        # This phase checks production inference behavior; server_smoke covers default-on auth.
+        env = dict(os.environ, PORT=str(port), LIR_BIN=str(LIR_BIN), NOEMA_CHAT_AUTH="off")
         srv = subprocess.Popen(
             ["node", "apps/noema-chat/server.mjs"],
             cwd=ROOT,

@@ -55,7 +55,7 @@ target/
 # Built browser demonstration
 /examples/browser-counter/app.wasm
 
-# Generated NOEMA training artifacts (rebuild with ai/train_turkish_corpus.lir)
+# Legacy generated AI training outputs from the retired pre-v3 pipeline
 ai/noema-training/turkish_synthetic.v2.jsonl
 ai/noema-training/turkish_model.selcp
 ai/noema-training/turkish_decoder.seltok
@@ -67,6 +67,8 @@ ai/noema-training/turkish_training_time.txt
 ai/noema-training/pretrain_large.nps
 ai/noema-training/pretrain_large_v*.nps
 ai/noema-training/pretrain_large_latest.nps
+ai/noema-training/pretrain_quick_v*.nps
+ai/noema-training/pretrain_quick_latest.nps
 ai/noema-training/pretrain_large.lock
 ai/noema-training/user_pretrain.nps
 ai/noema-training/user_pretrain_*.nps

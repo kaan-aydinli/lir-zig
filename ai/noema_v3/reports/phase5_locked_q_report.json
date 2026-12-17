@@ -27,7 +27,7 @@
     "magic_hex": "4e50477633000300",
     "schema_version": 3,
     "byte_size": 70712,
-    "sha256": "f1d49901631ec41d682f7aae60e1a4e2d798399f40880e1ec741b63d4d2baad6",
+    "sha256": "6d2ca467006dad782989dcd6157f52bd8d6745a96621c347abf12a94b2879968",
     "total_params": 8828,
     "trained_steps": 36
   },

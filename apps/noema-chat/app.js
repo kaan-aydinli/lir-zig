@@ -441,7 +441,6 @@ function populateModels(models) {
   const select = dom.modelSelect;
   select.replaceChildren();
   for (const model of models) {
-    if (model.legacy) continue; // the primary experience is v3 only
     const option = el('option', null, `${model.id} · ${fmtBytes(model.checkpointBytes)}`);
     // Post the selector, not the short id: that is what the backend resolves. Using the id here
     // made every model except the default fail with an opaque LIR exit code.

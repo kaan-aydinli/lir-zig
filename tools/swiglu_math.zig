@@ -15,8 +15,7 @@ const fc = core.fc;
 
 const F_ONE = 0x3FF0000000000000;
 
-/// sigmoid(x) with the same shape as `mt4_sigmoid` in metron_v4_decoder.lir:
-/// one exp of -|x|, numerator 1 when x >= 0 and e when x < 0.
+/// sigmoid(x) uses one exp of -|x|, numerator 1 when x >= 0 and e when x < 0.
 ///
 /// |x| is computed with a compare-and-select rather than a bit mask: the mask
 /// form compiles to `andpd` with a 16-byte constant-pool load, which is a

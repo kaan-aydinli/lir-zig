@@ -55,9 +55,6 @@ def main() -> int:
     feat_fn = ps_lir.split("fn nv3_regime_extract_byte_features", 1)[1].split("fn nv3_regime_head_init", 1)[0]
     check("@string_eq" not in feat_fn and '"' not in feat_fn, "nv3_regime_extract_byte_features contains zero string/keyword literals")
 
-    for banned in ["noema_pretrain.lir", "noema_decoder.lir", "chat_site_backend.lir"]:
-        check(banned not in ps_lir, f"noema_v3_proof_search.lir has zero reference to legacy {banned}")
-
     # Differential execution across native, vm, c
     expected_p8 = (ROOT / "ai" / "tests" / "noema_v3_11_phase8_proof_search.expected").read_text(encoding="utf-8").strip()
     for backend in ["native"]:

@@ -20,8 +20,6 @@ ERRORS: list[str] = []
 CHECKS = 0
 
 FORBIDDEN_TOKENS = (
-    "noema_pretrain.lir",
-    "noema_decoder.lir",
     "import torch",
     "import jax",
     "tensorflow",
@@ -66,7 +64,7 @@ def main() -> int:
         print(f"\nFAIL: {len(ERRORS)} error(s) ({CHECKS} checks)")
         return 1
 
-    # 1) Phase 2 LIR modules: existence, zero-external-dependency / legacy isolation, lir check
+    # 1) Phase 2 LIR modules: existence, zero external dependencies, lir check
     phase2_modules = [
         "ai/src/noema_v3/noema_v3_soa.lir",
         "ai/src/noema_v3/noema_v3_ek_hnb.lir",
@@ -83,7 +81,7 @@ def main() -> int:
             ln for ln in src.splitlines() if not ln.lstrip().startswith("//")
         )
         clean_deps = all(tok not in non_comment for tok in FORBIDDEN_TOKENS)
-        check(clean_deps, f"zero external dependency & legacy isolation preserved in {mod}")
+        check(clean_deps, f"zero external dependencies in {mod}")
         rc = run_cmd([str(LIR), "check", mod])
         check(rc.returncode == 0, f"lir check passes: {mod}")
 

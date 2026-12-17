@@ -2,7 +2,7 @@
 
 **İnceleme tarihi:** 2026-11-26
 **Branch:** `arena/ca2f152c-ziglir` (base `1154b10`, merge PR #1)
-**Kapsam:** `src/bootstrap/` (~56.058 satır Zig), `src/lir/`, `apps/noema-chat/`, `ai/noema_v3/`, `tests/`, `docs/`, `build.zig`, CI
+**Tarihsel kapsam (inceleme tarihindeki ağaç):** `src/bootstrap/` (~56.058 satır Zig), `src/lir/` (sonradan kaldırılan, kullanılmayan taslak), `apps/noema-chat/`, `ai/noema_v3/`, `tests/`, `docs/`, `build.zig`, CI
 **Yöntem:** Statik kod okuması + çapraz referans (README/STATUS/ROADMAP iddiaları ↔ gerçek kod). Sandbox'ta Zig toolchain yok (`zig: command not found`), bu yüzden **hiçbir derleme/test çalıştırılamadı**; tüm bulgular kaynak okumasına dayanır.
 
 ---

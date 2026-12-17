@@ -1,8 +1,8 @@
 //! Transcendental helpers shared by the two @ce_head_f64 kernel builds.
 //!
 //! No libm: the native backend emits a freestanding ELF and a blob cannot carry
-//! a `.text` relocation, so `exp` and `log2` are the same series the LIR
-//! reference (`mt4_exp`, `mt_log2_f`) runs. Bit-identical output across the
+//! a `.text` relocation, so `exp` and `log2` use the same series as the LIR
+//! reference implementation. Bit-identical output across the
 //! scalar blob, the AVX2 blob, the VM, and the C backend is the acceptance
 //! gate (`max_abs_diff < 1e-9` on a fixture, and the blobs agree exactly).
 //!
@@ -42,8 +42,7 @@ const F_DBL_MAX = 0x7FEFFFFFFFFFFFFF;
 const F_MIN_SUB = 0x0000000000000001;
 
 /// 2^k as an f64 built from the exponent field, exact across the whole normal
-/// range; subnormal and saturation handled explicitly. Same function as
-/// `mt_pow2_int` in metron_v4_math.lir.
+/// range; subnormal and saturation are handled explicitly.
 pub inline fn pow2Int(k: i64) f64 {
     if (k >= 1024) return fc(F_DBL_MAX);
     if (k < -1074) return zeroF64();
@@ -77,7 +76,7 @@ pub inline fn floorVec4(t: @Vector(4, f64)) @Vector(4, f64) {
 }
 
 /// exp(x): clamp to +-700, split x = k*ln2 + y with k = floor(x/ln2), 14-term
-/// Taylor series in y, scale by 2^k. Same recurrence as `mt4_exp`.
+/// Taylor series in y, scale by 2^k. The recurrence matches the LIR reference.
 pub inline fn expScalar(x: f64) f64 {
     var xc = x;
     if (xc > fc(F_700)) xc = fc(F_700);

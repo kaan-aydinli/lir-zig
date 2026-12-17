@@ -1,4 +1,8 @@
-# `-O2` kod üretim hatası: `learn` + `sqrt` birlikte segfault
+# Tarihsel `-O2` kod üretim hataları
+
+> İlk `learn`/`sqrt` tetikleyicisi, bu temizlikte kaldırılan eski AI modüllerini
+> kullanıyordu; aşağıdaki kod parçası artık tek başına derlenebilir bir fixture
+> değildir. Bu belge compiler hata sınıflarının tarihsel kaydıdır.
 
 ## Özet
 
@@ -56,17 +60,17 @@ Denenen ve hatayı **gizleyen** değişiklikler:
 * `block_new` boyutlarını küçültmek (8×8, 64×64, 128×128) — gizliyor.
 * `b_train.lir` deseni (3 katman, `forward` de döngü içinde) — gizliyor.
 
-## Geçici çözüm
+## Geçici çözüm (tarihsel)
 
-Bu desende `-O2` yerine `-O1` veya `-O3` kullanın. `ai/run_tests.py` içinde
-bir test `// opt: -O1` yazarak bu seviyeyi seçebiliyor; `12_learn_batch`
-bu yüzden `-O1` ile koşuyor.
+Bu eski model iş yükünde `-O2` yerine `-O1` veya `-O3` kullanılmıştı.
+`ai/run_tests.py` hâlâ bir fixture'ın `// opt:` ile optimizasyon seviyesini
+sabitlemesini destekler; artık bu özel eski iş yüküne bağlı test yoktur.
 
 ## Not
 
-Bu belge bir hata raporudur, çözüm değil. Kaynağı `lir` derleyicisinin
-`-O2` optimizasyon geçişinde; bu oturumda derleyici tarafına müdahale
-edilmedi.
+Bu bölüm, kaydedildiği tarihteki bir compiler hata raporudur; kaldırılan model
+kaynakları nedeniyle eski tetikleyici artık çalıştırılamaz. Aşağıdaki bağımsız
+compiler regresyonları kendi mevcut fixture'larıyla izlenir.
 
 ---
 
@@ -136,3 +140,64 @@ tek başına `mod` düzeltmesi de güvenli, ama ikisi birlikte `gcd`'yi yine
 bozuyor. Kök neden bulunamadı; o değişiklik **alınmadı**. `kor/opt.zig`'in
 global copy-propagation'ı tanımdan önceki kullanımları yeniden
 yazabildiği için blok sırasına duyarlı olduğu düşünülüyor.
+
+---
+
+## Üçüncü native `-O2` miscompile: branch sonrasında da kullanılan maskeli değer
+
+IEEE-754 `1.0` bit-pattern reprosunda exponent maskesi `0x7ff` ile
+alınıyor. Maskeli değer hem `== 0` koşulunda hem de `else` kolundaki
+`exponent - 1023` hesabında kullanılıyor. Önceki native çıktılar:
+
+| optimizasyon | çıktı |
+|---|---|
+| `-O0` / `-O1` | `0` |
+| `-O2` | `-1022` |
+
+### Kök neden ve düzeltme
+
+`src/bootstrap/kor/native.zig::allocRegsForFn` bitwise-and + zero-compare +
+branch/select şekli görülünce iki ara vreg'in canlı aralıklarını koşulsuz
+bastırıyordu. Emit aşaması bu fusion'ı yalnızca ara değerlerin son
+kullanımlarında yapabiliyor; maskeli değer sonraki branch kolunda da
+kullanıldığından emit fallback yoluna düşüyor, fakat allocator vreg'i zaten
+ayırmamış olduğundan fallback sıfır home değerini okuyor.
+
+Canlı aralıklar artık yalnızca her iki ara değerin de tek bir toplam kullanımı
+olduğunda bastırılıyor. Bu aynı zamanda emitter'ın fusion koşuluyla liveness
+kararını eşleştiriyor. Regresyonlar:
+
+* `ai/tests/24_o2_bitmask_branch.lir` + `.expected`
+* `src/bootstrap/tests.zig`, native `-O0/-O1/-O2` parity testi
+
+Düzeltme sonrasında minimal reproducer ve
+`ai/tests/24_o2_bitmask_branch.lir` testi native `-O0/-O1/-O2` seviyelerinin
+her birinde `0` üretiyor. Bu, yalnızca bu
+**belirli** sessiz miscompile'ı giderir; ayrı `learn`/`sqrt` raporunu veya
+yukarıdaki açık `gcd` etkileşimini çözmez. Hızlanma iddiası yoktur.
+
+---
+
+## Dördüncü native `-O2` miscompile: döngüde yinelenen f64 store
+
+Kaldırılan mimariye özgü fixture'daki finite-difference kontrolü `-O0/-O1`'de
+`grad_maxabs=0.000000001`, native `-O2`'de ise `grad_maxabs=0.125009021`
+veriyordu. VM aynı kaynakta doğru sonucu veriyor; `LIR_NO_FP_XMM=1` ile native
+`-O2` de doğru oldu. Bu bayrak yalnızca teşhis amacıyla kullanıldı. Mimariye
+bağımlılığı kaldırılmış loop-store regresyon fixture'ı artık
+`ai/tests/69_f64_loop_store_gradients.lir` konumundadır; aynı eski model metriği
+olarak yorumlanmamalıdır.
+
+`analyzeFpCache` bir f64 değerinin son *statik* okuyucusu memory store ise
+GPR-home write-through'ını atlayıp doğrudan SSE-register store seçebiliyordu.
+Store bir döngü içinde olduğunda tek bir IR okuyucusu çalışma anında her
+iterasyonda yürütülür; başka blokta tanımlanan cached değer ise sonraki
+iterasyonlarda SSE register yeniden kullanıldığında artık geçerli olmayabilir.
+Düzeltme, döngü bloklarını tespit edip bu döngü içindeki cross-block
+last-use-store optimizasyonunu kapatıyor; aynı blokta üretilen ve saklanan
+ara değerler için hızlı yol korunuyor.
+
+Düzeltme sonrasındaki tarihsel ölçümde eski fixture native `-O0/-O1/-O2`
+seviyelerinde beklenen çıktıyı verdi; o tarihte `python3 ai/run_tests.py`
+**107/107** geçti. Mevcut, mimariden bağımsız fixture ayrı bir testtir.
+Bu değişiklik için hızlanma iddiası yapılmıyor.

@@ -3,7 +3,7 @@
   "claim_policy": "measured_internal_locked_benchmark_only_no_unmeasured_frontier_claim",
   "base_checkpoint": {
     "path": "ai/noema_v3/checkpoints/noema_v3_locked.npg3",
-    "sha256": "f1d49901631ec41d682f7aae60e1a4e2d798399f40880e1ec741b63d4d2baad6",
+    "sha256": "6d2ca467006dad782989dcd6157f52bd8d6745a96621c347abf12a94b2879968",
     "steps": 36,
     "locked_test_bpb": 6.083383,
     "locked_test_ece": 0.168306

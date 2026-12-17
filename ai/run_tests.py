@@ -128,8 +128,8 @@ def collect_jobs(tests):
                 vars_prefixes = [x.strip() for x in line.split(":", 1)[1].split(",")]
 
         # `// opt: -O1` — varsayılan optimizasyon seviyesini değiştirir.
-        # `12_learn_batch` bunu kullanıyor: aynı kaynak `-O2`'de segfault
-        # veriyor (bkz. ai/tests/O2_SEGFAULT.md), `-O0/-O1/-O3` doğru.
+        # Bir fixture, seviye-bağımlı davranışı sınamak için belirli bir seviyeyi
+        # açıkça sabitleyebilir; O2_SEGFAULT.md tarihsel bağlam sağlar.
         opt = "-O2"
         for line in head:
             if line.startswith("// opt:"):

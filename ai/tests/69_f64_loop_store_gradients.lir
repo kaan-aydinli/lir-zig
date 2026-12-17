@@ -1,0 +1,122 @@
+// backends: native
+// Compiler regression fixture: a nested f64 update/loss loop must preserve
+// analytic gradients when checked against central finite differences.
+const EMA: f64 = 0.9
+const COV_WEIGHT: f64 = 0.04
+
+fn update_covariance(sigma: *f64, x: *f64, rows: i64, d: i64) {
+    var i: i64 = 0
+    while i < d * d {
+        sigma[i] = sigma[i] * EMA
+        i = i + 1
+    }
+    var r: i64 = 0
+    while r < rows {
+        let scale = (1.0 - EMA) / (rows as f64)
+        i = 0
+        while i < d {
+            let xi = x[r * d + i]
+            var j: i64 = 0
+            while j < d {
+                let at = i * d + j
+                sigma[at] = sigma[at] + scale * xi * x[r * d + j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        r = r + 1
+    }
+}
+
+fn covariance_loss(sigma: *f64, gradient: *f64, d: i64) -> f64 {
+    var variance: f64 = 0.0
+    var covariance: f64 = 0.0
+    var i: i64 = 0
+    while i < d {
+        let deficit = 1.0 - sigma[i * d + i]
+        if deficit > 0.0 { variance = variance + deficit }
+        var j: i64 = 0
+        while j < d {
+            if i != j {
+                let value = sigma[i * d + j]
+                covariance = covariance + value * value
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let dd = d * (d - 1)
+    var loss = variance / (d as f64)
+    if dd > 0 { loss = loss + COV_WEIGHT / (dd as f64) * covariance }
+
+    i = 0
+    while i < d * d {
+        gradient[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < d {
+        if sigma[i * d + i] < 1.0 { gradient[i * d + i] = 0.0 - 1.0 / (d as f64) }
+        var j: i64 = 0
+        while j < d {
+            if i != j {
+                let at = i * d + j
+                gradient[at] = 2.0 * COV_WEIGHT / (dd as f64) * sigma[at]
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return loss
+}
+
+fn main() -> i64 {
+    let d: i64 = 8
+    let rows: i64 = 4
+    let x = @malloc(rows * d * 8) as *f64
+    let sigma = @malloc(d * d * 8) as *f64
+    let expected_gradient = @malloc(d * d * 8) as *f64
+    let scratch_gradient = @malloc(d * d * 8) as *f64
+
+    var i: i64 = 0
+    while i < rows * d {
+        x[i] = ((i % 7) as f64) * 0.13 - 0.4
+        i = i + 1
+    }
+    i = 0
+    while i < d * d {
+        sigma[i] = 0.0
+        i = i + 1
+    }
+    update_covariance(sigma, x, rows, d)
+    let base_loss = covariance_loss(sigma, expected_gradient, d)
+
+    let eps: f64 = 0.000001
+    var worst: f64 = 0.0
+    i = 0
+    while i < d * d {
+        let original = sigma[i]
+        sigma[i] = original + eps
+        let plus = covariance_loss(sigma, scratch_gradient, d)
+        sigma[i] = original - eps
+        let minus = covariance_loss(sigma, scratch_gradient, d)
+        sigma[i] = original
+        let numeric = (plus - minus) / (2.0 * eps)
+        var error = numeric - expected_gradient[i]
+        if error < 0.0 { error = 0.0 - error }
+        if error > worst { worst = error }
+        i = i + 1
+    }
+
+    var passed: i64 = 0
+    if base_loss == base_loss and worst < 0.00000001 { passed = 1 }
+    println("loop_store_gradient_consistent:")
+    printInt(passed)
+    println("")
+
+    @free(x as *u8)
+    @free(sigma as *u8)
+    @free(expected_gradient as *u8)
+    @free(scratch_gradient as *u8)
+    return if passed == 1 { 0 } else { 1 }
+}

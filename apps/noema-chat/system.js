@@ -216,10 +216,7 @@ function renderContract(health) {
   const modes = $('#modes');
   modes.replaceChildren();
   const contract = health.output_mode_contract || {};
-  const entries = [
-    ...(contract.v3 || []).map(mode => ['v3', mode]),
-    ['legacy', contract.legacy_mode],
-  ];
+  const entries = (contract.v3 || []).map(mode => ['NOEMA v3', mode]);
   for (const [group, mode] of entries) {
     if (!mode) continue;
     const row = document.createElement('div');

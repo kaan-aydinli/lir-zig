@@ -15,7 +15,6 @@
 //   [80..88] u64 payload_fnv1a64
 //   [88..]   payload bytes (total_params * 8 for f64, total_params * 4 for binary32)
 //
-// Legacy flat .nps files are rejected fail-closed before touching model memory.
 
 import "noema_v3_soa.lir"
 import "noema_v3_ek_hnb.lir"
@@ -94,14 +93,6 @@ fn nv3_npg_fail(code: i64) -> Nv3CheckpointLoadResult {
 }
 
 fn nv3_npg_v3_load_into(path: string, mv: Nv3NpgModelView) -> Nv3CheckpointLoadResult {
-    // Hard path guard against legacy .nps artifacts
-    let plen = @string_len(path)
-    if plen >= 4 {
-        if @string_sub(path, plen - 4, 4) == ".nps" {
-            return nv3_npg_fail(10)
-        }
-    }
-
     let max_sz = NV3_NPG_HEADER_BYTES + mv.total_params * 8 + 64
     let len_box = @malloc(8) as *i64
     let raw = nv3_read_entire_file(path, max_sz, len_box)
