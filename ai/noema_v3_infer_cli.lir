@@ -1,7 +1,7 @@
-// NOEMA v3 Pure-LIR Standalone Inference CLI (Isolated from legacy chat_site_backend.lir)
+// NOEMA v3 Pure-LIR Standalone Inference CLI.
 // Usage:
 //   lir run ai/noema_v3_infer_cli.lir -- <npg_v3_ckpt_path> <prompt_utf8> <verified_evidence:0|1> <prov:1|2>
-// Fails closed on missing/corrupt checkpoint or legacy .nps file.
+// Fails closed on missing or corrupt NPG-v3 checkpoints.
 // Reports honest output_mode:
 //   - noema_v3_weight_generation          (when KHG evidence gate verifies support)
 //   - noema_v3_weight_generation_abstain  (when evidence is absent/insufficient or source is untrusted)

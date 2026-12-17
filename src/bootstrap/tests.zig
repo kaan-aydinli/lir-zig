@@ -628,6 +628,125 @@ test "optimizer: strength reduction compiles" {
     try std.testing.expectEqual(@as(u8, 0x7F), elf[0]);
 }
 
+test "SCCP folds values through executable phi edges and prunes the proven branch" {
+    const source =
+        \\fn folded(flag: bool) -> i64 {
+        \\    let mut value: i64 = 0
+        \\    if flag {
+        \\        printInt(1)
+        \\        value = 7
+        \\    } else {
+        \\        printInt(2)
+        \\        value = 7
+        \\    }
+        \\    if value == 7 {
+        \\        return value + 35
+        \\    } else {
+        \\        return -1
+        \\    }
+        \\}
+        \\
+        \\fn varying(flag: bool) -> i64 {
+        \\    let mut value: i64 = 0
+        \\    if flag {
+        \\        value = 7
+        \\    } else {
+        \\        value = 9
+        \\    }
+        \\    if value == 7 {
+        \\        printInt(70)
+        \\    } else {
+        \\        printInt(90)
+        \\    }
+        \\    return value
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    printInt(folded(@argc() == 1))
+        \\    printInt(varying(true))
+        \\    printInt(varying(false))
+        \\    return 0
+        \\}
+    ;
+
+    // The dynamic side-effecting diamond stays conditional, but its two
+    // executable phi inputs agree. SCCP should fold the merged value and the
+    // subsequent equality branch without guessing which first arm is taken.
+    const optimized_ir = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(optimized_ir);
+    var compiler = main.Compiler.initWithOpts(source, "<sccp_test>", .O1);
+    compiler.quiet = true;
+    try compiler.compileToIR(optimized_ir);
+    var found_folded = false;
+    var found_varying = false;
+    var optimized_folded_cond_jumps: u32 = 0;
+    for (0..optimized_ir.fn_count) |fi| {
+        const f = &optimized_ir.fns[fi];
+        const fsrc = optimized_ir.sourceFor(f.source_id, source);
+        const fname = fsrc[f.name_start..][0..f.name_len];
+        var cond_jumps: u32 = 0;
+        var phis: u32 = 0;
+        var selects: u32 = 0;
+        var has_42 = false;
+        for (0..f.block_count) |bi| {
+            for (f.blocks[bi].insts[0..f.blocks[bi].inst_count]) |inst| {
+                if (inst.op == .cond_jump) cond_jumps += 1;
+                if (inst.op == .phi) phis += 1;
+                if (inst.op == .select) selects += 1;
+                if (inst.op == .const_int and inst.imm == 42) has_42 = true;
+            }
+        }
+        if (std.mem.eql(u8, fname, "folded")) {
+            found_folded = true;
+            optimized_folded_cond_jumps = cond_jumps;
+            try std.testing.expectEqual(@as(u32, 1), cond_jumps);
+            try std.testing.expectEqual(@as(u32, 0), phis);
+            try std.testing.expectEqual(@as(u32, 0), selects);
+            try std.testing.expect(has_42);
+        } else if (std.mem.eql(u8, fname, "varying")) {
+            found_varying = true;
+            // Distinct executable incoming values must stay varying; the
+            // runtime checks below ensure the side-effecting equality branch
+            // is not guessed true or false.
+            try std.testing.expect(cond_jumps > 0);
+        }
+    }
+    try std.testing.expect(found_folded);
+    try std.testing.expect(found_varying);
+
+    // The same function has two branches before optimization; O1 must remove
+    // the equality branch based on the constant produced by its two phi edges.
+    var baseline_compiler = main.Compiler.initWithOpts(source, "<sccp_test_o0>", .O0);
+    baseline_compiler.quiet = true;
+    try baseline_compiler.compileToIR(optimized_ir);
+    var baseline_folded_cond_jumps: u32 = 0;
+    var found_baseline_folded = false;
+    for (0..optimized_ir.fn_count) |fi| {
+        const f = &optimized_ir.fns[fi];
+        const fsrc = optimized_ir.sourceFor(f.source_id, source);
+        const fname = fsrc[f.name_start..][0..f.name_len];
+        if (!std.mem.eql(u8, fname, "folded")) continue;
+        found_baseline_folded = true;
+        for (0..f.block_count) |bi| {
+            for (f.blocks[bi].insts[0..f.blocks[bi].inst_count]) |inst| {
+                if (inst.op == .cond_jump) baseline_folded_cond_jumps += 1;
+            }
+        }
+    }
+    try std.testing.expect(found_baseline_folded);
+    try std.testing.expectEqual(@as(u32, 2), baseline_folded_cond_jumps);
+    try std.testing.expectEqual(@as(u32, 1), optimized_folded_cond_jumps);
+
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const result = try runElfCapture(std.testing.allocator, elf, "sccp_diamond");
+        defer std.testing.allocator.free(result.stdout);
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+        try std.testing.expectEqualStrings("1\n42\n70\n7\n90\n9\n", result.stdout);
+    }
+}
+
 test "optimizer: while false eliminated compiles" {
     const elf = try compileSource(
         \\fn main() {
@@ -7383,6 +7502,60 @@ test "a runtime modulo's divisor survives an inlined zero-fill" {
     try std.testing.expect(!vm_res.trapped);
     try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+test "native bitmask-compare fusion preserves values used after the branch at -O2" {
+    // The result of the mask feeds both the zero-test and the nonzero branch.
+    // Suppressing its live range for the bit_and + cmp + cond_jump fusion is
+    // only sound when that branch is its sole use; otherwise the non-fused
+    // fallback must retain the value for the subtraction.
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = @malloc(8) as *u64
+        \\    p[0] = 0x3ff0000000000000
+        \\    let bits = p[0]
+        \\    let exponent = (bits >> 52) & 2047
+        \\    if exponent == 0 {
+        \\        printInt(-1022)
+        \\    } else {
+        \\        printInt(exponent - 1023)
+        \\    }
+        \\    @free(p as *u8)
+        \\    return 0
+        \\}
+    ;
+    const expected = "0\n";
+    const opts = [_]main.OptLevel{ .O0, .O1, .O2 };
+    for (opts) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const run_res = try runElfCapture(std.testing.allocator, elf, "bitmask_branch");
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings(expected, run_res.stdout);
+    }
+}
+
+test "native O2 preserves f64 loop-store gradients against finite differences" {
+    // Keep this generic compiler regression independent of any model architecture.
+    const source_path = "ai/tests/69_f64_loop_store_gradients.lir";
+    const expected_path = "ai/tests/69_f64_loop_store_gradients.expected";
+    const source = try std.fs.cwd().readFileAlloc(std.testing.allocator, source_path, 1 << 20);
+    defer std.testing.allocator.free(source);
+    const expected = try std.fs.cwd().readFileAlloc(std.testing.allocator, expected_path, 1 << 20);
+    defer std.testing.allocator.free(expected);
+    var compiler = main.Compiler.initWithOpts(
+        source,
+        source_path,
+        .O2,
+    );
+    compiler.quiet = true;
+    const elf = try compiler.compile();
+    defer std.heap.page_allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "f64_loop_grad_o2");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
 }
 
 test "if-conversion never speculates a shift (guarded shift, all opt levels)" {

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 NOEMA v3 Phase 5 Gate Audit:
-  1. Static purity & legacy isolation across Phase 5 LIR adapters & training CLI.
+  1. Static purity across Phase 5 LIR adapters & training CLI.
   2. Locked multi-domain corpus split disjointness (manifest_guard.py) & SHA-256 report pin.
   3. NPG-v3 binary checkpoint header & locked 7-gate Q-vector benchmark invariants.
   4. Differential execution of ai/tests/noema_v3_08_phase5_e2e.lir across native, vm, and c.
-  5. Live HTTP integration audit on apps/noema-chat/server.mjs (isolated noema_v3 vs legacy).
+  5. Live HTTP integration audit on the NOEMA v3-only apps/noema-chat server.
 """
 
 import hashlib
@@ -48,16 +48,13 @@ def free_port() -> int:
 def main() -> int:
     print("=== NOEMA v3 Phase 5 Audit ===")
 
-    # 1) Static purity & legacy isolation
+    # 1) Static purity and no undeclared external dependencies
     p5_lir_files = [
         ROOT / "ai" / "noema_v3_train_cli.lir",
         ROOT / "ai" / "noema_v3_chat_backend.lir",
         ROOT / "ai" / "tests" / "noema_v3_08_phase5_e2e.lir",
     ]
     forbidden_tokens = [
-        "noema_pretrain",
-        "noema_decoder",
-        ".nps\"",
         "torch",
         "tiktoken",
         "sentencepiece",
@@ -71,21 +68,10 @@ def main() -> int:
             code_lines = "\n".join(
                 ln for ln in src.splitlines() if not ln.lstrip().startswith("//")
             )
-            bad = [
-                tok
-                for tok in forbidden_tokens
-                if tok in code_lines and not (tok == ".nps\"" and fp.name == "noema_v3_train_cli.lir")
-            ]
-            check(len(bad) == 0, f"purity & zero legacy/external imports in {fp.name} (bad={bad})")
+            bad = [tok for tok in forbidden_tokens if tok in code_lines]
+            check(len(bad) == 0, f"pure-LIR & zero external imports in {fp.name} (bad={bad})")
             rc = subprocess.run([str(LIR_BIN), "check", str(fp)], cwd=ROOT, capture_output=True)
             check(rc.returncode == 0, f"lir check passes: {fp.relative_to(ROOT)}")
-
-    legacy_chat = (ROOT / "ai" / "chat_site_backend.lir").read_text(encoding="utf-8")
-    check(
-        "output_mode=legacy_retrieval_exemplar" in legacy_chat
-        and "output_mode=noema_v3_weight_generation" not in legacy_chat,
-        "legacy ai/chat_site_backend.lir remains strictly isolated",
-    )
 
     # 2) Locked corpus & manifest_guard split-disjointness audit
     manifest = ROOT / "ai" / "noema_v3" / "corpus_locked" / "manifest.jsonl"
@@ -162,7 +148,8 @@ def main() -> int:
     )
 
     port = free_port()
-    env = dict(os.environ, PORT=str(port), LIR_BIN=str(LIR_BIN))
+    # This phase checks inference semantics; server_smoke covers default-on auth.
+    env = dict(os.environ, PORT=str(port), LIR_BIN=str(LIR_BIN), NOEMA_CHAT_AUTH="off")
     srv = subprocess.Popen(
         ["node", "apps/noema-chat/server.mjs"],
         cwd=ROOT,
@@ -187,6 +174,10 @@ def main() -> int:
             check(
                 "noema_v3" in models and models["noema_v3"]["available"] is True,
                 "/api/health exposes available noema_v3 NPG-v3 model",
+            )
+            check(
+                all(model_id.startswith("noema_v3") for model_id in models),
+                "/api/health advertises only NOEMA v3 models",
             )
 
             def chat_post(model_id: str, msg: str) -> dict:
@@ -223,12 +214,6 @@ def main() -> int:
                 "/api/chat noema_v3 quarantines prompt injection & abstains honestly",
             )
 
-            r_leg = chat_post("fresh", "İlke: Kuvvet")
-            m_leg = r_leg.get("metrics", {})
-            check(
-                m_leg.get("outputMode") == "legacy_retrieval_exemplar",
-                "/api/chat legacy 'fresh' preserves output_mode=legacy_retrieval_exemplar",
-            )
     finally:
         srv.terminate()
         try:

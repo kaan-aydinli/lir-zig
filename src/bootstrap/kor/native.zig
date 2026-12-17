@@ -2521,11 +2521,12 @@ pub const IRCodegen = struct {
         var pos: u32 = 0;
         var vreg_weight: [MAX_VREGS]u32 = .{0} ** MAX_VREGS;
         var vreg_fused_skip: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
-        // Use counts for the mul(3,5,9)+add fusion guard below. The fusion may
-        // only suppress a multiply's live range when the multiply has a single
-        // reader (the add it fuses into); see the guard at the fusion site.
-        var mul_fuse_use_cnt: [MAX_VREGS]u16 = undefined;
-        countVregUses(ir_fn, &mul_fuse_use_cnt);
+        // Use counts for fusions that suppress an intermediate vreg's live
+        // range. The emitter may only omit that value when the matched pattern
+        // accounts for every use: otherwise the fallback emits the original
+        // instructions but the allocator has already discarded their value.
+        var vreg_use_cnt: [MAX_VREGS]u16 = undefined;
+        countVregUses(ir_fn, &vreg_use_cnt);
 
         // `t = x OP c` immediately followed by `x = copy t` is what destructSSA
         // leaves behind for an in-place update: SSA names the new value `t`
@@ -2697,7 +2698,15 @@ pub const IRCodegen = struct {
                     const is_c2 = next_i.src2 > 0 and next_i.src2 < MAX_VREGS and self.vreg_const_known[next_i.src2];
                     if (is_c2 and self.vreg_const_imm[next_i.src2] == 0) {
                         const is_mc = inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2];
-                        if (is_mc and fitsI32NonMin(self.vreg_const_imm[inst.src2])) {
+                        // The emitter's bit_and + compare + branch/select
+                        // fusion replaces both intermediate values only when
+                        // each has exactly one reader. In particular, the
+                        // masked value may also feed an arm after the branch;
+                        // in that case emission falls back to the original
+                        // instructions and both vregs must remain allocated.
+                        if (is_mc and fitsI32NonMin(self.vreg_const_imm[inst.src2]) and
+                            vreg_use_cnt[inst.dest] == 1 and vreg_use_cnt[next_i.dest] == 1)
+                        {
                             vreg_fused_skip[inst.dest] = true;
                             vreg_fused_skip[next_i.dest] = true;
                         }
@@ -2735,7 +2744,7 @@ pub const IRCodegen = struct {
                             // when the fusion does: with use_cnt == 1 the add is
                             // the only reader, so vreg_last_use[mul.dest] is the
                             // add's position (cur_pos + 1) and the emitter fuses.
-                            if (fitsI32NonMin(self.vreg_const_imm[other_v]) and mul_fuse_use_cnt[inst.dest] == 1) {
+                            if (fitsI32NonMin(self.vreg_const_imm[other_v]) and vreg_use_cnt[inst.dest] == 1) {
                                 vreg_fused_skip[inst.dest] = true;
                             }
                         }
@@ -4842,6 +4851,31 @@ pub const IRCodegen = struct {
             if (pv != 0 and pv < n_vregs) self.fp_escaped[pv] = true;
         }
 
+        // A store in a loop is one static read but may be reached again after a
+        // back edge. A cached value defined in another block can then have lost
+        // its home on the first trip through the store, while a later trip still
+        // executes the same direct-XMM store instruction. Keep the optimization
+        // for same-block definitions (re-executed before their store each time),
+        // but mark loop blocks so cross-block last-use stores stay write-through.
+        var block_in_loop: [ir_mod.MAX_BLOCKS_PER_FN]bool = undefined;
+        @memset(block_in_loop[0..ir_fn.block_count], false);
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            if (blk.inst_count == 0) continue;
+            const term = blk.insts[blk.inst_count - 1];
+            var back_targets: [2]u16 = .{ 0xFFFF, 0xFFFF };
+            if (term.op == .jump and term.target_block <= bi) back_targets[0] = term.target_block;
+            if (term.op == .cond_jump) {
+                if (term.target_block <= bi) back_targets[0] = term.target_block;
+                if (term.alt_block <= bi) back_targets[1] = term.alt_block;
+            }
+            for (back_targets) |bt| {
+                if (bt == 0xFFFF or bt >= ir_fn.block_count) continue;
+                var lb: u32 = bt;
+                while (lb <= bi) : (lb += 1) block_in_loop[lb] = true;
+            }
+        }
+
         // Pass 4: a cached f64 whose *last* read is a memory store can be stored
         // straight out of its SSE register, provided no call sits between the
         // definition and the store. fpPublish then skips the GPR write-through
@@ -4879,6 +4913,7 @@ pub const IRCodegen = struct {
             if (self.vreg_crosses_call[v]) continue;
             if (self.vreg_fold_away[v]) continue;
             if (self.vreg_abs_alias[v] != 0) continue;
+            if (block_in_loop[last_blk[v]] and self.fp_def_block[v] != last_blk[v]) continue;
             self.fp_store_last_use[v] = true;
             self.fp_store_block[v] = last_blk[v];
         }

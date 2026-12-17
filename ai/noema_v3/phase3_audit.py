@@ -21,8 +21,6 @@ ERRORS: list[str] = []
 CHECKS = 0
 
 FORBIDDEN_RUNTIME_STRINGS = (
-    "noema_pretrain.lir",
-    "noema_decoder.lir",
     "reasoning_fixtures.json",
     "Zorblax",
     "99999999999999999999",

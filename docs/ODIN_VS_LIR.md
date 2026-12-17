@@ -42,7 +42,7 @@ try.**
 | Dimension | LIR (this repo) | Odin |
 |---|---|---|
 | First release | 2024–2026, bootstrap (v2.3.0) | 2016, ~10 years of iteration |
-| Compiler written in | Zig (bootstrap) + a partial self-hosted corpus | Odin (self-hosted) |
+| Compiler written in | Zig bootstrap compiler | Odin (self-hosted) |
 | Syntax family | C/Go-ish, newline statements, `let`/`let mut` | Pascal/Go-ish, `x := 10`, `val: int` |
 | Memory | explicit `@malloc`/`@free`, `@array_*`, `@map_*` | explicit, **allocator via implicit `context`** (heap + temp arena) |
 | Zero-init | no (struct literal must name every field) | **yes** — "zero is initialization" |

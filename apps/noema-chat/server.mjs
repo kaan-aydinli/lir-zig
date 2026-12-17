@@ -4,7 +4,7 @@ import { constants as fsConstants, readFileSync, rmSync } from 'node:fs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { SessionStore } from './session-store.mjs';
 import { once } from 'node:events';
-import { mkdtemp, open, readFile, readdir, rm, stat, statfs, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, statfs, unlink, writeFile } from 'node:fs/promises';
 import { cpus, freemem, loadavg, tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,12 +36,6 @@ const BACKEND_NATIVE = process.env.NOEMA_V3_BACKEND_BIN || path.join(root, 'zig-
 const BACKEND_LIR = path.join(root, 'ai/noema_v3_chat_backend.lir');
 const TRAINER_NATIVE = process.env.NOEMA_V3_TRAINER_BIN || path.join(root, 'zig-out/bin/noema_v3_upload_trainer');
 const TRAINER_LIR = path.join(root, 'ai/noema_v3_upload_trainer.lir');
-// Phase 0 isolation: the legacy exemplar-retrieval backend is retained for the
-// `fresh`/`trained`/`uploaded` NOEMA-Phi selectors. It must *never* be reported as NOEMA v3 weight
-// generation, which is why its output mode is a separate contract literal.
-const LEGACY_BACKEND_LIR = path.join(root, 'ai/chat_site_backend.lir');
-const LEGACY_OUTPUT_MODE = 'legacy_retrieval_exemplar';
-
 const checkpointsDir = path.join(root, 'ai/noema_v3/checkpoints');
 const bridgeCorpus = path.join(root, 'ai/noema_v3/prod_bridge_scaffold.tr.txt');
 const userShardDir = path.join(root, 'ai/noema_v3/corpus_user');
@@ -200,12 +194,6 @@ async function listUserModels() {
   });
 }
 
-const LEGACY_MODELS = [
-  { id: 'fresh', selector: 'legacy:fresh', label: 'NOEMA-Φ · eğitimsiz başlangıç' },
-  { id: 'trained', selector: 'legacy:trained', label: 'NOEMA-Φ · eğitilmiş büyük checkpoint' },
-  { id: 'uploaded', selector: 'legacy:uploaded', label: 'NOEMA-Φ · yüklenen veri checkpoint\'i' },
-];
-
 async function describeModels() {
   const users = await listUserModels();
   const models = [...BASE_MODELS, ...users];
@@ -227,20 +215,7 @@ async function describeModels() {
       sampling: model.sampling,
       maxCorpusRun,
     };
-  })).then(async rows => {
-    // Legacy NOEMA-Φ selectors are listed after the v3 models so the UI keeps their historical
-    // ids, and are marked with `outputMode` so a client can never confuse them with v3.
-    const legacy = LEGACY_MODELS.map(model => ({
-      id: model.id,
-      selector: model.selector,
-      label: model.label,
-      available: true,
-      legacy: true,
-      outputMode: LEGACY_OUTPUT_MODE,
-      maxCorpusRun: 0,
-    }));
-    return [...rows, ...legacy];
-  });
+  }));
 }
 
 async function resolveSelector(selector) {
@@ -349,7 +324,6 @@ async function lirProgram(prebuilt, source) {
 }
 
 const lirFallbackPrograms = [
-  { prebuilt: null, source: LEGACY_BACKEND_LIR },
   { prebuilt: BACKEND_NATIVE, source: BACKEND_LIR },
   { prebuilt: TRAINER_NATIVE, source: TRAINER_LIR },
 ];
@@ -501,74 +475,7 @@ function spawnCapture(command, args, { input, timeoutMs } = {}) {
   });
 }
 
-async function runLegacyChat(kind, prompt) {
-  const input = `${kind}\n${prompt}`;
-  const prog = await lirProgram(null, LEGACY_BACKEND_LIR);
-  const run = await spawnCapture(prog.command, prog.args, { input, timeoutMs: requestTimeoutMs });
-  const values = parseLegacyEnvelope(run.stdout, run.stderr);
-  return values;
-}
-
-function parseLegacyEnvelope(stdout, stderr = '') {
-  const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
-  if (!lines.length || lines[0] !== 'NOEMA_RESULT_V2') throw new Error(`Beklenmeyen LIR çıktısı: ${stderr.trim() || stdout.slice(0, 200)}`);
-  const values = {};
-  for (const line of lines.slice(1)) {
-    const at = line.indexOf('=');
-    if (at > 0) values[line.slice(0, at)] = line.slice(at + 1);
-  }
-  if (values.ok !== '1') throw new Error(values.error || 'LIR işlemi başarısız');
-  // Fail closed: the legacy path may only ever report its own mode.
-  if (values.output_mode !== LEGACY_OUTPUT_MODE) throw new Error(`Legacy izolasyon ihlali: output_mode=${values.output_mode}`);
-  const hex = values.generated_hex || '';
-  if (hex.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(hex)) throw new Error('Modelin bayt çıktısı bozuk');
-  const num = key => {
-    const parsed = Number(values[key] ?? 0);
-    return Number.isFinite(parsed) ? parsed : 0;
-  };
-  const text = hex ? Buffer.from(hex, 'hex').toString('utf8') : '';
-  return {
-    modelId: values.model_id,
-    outputMode: LEGACY_OUTPUT_MODE,
-    abstained: !text,
-    reply: text,
-    retrievalSimilarity: Number(values.retrieval_similarity ?? 0),
-    generatedBytes: num('generated_bytes'),
-    generatedHex: hex,
-    trainingRecords: num('training_records'),
-    trainingBytes: num('training_bytes'),
-    trainingDoPerturbations: num('training_do_perturbations'),
-    spectralStage: num('spectral_stage'),
-    inputBytes: num('input_bytes'),
-    freeEnergy: Number(values.inference_free_energy ?? 0),
-    surpriseGate: Number(values.inference_surprise_gate ?? 0),
-    storedExemplars: num('stored_exemplars'),
-    memoryCapacity: num('memory_capacity'),
-    khgObservedSpans: 0,
-    khgVerifiedSpans: 0,
-    proofVerifiedClaims: 0,
-    proofRefutedClaims: 0,
-  };
-}
-
-// Bare legacy ids (`fresh`, `trained`, `uploaded`) are accepted for historical clients that predate
-// the explicit `legacy:` prefix; they are normalised to the prefixed form before routing.
-function normalizeSelector(selector) {
-  const bare = LEGACY_MODELS.find(model => model.id === selector);
-  return bare ? bare.selector : selector;
-}
-
-async function runChat(rawSelector, prompt) {
-  const selector = normalizeSelector(rawSelector);
-  if (selector.startsWith('legacy:')) {
-    const kind = selector.slice('legacy:'.length);
-    if (!['fresh', 'trained', 'uploaded', 'candidate'].includes(kind)) {
-      throw Object.assign(new Error('Bilinmeyen legacy model seçici.'), { status: 400 });
-    }
-    const envelope = await runLegacyChat(kind, prompt);
-    const model = { id: kind, selector, label: `NOEMA-Φ · ${kind}`, checkpointPath: 'ai/noema-training/*.nps', graphPath: '—' };
-    return { model, envelope };
-  }
+async function runChat(selector, prompt) {
   const model = await resolveSelector(selector);
   if (!model) throw Object.assign(new Error('Seçilen NOEMA v3 modeli hazır değil.'), { status: 400 });
   const key = cacheKey(selector, prompt);
@@ -900,7 +807,16 @@ async function startTraining(req, fileName, res) {
   }
 
   const version = await nextUserVersion();
-  await writeFile(progressFile, Buffer.alloc(24), { flag: EXCL_NOFOLLOW, mode: 0o600 });
+  try {
+    // The LIR trainer creates `shard_N` directly under the supplied output path,
+    // so prepare the ignored user-data root first (mkdir is not recursive in LIR).
+    await mkdir(userShardDir, { recursive: true, mode: 0o700 });
+    await writeFile(progressFile, Buffer.alloc(24), { flag: EXCL_NOFOLLOW, mode: 0o600 });
+  } catch (error) {
+    trainingReserved = false;
+    await Promise.all([uploadTmp, progressFile].map(file => unlink(file).catch(() => {})));
+    throw error;
+  }
   const job = {
     id: randomUUID(),
     fileName: safeFileName,
@@ -1131,13 +1047,11 @@ async function healthPayload() {
     trainer: await lirRuntimeLabel(TRAINER_NATIVE, TRAINER_LIR),
     maxCorpusRun,
     outputModes: ['noema_v3_weight_generation', 'noema_v3_weight_generation_abstain'],
-    // Clients switch on this contract instead of sniffing strings: every v3 reply carries one of
-    // `outputModes`, while the isolated legacy exemplar path may only ever carry `legacy_mode`.
+    // Clients switch on this contract instead of sniffing strings. Every chat response uses one
+    // of these NOEMA v3 weight-generation modes.
     output_mode_contract: {
-      version: 2,
+      version: 3,
       v3: ['noema_v3_weight_generation', 'noema_v3_weight_generation_abstain'],
-      legacy_mode: LEGACY_OUTPUT_MODE,
-      legacy_selectors: LEGACY_MODELS.map(model => model.selector),
     },
     telemetry: { inference: inferenceTelemetry(), host: hostTelemetry() },
     guarantees: {

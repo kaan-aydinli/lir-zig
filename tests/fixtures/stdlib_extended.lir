@@ -1,0 +1,102 @@
+import path
+import url
+import csv
+import uuid
+
+fn check_path_library() -> i64 {
+    if path_normalize("a//b/./../c/") != "a/c" { return 1 }
+    if path_normalize("/a/../../b") != "/b" { return 2 }
+    if path_normalize("../../a") != "../../a" { return 3 }
+    if path_normalize("C:\\foo\\..\\bar") != "C:/bar" { return 4 }
+    if path_dirname("/a/b") != "/a" { return 5 }
+    if path_basename("/a/b/") != "b" { return 6 }
+    if path_extension(".env") != "" { return 7 }
+    if path_extension("a.tar.gz") != "gz" { return 8 }
+    if path_stem("a.tar.gz") != "a.tar" { return 9 }
+    if path_join("/root/a", "../b") != "/root/b" { return 10 }
+    if path_common_prefix("a/b/x", "a/b/y") != "a/b/" { return 11 }
+    if path_normalize("a/../../b") != "../b" { return 12 }
+    if path_normalize("../../../") != "../../.." { return 13 }
+    if path_normalize("//server/share/../x") != "//server/x" { return 14 }
+    if !path_is_absolute("C:/work") or !path_is_relative("a/b") { return 15 }
+    if path_dirname("foo") != "." or path_dirname("C:/foo") != "C:/" or path_dirname("C:") != "C:" { return 16 }
+    if path_basename("C:") != "C:" { return 17 }
+    if path_change_extension("dir/file.tar.gz", "txt") != "dir/file.tar.txt" { return 17 }
+    if path_change_extension("dir/.env", ".local") != "dir/.env.local" { return 18 }
+    if path_remove_trailing_separator("a/b///") != "a/b" { return 19 }
+    return 0
+}
+
+fn check_url_library() -> i64 {
+    if url_percent_encode("a b+c") != "a%20b%2Bc" { return 20 }
+    if url_percent_decode("a%20b%2Bc") != "a b+c" { return 21 }
+    if url_form_encode("a b+c") != "a+b%2Bc" { return 22 }
+    if url_form_decode("a+b%2Bc") != "a b+c" { return 23 }
+    if url_is_percent_encoded("bad%Q0") or url_is_percent_encoded("%") { return 24 }
+    if url_percent_decode("%") != "" { return 25 }
+    if url_query_get("?a=1&hello=hi+there", "hello") != "hi there" { return 26 }
+    if !url_query_has("a=1&hello=2", "hello") { return 27 }
+    if url_query_count("a=1&b=2") != 2 { return 28 }
+    let parts = url_parse("https://example.test/a?q=x#frag")
+    if !parts.valid or parts.scheme != "https" or parts.authority != "example.test" { return 29 }
+    if parts.path != "/a" or parts.query != "q=x" or parts.fragment != "frag" { return 30 }
+    if url_origin("https://example.test/a?q=x") != "https://example.test" { return 31 }
+    if url_build("https", "example.test", "/p", "x=1", "top") != "https://example.test/p?x=1#top" { return 32 }
+    if url_percent_encode("é") != "%C3%A9" { return 33 }
+    if url_query_append("a=1", "b", "two words") != "a=1&b=two%20words" { return 34 }
+    if url_strip_fragment("https://x/p?q=1#frag") != "https://x/p?q=1" { return 35 }
+    if url_strip_query("https://x/p?q=1#frag") != "https://x/p" { return 36 }
+    if !url_is_absolute("mailto:user@example.test") { return 37 }
+    let invalid_parts = url_parse("1bad:scheme")
+    if invalid_parts.valid { return 38 }
+    return 0
+}
+
+fn check_csv_library() -> i64 {
+    let csv_source = "a,\"b,b\",\"x\"\"y\"\r\nz,\n"
+    var reader = CsvReader.init(csv_source, 44)
+    if reader.next() != "a" or reader.status != CSV_FIELD { return 40 }
+    if reader.next() != "b,b" or reader.status != CSV_FIELD { return 41 }
+    if reader.next() != "x\"y" or reader.status != CSV_ROW_END { return 42 }
+    if reader.next() != "z" or reader.status != CSV_FIELD { return 43 }
+    if reader.next() != "" or reader.status != CSV_ROW_END { return 44 }
+    if reader.next() != "" or reader.status != CSV_EOF { return 45 }
+    if csv_count_rows(csv_source, 44) != 2 { return 46 }
+    if csv_count_fields(csv_source, 44, 0) != 3 { return 47 }
+    if csv_count_fields(csv_source, 44, 1) != 2 { return 48 }
+    if !csv_validate(csv_source, 44) or csv_validate("a,\"broken", 44) { return 49 }
+    if csv_count_rows("", 44) != 0 or csv_count_rows("\n", 44) != 1 { return 50 }
+    var writer = CsvWriter.init(44, 4)
+    if !writer.push_field("a,b") or !writer.push_field("say \"hi\"") or !writer.end_row() { return 51 }
+    if writer.finish() != "\"a,b\",\"say \"\"hi\"\"\"\n" { return 52 }
+    writer.free()
+    return 0
+}
+
+fn check_uuid_library() -> i64 {
+    let known = "550E8400-E29B-41D4-A716-446655440000"
+    if !uuid_is_valid(known) or !uuid_is_valid("550e8400e29b41d4a716446655440000") { return 60 }
+    if uuid_normalize(known) != "550e8400-e29b-41d4-a716-446655440000" { return 61 }
+    if uuid_compact(known) != "550e8400e29b41d4a716446655440000" { return 62 }
+    if uuid_version(known) != 4 or uuid_variant(known) != 1 { return 63 }
+    if !uuid_is_nil("00000000-0000-0000-0000-000000000000") { return 64 }
+    if uuid_compare(known, "550e8400-e29b-41d4-a716-446655440001") >= 0 { return 65 }
+    if uuid_compare("invalid", known) != 2 or uuid_version("invalid") != -1 { return 66 }
+    let binary = uuid_to_bytes(known)
+    if binary.len != 16 or uuid_from_bytes(binary) != "550e8400-e29b-41d4-a716-446655440000" { return 67 }
+    let generated = uuid_generate_v4()
+    if generated.len != 36 or !uuid_is_valid(generated) or uuid_version(generated) != 4 or uuid_variant(generated) != 1 { return 68 }
+    return 0
+}
+
+fn main() -> i64 {
+    let path_status = check_path_library()
+    if path_status != 0 { return path_status }
+    let url_status = check_url_library()
+    if url_status != 0 { return url_status }
+    let csv_status = check_csv_library()
+    if csv_status != 0 { return csv_status }
+    let uuid_status = check_uuid_library()
+    if uuid_status != 0 { return uuid_status }
+    return 0
+}

@@ -33,7 +33,7 @@ fn main() -> i64 {
 * Allocating helpers return raw pointers and require explicit `@free`/
   `@*_free`. Nothing is garbage collected.
 * A module must be imported to be available; importing an unknown name fails at
-  compile time with `LIR-E4001` and a suggestion.
+  compile time with `LIR-E4004` and a suggestion.
 
 The compiler rejects an unknown module at compile time rather than silently
 emitting a stub — see `lir explain errors`.
@@ -42,22 +42,27 @@ emitting a stub — see `lir explain errors`.
 
 | Module | Purpose |
 |---|---|
-| `core` | min/max/clamp/abs, saturating arithmetic, `itoa`/`utoa`, raw syscalls, terminal size, raw mode, key reading |
-| `io` | stderr printing, file read/append/exists/size |
-| `os` | `argc`/`argv`, `getenv`, `sleep_ms`, `now_ns` |
-| `sys` | pid/ppid/uid, unlink, mkdir |
-| `net` | byte order, IPv4 packing, TCP socket/bind/accept/connect, send/recv |
-| `crypto` | CSPRNG (`random_u64`, `random_bytes`, tokens), constant-time compare, secure zero |
-| `json` | quoting and key/value emission helpers |
-| `math` | π/τ/e constants, float abs/sqrt/trig/exp/log/pow helpers |
-| `testing` | `assert`, `assertEq`, `assertEqStr`, `assertEqFloat`, timestamps for `#[test]` |
-| `str` | prefix/suffix/index/contains/trim/case/split/join/replace |
-| `algo` | gcd/lcm/pow, heap sort, binary search, primes, levenshtein, glob match |
-| `collections` | ring buffer, bit set, min-heap/priority queue, deque, stack, vector |
-| `hash` | FNV-1a, CRC32/CRC32C, Adler32, Murmur3 |
-| `fmt` | hex encode/decode, base64 encode/decode, URL encode |
-| `time` | now/diff/sleep in ns/µs/ms/s, formatting helpers |
-| `http` | status text, response builder, method/path parsing |
+| `core` | integer helpers, checked/saturating arithmetic, conversions, raw syscalls, terminal controls |
+| `csv` | streaming CSV reader, strict quoting/validation, row/field counts, amortized-growth writer |
+| `io` | stderr output and file read/write/append/existence/size |
+| `os` | arguments, environment variables, sleep and monotonic time |
+| `sys` | process/user IDs, unlink and directory creation |
+| `net` | IPv4 packing, byte order, TCP socket/bind/listen/accept/connect/send/receive/close |
+| `crypto` | CSPRNG, random tokens/bytes, constant-time compare/select, secure zero |
+| `json` | JSON string quoting and simple string/integer key-value emission; no full parser |
+| `jsonl` | bounded JSON Lines record framing with CRLF/final-line support and fail-closed status codes |
+| `math` | constants, floating-point/trigonometric helpers, vector math and integer algorithms |
+| `testing` | assertions and elapsed-time helpers for tests |
+| `str` | byte-oriented string search, trim, case conversion, replacement, padding and matching |
+| `algo` | integer arithmetic and `i64` array sort/search/reduction helpers |
+| `collections` | ring buffer/queue, bitset, min-heap, deque and stack |
+| `hash` | FNV-1a, CRC32/CRC32C, Adler32 and Murmur3 |
+| `fmt` | hex/base64 encode/decode, integer bases and byte-size formatting |
+| `time` | clocks, duration differences, sleep and calendar/duration formatting |
+| `http` | status text, basic response construction and request method/path extraction |
+| `path` | lexical path inspection, extension changes, joining and O(n) normalization |
+| `url` | percent/form encoding, URL parsing/building, origin and query helpers |
+| `uuid` | UUID validation, normalization, byte conversion, comparison and CSPRNG v4 generation |
 
 ## Function index
 
@@ -126,21 +131,52 @@ emitting a stub — see `lir explain errors`.
 
 `http_status_text`, `http_build_response`, `http_parse_method`, `http_parse_path`
 
+### `jsonl` (2 methods)
+
+`JsonlReader.init`, `JsonlReader.next`; status constants: `JSONL_OK` (1), `JSONL_EOF` (0), `JSONL_INVALID` (-1), `JSONL_LINE_TOO_LONG` (-2). The reader returns slices of the source and does not parse JSON values.
+
+### `csv` (14 functions/methods)
+
+`CsvReader.init`, `CsvReader.next`, `CsvReader.skip_row`, `csv_valid_delimiter`, `csv_validate`, `csv_count_rows`, `csv_count_fields`, `CsvWriter.init`, `CsvWriter.push_field`, `CsvWriter.end_row`, `CsvWriter.finish`, `CsvWriter.reset`, `CsvWriter.free`, `csv_writer_reserve`
+
+`CsvReader.status` is `CSV_FIELD` (1), `CSV_ROW_END` (2), `CSV_EOF` (0), `CSV_INVALID` (-1), or `CSV_NO_MEMORY` (-2). The delimiter is one nonzero ASCII byte other than quote, CR, or LF; quoted fields support doubled quotes and embedded newlines. Unquoted and unescaped quoted fields are zero-copy views into the source; doubled-quote fields are decoded into a new string. `CsvWriter` grows geometrically and must be released with `free()`.
+
+### `path` (17 functions)
+
+`path_is_separator`, `path_is_alpha`, `path_slice`, `path_drive_prefix`, `path_is_absolute`, `path_is_relative`, `path_has_trailing_separator`, `path_basename`, `path_dirname`, `path_extension`, `path_stem`, `path_has_extension`, `path_change_extension`, `path_normalize`, `path_join`, `path_remove_trailing_separator`, `path_common_prefix`
+
+Path operations are lexical (no filesystem access or symlink resolution). Both slash styles are accepted; `path_normalize` emits `/`, collapses repeated separators and `.` segments, resolves possible `..` segments in one linear pass, and preserves leading `..` in relative paths.
+
+### `url` (24 functions)
+
+`url_slice`, `url_is_alpha`, `url_is_digit`, `url_is_unreserved`, `url_hex_value`, `url_is_percent_encoded`, `url_encode_impl`, `url_decode_impl`, `url_percent_encode`, `url_percent_decode`, `url_form_encode`, `url_form_decode`, `url_path_encode`, `url_parse`, `url_is_absolute`, `url_build`, `url_origin`, `url_strip_fragment`, `url_strip_query`, `url_query_has`, `url_query_get`, `url_query_count`, `url_query_pair`, `url_query_append`
+
+Encoding is byte-oriented: non-unreserved bytes (including each byte of UTF-8 text) are percent-encoded. Percent decoding rejects malformed `%HH` sequences; form decoding maps `+` to space and returns the input view without allocation when no decoding is needed. `url_parse` returns `UrlParts` whose component strings are zero-copy views into the input; it checks percent escapes and scheme grammar, not every RFC-specific authority rule. Query helpers accept an optional leading `?`.
+
+### `uuid` (15 functions)
+
+`uuid_hex_value`, `uuid_hex_char`, `uuid_parse_bytes`, `uuid_format_bytes`, `uuid_is_valid`, `uuid_normalize`, `uuid_compact`, `uuid_to_bytes`, `uuid_from_bytes`, `uuid_version`, `uuid_variant`, `uuid_is_nil`, `uuid_compare`, `uuid_generate_v4`, `uuid_is_version`
+
+UUID parsing accepts canonical 36-character or compact 32-character hex forms. `uuid_generate_v4` uses the compiler CSPRNG and sets RFC version/variant bits. `uuid_to_bytes`/`uuid_from_bytes` use 16-byte binary strings. `uuid_compare` returns -1/0/1 for valid values and 2 for invalid input.
+
 ## Conventions
 
 * Names carry their type when overloading is needed: `min_i64`, `sqrt_f`.
-* Every allocating constructor has a matching `*_free` (`rb_free`, `heap_free`,
-  `dq_free`, `stack_free`, `vec_free`, `map_free`).
-* Functions that can fail return a sentinel (`-1`, `0`, null pointer) rather than
-  raising; check the return value. `Option`/`Result` are the idiomatic wrapper
-  when you want `?`/`??` handling.
+* Heap-backed mutable structures have explicit release operations (`rb_free`,
+  `bitset_free`, `heap_free`, `deque_free`, `stack_free`, `queue_free`, and
+  `CsvWriter.free`). Release them when finished; LIR does not garbage-collect raw buffers.
+* Check each API's failure convention: CSV reports `status` and count helpers use
+  `-1` for invalid input; URL decoders return `""` on malformed escapes; UUID
+  comparison returns `2` for invalid input. These sentinel APIs are not a
+  substitute for `Option`/`Result` when those types fit the surrounding code.
 * Bounds are checked at runtime where the compiler can prove a length: index past
   a heap array traps (exit 132) instead of reading adjacent memory.
 
 ## Writing new library code
 
 Library code follows the same rules as user code: no `extern`, no `unsafe`, no
-`asm`. It is compiled by `zig build test` through the catalogue conformance
-tests, so a module that stops compiling breaks CI. Add new modules to
-`src/bootstrap/stdlib.zig` and `langref.zig`'s `import` note, then regenerate
-`docs/LANGUAGE_REFERENCE.md`.
+`asm`. It is compiled by `tests/ai_test.py`'s module-import and behavior tests,
+so a module that stops compiling breaks CI. Keep larger modules as readable LIR files under
+`src/bootstrap/stdlib/`, embed/register them in `src/bootstrap/stdlib.zig`, add
+their names to `langref.zig`'s `import` note and module-name diagnostics, then
+regenerate `docs/LANGUAGE_REFERENCE.md` and `docs/CHEATSHEET.md`.

@@ -109,9 +109,9 @@ class CatalogueTests(unittest.TestCase):
                                     f"{name} unexpectedly compiled: {source}")
 
     def test_every_stdlib_module_imports(self):
-        modules = ["core", "io", "os", "sys", "net", "crypto", "json", "math",
-                   "testing", "str", "algo", "collections", "hash", "fmt",
-                   "time", "http"]
+        modules = ["core", "csv", "io", "os", "sys", "net", "crypto", "json", "jsonl",
+                   "math", "testing", "str", "algo", "collections", "hash", "fmt",
+                   "time", "http", "path", "url", "uuid"]
         with tempfile.TemporaryDirectory(prefix="lir-ai-std-") as temp:
             for module in modules:
                 path = pathlib.Path(temp) / f"{module}.lir"
@@ -119,6 +119,13 @@ class CatalogueTests(unittest.TestCase):
                 result = run("check", str(path), ok=None)
                 self.assertEqual(result.returncode, 0,
                                  f"import {module} failed:\n{result.stderr}")
+
+    def test_extended_stdlib_modules_behave_across_backends(self):
+        fixture = pathlib.Path(__file__).resolve().parent / "fixtures" / "stdlib_extended.lir"
+        for backend in ("vm", "native", "c"):
+            result = run("run", str(fixture), f"--backend={backend}", ok=None)
+            self.assertEqual(result.returncode, 0,
+                             f"extended stdlib failed on {backend}:\n{result.stderr}")
 
     def test_unknown_module_is_a_hard_error_with_suggestion(self):
         with tempfile.TemporaryDirectory(prefix="lir-ai-imp-") as temp:

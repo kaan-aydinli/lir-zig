@@ -1,7 +1,7 @@
 # `ai/noema_v3/perf/` — kernel-shape microbenches
 
 These are **not** part of `ai/run_tests.py` (that suite only discovers
-`ai/tests/*.lir`), so adding a file here never changes the 222-test count.
+`ai/tests/*.lir`), so adding a file here never changes the AI suite's test count.
 Each file is self-checking: it prints a numeric result *and* returns non-zero
 if the property it pins is violated.
 
@@ -213,11 +213,14 @@ The changes make the two non-mutating trapping guards transparent to same-block
 proof reuse while retaining all actual guards. `noema_v3_01_finite_diff`,
 `noema_v3_02_seg_ckpt_haib`, `noema_v3_04_ek_hnb_causality`,
 `noema_v3_17_linear_backward_small`, and
-`noema_v3_18_linear_backward_batch` passed. The full `ai/run_tests.py` suite
-had one failure, `metron_v4_09_objective_gradients` (`oscr grad_maxabs=0.125009021`
-instead of `0.000000001`); it reproduced identically with the no-guard-reuse
-compiler, so it is not introduced by this change. More full-suite validation is
-still appropriate before treating the change as fully cleared.
+`noema_v3_18_linear_backward_batch` passed. At that historical revision the full `ai/run_tests.py` suite had one failure
+in the now-removed architecture-specific objective-gradient fixture
+(`oscr grad_maxabs=0.125009021` instead of `0.000000001`); it reproduced
+identically with the no-guard-reuse compiler, so it was not introduced by that
+change. The architecture-neutral compiler regression fixture is now
+`ai/tests/69_f64_loop_store_gradients.lir`; it exercises the loop-store gradient
+shape but is not the removed model's OSCR benchmark. Full-suite validation of
+the current checkout is tracked separately.
 
 Read-only memory operations (`field_access`, `load_mem`) were also tested as
 proof-transparent instructions, to see whether guards could be reused across
@@ -897,7 +900,7 @@ row above.
 
 # 3. the gates
 zig build test
-python3 ai/run_tests.py            # 222/222
+python3 ai/run_tests.py            # historical run at this report's date: 222/222
 python3 bench/rust_compare/run_c.py --rounds 1   # 11/11, exit 0
 ```
 
@@ -1435,10 +1438,11 @@ from both operands; potentially aliasing calls retain the original interleaved
 scalar loop. `linear_forward_vec_test.lir` and
 `linear_backward_vec_test.lir` compare exact outputs, including overlap cases.
 
-A fresh A/B/A/B full-corpus run used the same 581,964-byte input
-(`ai/noema-training/pretrain_corpus_large.tr.txt`), promoted warm-start, full
-mode, 256-row chunks, and 2,270 deep optimizer steps. Timings include ingest
-and output:
+A fresh A/B/A/B full-corpus run used the same 581,964-byte input from the
+historical large-corpus artifact (removed with the pre-v3 training directory),
+promoted warm-start, full mode, 256-row chunks, and 2,270 deep optimizer steps.
+Timings include ingest and output. Current corpus generation uses the retained
+NOEMA v3 sources documented under `ai/noema_v3/data/` and `ai/noema_v3/`.
 
 | Order | Auto disabled (s) | Auto enabled (s) |
 |---|---:|---:|

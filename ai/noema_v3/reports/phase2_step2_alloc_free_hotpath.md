@@ -1,9 +1,14 @@
 # Phase 2, Step 2 — Zero-allocation bit reinterpretation and decoder hot-loop fixes
 
+> Archived historical benchmark for a removed pre-v3 model. Its training source
+> and benchmark fixture were removed during the NOEMA-v3-only cleanup; the
+> compiler observations remain historical and cannot be reproduced from this
+> checkout.
+
 Measured on `arena/8951dad5-lir-zig`, on top of Step 1.2 (`d9f8876`).
 All bench figures are the native `-O2` binary of
-`ai/bench/metron_v4_pretrain_throughput.lir`, three runs each, back-to-back in
-the same session on the same host.
+the former METRON-v4 pretrain barometer (source removed during the v3-only
+cleanup), three runs each, back-to-back in the same session on the same host.
 
 ---
 

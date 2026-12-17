@@ -335,7 +335,7 @@ pub const features = [_]Feature{
         .category = .declaration,
         .status = .supported,
         .syntax = "import core\nimport math\nimport std::crypto\nimport \"../lib/util.lir\"",
-        .notes = "Resolves to an embedded std module (core, io, os, sys, net, crypto, json, math, str, algo, testing, collections, hash, fmt, time, http), to a sibling/local .lir file, or to a quoted path. Members are unqualified after import. An unknown name that is not a local file stops compilation with LIR-E4004 and a suggestion.",
+        .notes = "Resolves to an embedded std module (core, csv, io, os, sys, net, crypto, json, jsonl, math, str, algo, testing, collections, hash, fmt, time, http, path, url, uuid), to a sibling/local .lir file, or to a quoted path. Members are unqualified after import. An unknown name that is not a local file stops compilation with LIR-E4004 and a suggestion.",
         .example =
         \\import math
         \\

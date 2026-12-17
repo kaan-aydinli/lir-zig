@@ -4,7 +4,7 @@
     {"id":"fp_vector_matrix","title":"Floating point, vector and matrix operations","paired_workloads":["01_matrix_mul","02_nbody","04_mandelbrot","11_kmeans"],"status":"LIR/C/Rust source triplets in ../rust_compare; GCC C validated and timed; includes integer matrix kernel, not FP GEMM coverage"},
     {"id":"memory_bounds_struct","title":"Memory access, bounds/deref, struct and allocation","paired_workloads":[],"related_lir_only":["ai/noema_v3/perf/deref_check_bench.lir","ai/noema_v3/perf/deref_f64_check_bench.lir","ai/noema_v3/perf/probe_*.lir"],"status":"GAP: no equivalent checked-in C and Rust triples"},
     {"id":"calls_modules","title":"Calls, recursion and modularity","paired_workloads":["09_tak","05_collatz"],"status":"LIR/C/Rust source triplets; GCC C validated and timed"},
-    {"id":"parallel","title":"Multithreaded and parallel work","paired_workloads":[],"related_lir_only":["ai/noema_v3/perf/softmax_parallel_probe.lir","ai/bench/bench_pool.py"],"status":"GAP: no equivalent checked-in pthread/std::thread benchmark triple"},
+    {"id":"parallel","title":"Multithreaded and parallel work","paired_workloads":[],"related_lir_only":["ai/noema_v3/perf/softmax_parallel_probe.lir"],"status":"GAP: no equivalent checked-in pthread/std::thread benchmark triple"},
     {"id":"end_to_end","title":"End-to-end real workloads","paired_workloads":[],"related_lir_only":["ai/noema_v3/perf/haib_step_bench.lir","ai/noema_v3_train_cli.lir"],"status":"GAP: no equivalent C/Rust implementations; do not score"}
   ],
   "paired_corpus":"../rust_compare",

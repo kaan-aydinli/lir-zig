@@ -1,5 +1,9 @@
 # HYPER-SIEVE v2 — Phase 1, Step 0 baseline
 
+> Historical compiler/training benchmark. Its pre-v3 model and benchmark source
+> files were removed during the NOEMA-v3-only cleanup; the archived measurements
+> below are not reproducible from the current checkout.
+
 Measured before any change to a production training path. Branch
 `arena/8951dad5-lir-zig`, base `3e18bdf`, HEAD at time of measurement `d10f020`.
 Host: 2 vCPU x86-64 sandbox, 3.9 GB RAM, no swap, ext4 overlay, Zig 0.13.0,
@@ -12,7 +16,7 @@ throughput figure is quoted from a design document.
 
 ## 1. What the training path actually costs today
 
-Barometer `ai/bench/metron_v4_pretrain_throughput.lir`, 3 runs, minimum taken:
+Historical METRON-v4 pretrain barometer (source removed during the v3-only cleanup), 3 runs, minimum taken:
 
 | quantity | run 1 | run 2 | run 3 | reported |
 |---|---:|---:|---:|---:|
@@ -51,7 +55,7 @@ existing probe:
 |---|---:|---:|
 | `corpus_locked/train_soa` | 646 | 132 / 147 / 167 µs |
 
-Median over 400 runs (`ai/perf/nslab_load_bench.lir`, after this phase's
+Median over 400 runs (`ai/noema_v3/perf/nslab_load_bench.lir`, after this phase's
 container existed), same shards:
 
 | shard | tokens | `nv3_soa_load` | `nslab_load` (hot+cold) | `nslab_load_hot` | hot vs SoA |

@@ -2331,8 +2331,16 @@ pub const http_src =
     \\}
 ;
 
+// These modules live as ordinary LIR files for readable source while being
+// embedded in the compiler binary at build time.
+pub const csv_src = @embedFile("stdlib/csv.lir");
+pub const path_src = @embedFile("stdlib/path.lir");
+pub const url_src = @embedFile("stdlib/url.lir");
+pub const uuid_src = @embedFile("stdlib/uuid.lir");
+
 pub const modules = [_]StdModule{
     .{ .name = "core", .source = core_src },
+    .{ .name = "csv", .source = csv_src },
     .{ .name = "io", .source = io_src },
     .{ .name = "os", .source = os_src },
     .{ .name = "sys", .source = sys_src },
@@ -2349,12 +2357,15 @@ pub const modules = [_]StdModule{
     .{ .name = "fmt", .source = fmt_src },
     .{ .name = "time", .source = time_src },
     .{ .name = "http", .source = http_src },
+    .{ .name = "path", .source = path_src },
+    .{ .name = "url", .source = url_src },
+    .{ .name = "uuid", .source = uuid_src },
 };
 
 /// Every module name the embedded standard library provides, for diagnostics.
 pub fn moduleNames() []const []const u8 {
     const names = struct {
-        const list = [_][]const u8{ "core", "io", "os", "sys", "net", "crypto", "json", "math", "testing", "str", "algo", "collections", "hash", "fmt", "time", "http" };
+        const list = [_][]const u8{ "core", "csv", "io", "os", "sys", "net", "crypto", "json", "jsonl", "math", "testing", "str", "algo", "collections", "hash", "fmt", "time", "http", "path", "url", "uuid" };
     };
     return &names.list;
 }

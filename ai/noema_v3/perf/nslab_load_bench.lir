@@ -1,0 +1,94 @@
+// Measure the two loaders on identical shard directories.
+//
+// Reports, per shard:
+//   soa_us   — median wall time of `nv3_soa_load` over REPS runs
+//   slab_us  — median wall time of `nslab_load` (hot + cold sidecar)
+//   hot_us   — median wall time of `nslab_load_hot` (cold sidecar never opened)
+//   bytes    — token count, so the per-token cost is comparable across shards
+//
+// Timing uses @time_ns(), the same monotonic source the repo's
+// existing throughput benchmark uses. Medians, not means: a single scheduler
+// hiccup must not move the number that gets reported.
+import "../../src/noema_v3/noema_v3_nslab.lir"
+
+const REPS: i64 = 400
+
+fn now_ns() -> i64 {
+    return @time_ns() as i64
+}
+
+fn sort_i64(a: *i64, n: i64) {
+    var i: i64 = 1
+    while i < n {
+        let v = a[i]
+        var j: i64 = i - 1
+        while j >= 0 {
+            if a[j] > v { a[j + 1] = a[j] j = j - 1 } else { j = -1 }
+        }
+        a[j + 1] = v
+        i = i + 1
+    }
+}
+
+fn bench_one(dir: string) -> i64 {
+    let sh0 = nv3_soa_load(dir, 67108864)
+    if sh0.ok != 1 {
+        print("  SKIP ") print(dir) println("")
+        return 1
+    }
+    let n = sh0.num_bytes
+    nv3_soa_free(sh0)
+    // make sure the container exists before timing
+    if nslab_convert(dir, dir + "/shard.nslab", dir + "/shard.ncold") != 1 {
+        print("  CONVERT_FAILED ") print(dir) println("")
+        return 0
+    }
+
+    let t_soa = @malloc(REPS * 8) as *i64
+    let t_slab = @malloc(REPS * 8) as *i64
+    let t_hot = @malloc(REPS * 8) as *i64
+    var r: i64 = 0
+    while r < REPS {
+        let a = now_ns()
+        let s1 = nv3_soa_load(dir, 67108864)
+        let b = now_ns()
+        nv3_soa_free(s1)
+        t_soa[r] = b - a
+
+        let c = now_ns()
+        let v1 = nslab_load(dir, 67108864)
+        let d = now_ns()
+        nslab_view_free(v1)
+        t_slab[r] = d - c
+
+        let e = now_ns()
+        let v2 = nslab_load_hot(dir, 67108864)
+        let f = now_ns()
+        nslab_view_free(v2)
+        t_hot[r] = f - e
+        r = r + 1
+    }
+    sort_i64(t_soa, REPS)
+    sort_i64(t_slab, REPS)
+    sort_i64(t_hot, REPS)
+    print("  SHARD ") print(dir) print(" n=") printInt(n) println("")
+    print("    soa_ns=") printInt(t_soa[REPS / 2])
+    print(" slab_ns=") printInt(t_slab[REPS / 2])
+    print(" hot_ns=") printInt(t_hot[REPS / 2]) println("")
+    @free(t_soa as *u8)
+    @free(t_slab as *u8)
+    @free(t_hot as *u8)
+    let _u1 = @unlink(dir + "/shard.nslab")
+    let _u2 = @unlink(dir + "/shard.ncold")
+    return 1
+}
+
+fn main() -> i64 {
+    print("NSLAB_BENCH REPS=") printInt(REPS) println("")
+    let _a = bench_one("ai/noema_v3/corpus_locked/train_soa")
+    let _b = bench_one("ai/noema_v3/corpus_locked/dev_soa")
+    let _c = bench_one("ai/noema_v3/corpus_v3_multishard/train_shard_0")
+    let _d = bench_one("ai/noema_v3/fixtures/soa_shard_edge")
+    print("NSLAB_BENCH_DONE") println("")
+    return 0
+}

@@ -304,12 +304,16 @@ fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
         _ = localConstantFoldAndLVN(f);
         _ = simplifyCFG(f);
         _ = mem2reg(f);
+        _ = sparseConditionalConstantPropagation(f);
+        _ = simplifyCFG(f);
         _ = simplifyTrivialPhis(f);
         _ = threadCondBoolDiamondFixpoint(f);
         _ = foldPow2ModZeroTest(f);
         _ = correlatedPow2DivToShift(f);
         _ = ifConversion(f);
         _ = localConstantFoldAndLVN(f);
+        _ = sparseConditionalConstantPropagation(f);
+        _ = simplifyCFG(f);
         _ = globalCopyPropagate(f);
         _ = simplifyCFG(f);
         _ = destructSSA(f);
@@ -352,6 +356,7 @@ fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
                 if (localStoreToLoadForward(f)) changed = true;
             }
             if (simplifyTrivialPhis(f)) changed = true;
+            if (sparseConditionalConstantPropagation(f)) changed = true;
             // Read branch conditions as facts before the diamond they guard can
             // be if-converted away: threading the short-circuit boolean removes
             // the flag, and the remainder/division correlation needs the
@@ -372,6 +377,7 @@ fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
             if (correlatedPow2DivToShift(f)) changed = true;
             if (ifConversion(f)) changed = true;
             if (localConstantFoldAndLVN(f)) changed = true;
+            if (sparseConditionalConstantPropagation(f)) changed = true;
         if (globalValueNumbering(f)) changed = true;
         // Numbering merges duplicate bounds checks into one shared boolean, which
         // leaves a second branch reading a vreg defined in another block and
@@ -3638,6 +3644,248 @@ fn foldBinaryConsts(op: IROp, a: i64, bv: i64) ?i64 {
         .ucmp_ge => if (ua >= ub) @as(i64, 1) else 0,
         else => null,
     };
+}
+
+// Sparse conditional constant propagation across SSA values and executable CFG edges.
+// The three-point lattice is monotone: unknown -> constant -> overdefined.
+// Only non-trapping integer folds are materialized; a division/remainder/shift
+// whose constant operands would trap stays as an overdefined runtime operation.
+const SccpKind = enum(u8) { unknown, constant, overdefined };
+const SccpValue = struct {
+    kind: SccpKind = .unknown,
+    constant: i64 = 0,
+};
+const SCCP_EDGE_WORDS = (MAX_BLOCKS_PER_FN + 63) / 64;
+
+fn sccpRead(values: *const [MAX_TRACKED_VREGS]SccpValue, v: u16) SccpValue {
+    if (v == 0 or v >= MAX_TRACKED_VREGS) return .{ .kind = .overdefined };
+    return values[v];
+}
+
+fn sccpJoin(a: SccpValue, b: SccpValue) SccpValue {
+    if (a.kind == .unknown) return b;
+    if (b.kind == .unknown) return a;
+    if (a.kind == .overdefined or b.kind == .overdefined) return .{ .kind = .overdefined };
+    if (a.constant == b.constant) return a;
+    return .{ .kind = .overdefined };
+}
+
+fn sccpSame(a: SccpValue, b: SccpValue) bool {
+    return a.kind == b.kind and (a.kind != .constant or a.constant == b.constant);
+}
+
+fn sccpUpdate(values: *[MAX_TRACKED_VREGS]SccpValue, v: u16, candidate: SccpValue) bool {
+    if (v == 0 or v >= MAX_TRACKED_VREGS) return false;
+    const next = sccpJoin(values[v], candidate);
+    if (sccpSame(values[v], next)) return false;
+    values[v] = next;
+    return true;
+}
+
+fn sccpEdgeIsExecutable(edges: *const [MAX_BLOCKS_PER_FN][SCCP_EDGE_WORDS]u64, from: u16, to: u16) bool {
+    const word: usize = @as(usize, from) / 64;
+    const bit: u6 = @intCast(@as(usize, from) % 64);
+    return (edges[to][word] & (@as(u64, 1) << bit)) != 0;
+}
+
+fn sccpMarkEdge(
+    f: *const IRFn,
+    edges: *[MAX_BLOCKS_PER_FN][SCCP_EDGE_WORDS]u64,
+    executable: *[MAX_BLOCKS_PER_FN]bool,
+    from: u16,
+    to: u16,
+) bool {
+    if (from >= f.block_count or to >= f.block_count) return false;
+    const word: usize = @as(usize, from) / 64;
+    const bit: u6 = @intCast(@as(usize, from) % 64);
+    const mask = @as(u64, 1) << bit;
+    var changed = false;
+    if ((edges[to][word] & mask) == 0) {
+        edges[to][word] |= mask;
+        changed = true;
+    }
+    if (!executable[to]) {
+        executable[to] = true;
+        changed = true;
+    }
+    return changed;
+}
+
+fn sccpBinaryOp(op: IROp) bool {
+    return switch (op) {
+        .add, .sub, .mul, .div, .udiv, .@"mod", .umod,
+        .shl, .shr, .ushr, .bit_and, .bit_or, .bit_xor,
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
+        .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge => true,
+        else => false,
+    };
+}
+
+fn sccpTransfer(
+    inst: *const IRInst,
+    block: u16,
+    values: *const [MAX_TRACKED_VREGS]SccpValue,
+    edges: *const [MAX_BLOCKS_PER_FN][SCCP_EDGE_WORDS]u64,
+) SccpValue {
+    switch (inst.op) {
+        .const_int => return .{ .kind = .constant, .constant = inst.imm },
+        .copy => return sccpRead(values, inst.src1),
+        .phi => {
+            var result = SccpValue{};
+            const count = @min(@as(usize, inst.arg_count), inst.args.len);
+            for (0..count) |i| {
+                const pred = inst.phi_blocks[i];
+                if (pred >= MAX_BLOCKS_PER_FN or !sccpEdgeIsExecutable(edges, pred, block)) continue;
+                result = sccpJoin(result, sccpRead(values, inst.args[i]));
+            }
+            return result;
+        },
+        .select => {
+            const cond = sccpRead(values, inst.src1);
+            const true_v = sccpRead(values, inst.src2);
+            const false_v = sccpRead(values, if (inst.arg_count > 0) inst.args[0] else 0);
+            if (cond.kind == .constant) return if (cond.constant != 0) true_v else false_v;
+            return sccpJoin(true_v, false_v);
+        },
+        .neg, .bit_not, .logic_not, .sext8, .sext16, .sext32, .zext8, .zext16, .zext32 => {
+            const src = sccpRead(values, inst.src1);
+            return switch (src.kind) {
+                .unknown => .{},
+                .overdefined => .{ .kind = .overdefined },
+                .constant => .{ .kind = .constant, .constant = foldUnaryConst(inst.op, src.constant) },
+            };
+        },
+        else => {},
+    }
+    if (sccpBinaryOp(inst.op)) {
+        const lhs = sccpRead(values, inst.src1);
+        const rhs = sccpRead(values, inst.src2);
+        if (lhs.kind == .overdefined or rhs.kind == .overdefined) return .{ .kind = .overdefined };
+        if (lhs.kind == .constant and rhs.kind == .constant) {
+            if (foldBinaryConsts(inst.op, lhs.constant, rhs.constant)) |result| {
+                return .{ .kind = .constant, .constant = result };
+            }
+            // A zero divisor, signed MIN/-1, or invalid shift count may trap.
+            // Keep the original instruction so its observable trap is retained.
+            return .{ .kind = .overdefined };
+        }
+        return .{};
+    }
+    // Calls, loads, pointer/memory operations, floating-point operations, and
+    // other runtime producers are deliberately not interpreted by SCCP.
+    return .{ .kind = .overdefined };
+}
+
+/// Fold values and branches only on paths the current analysis proves reachable.
+/// This pass requires unique SSA definitions; non-SSA functions are left intact.
+fn sparseConditionalConstantPropagation(f: *IRFn) bool {
+    if (f.block_count == 0 or f.block_count > MAX_BLOCKS_PER_FN or f.vreg_count == 0 or f.vreg_count >= MAX_TRACKED_VREGS) return false;
+
+    var has_control = false;
+    for (f.blocks[0..f.block_count]) |*block| {
+        for (block.insts[0..block.inst_count]) |inst| {
+            if (inst.op == .phi or inst.op == .select or inst.op == .cond_jump) {
+                has_control = true;
+                break;
+            }
+        }
+        if (has_control) break;
+    }
+    if (!has_control) return false;
+
+    var def_count: [MAX_TRACKED_VREGS]u16 = undefined;
+    isSingleDefVregTable(f, &def_count);
+    for (def_count[1..f.vreg_count]) |count| {
+        if (count > 1) return false;
+    }
+
+    var values: [MAX_TRACKED_VREGS]SccpValue = undefined;
+    @memset(&values, .{});
+    var executable: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var edges: [MAX_BLOCKS_PER_FN][SCCP_EDGE_WORDS]u64 = undefined;
+    for (&edges) |*row| @memset(row, 0);
+    executable[0] = true;
+
+    // Every lattice value can rise at most twice and every CFG edge becomes
+    // executable once. The generous bounded iteration cap is proportional to
+    // the function's block limit; on exhaustion we decline to rewrite anything.
+    const round_limit: usize = @as(usize, f.block_count) * 4 + 8;
+    var stable = false;
+    var round: usize = 0;
+    while (round < round_limit) : (round += 1) {
+        var changed = false;
+        for (0..f.block_count) |bi| {
+            if (!executable[bi]) continue;
+            const block = &f.blocks[bi];
+            for (block.insts[0..block.inst_count]) |*inst| {
+                if (inst.dest == 0 or inst.dest >= MAX_TRACKED_VREGS) continue;
+                const candidate = sccpTransfer(inst, @intCast(bi), &values, &edges);
+                if (sccpUpdate(&values, inst.dest, candidate)) changed = true;
+            }
+            if (block.inst_count == 0) continue;
+            const term = block.insts[block.inst_count - 1];
+            if (term.op == .jump) {
+                if (sccpMarkEdge(f, &edges, &executable, @intCast(bi), term.target_block)) changed = true;
+            } else if (term.op == .cond_jump) {
+                const cond = sccpRead(&values, term.src1);
+                if (cond.kind == .constant) {
+                    const target = if (cond.constant != 0) term.target_block else term.alt_block;
+                    if (sccpMarkEdge(f, &edges, &executable, @intCast(bi), target)) changed = true;
+                } else if (cond.kind == .overdefined) {
+                    if (sccpMarkEdge(f, &edges, &executable, @intCast(bi), term.target_block)) changed = true;
+                    if (sccpMarkEdge(f, &edges, &executable, @intCast(bi), term.alt_block)) changed = true;
+                }
+            }
+        }
+
+        if (!changed) {
+            // Valid IR normally has no unresolved values in reachable blocks.
+            // Treat any remaining unknown producer/condition conservatively as
+            // runtime-varying, then solve once more before deciding reachability.
+            for (0..f.block_count) |bi| {
+                if (!executable[bi]) continue;
+                const block = &f.blocks[bi];
+                for (block.insts[0..block.inst_count]) |inst| {
+                    if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS and values[inst.dest].kind == .unknown) {
+                        if (sccpUpdate(&values, inst.dest, .{ .kind = .overdefined })) changed = true;
+                    }
+                }
+                if (block.inst_count > 0) {
+                    const term = block.insts[block.inst_count - 1];
+                    if (term.op == .cond_jump and sccpRead(&values, term.src1).kind == .unknown) {
+                        if (sccpUpdate(&values, term.src1, .{ .kind = .overdefined })) changed = true;
+                    }
+                }
+            }
+            if (changed) continue;
+            stable = true;
+            break;
+        }
+    }
+    if (!stable) return false;
+
+    var changed = false;
+    for (0..f.block_count) |bi| {
+        if (!executable[bi]) continue;
+        const block = &f.blocks[bi];
+        for (block.insts[0..block.inst_count]) |*inst| {
+            if (inst.dest == 0 or inst.dest >= MAX_TRACKED_VREGS) continue;
+            const value = values[inst.dest];
+            if (value.kind != .constant) continue;
+            if (inst.op == .const_int and inst.imm == value.constant) continue;
+            inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = value.constant };
+            changed = true;
+        }
+        if (block.inst_count == 0) continue;
+        const term = &block.insts[block.inst_count - 1];
+        if (term.op != .cond_jump) continue;
+        const cond = sccpRead(&values, term.src1);
+        if (cond.kind != .constant) continue;
+        const target = if (cond.constant != 0) term.target_block else term.alt_block;
+        term.* = .{ .op = .jump, .target_block = target };
+        changed = true;
+    }
+    return changed;
 }
 
 fn ensureBlockConst(
@@ -8905,7 +9153,10 @@ fn bhTryLoop(
                 else => unreachable,
             };
             base = addr_base;
-            if (!bhAnalyzeOffset(&ctx, addr_off, 0, &off)) continue;
+            // The direct affine proof is authoritative for the byte offset;
+            // don't leave `got` tied to the flattened-form attempt above.
+            got = bhAnalyzeOffset(&ctx, addr_off, 0, &off);
+            if (!got) continue;
         } else {
             base = addr; // the access address is the invariant pointer itself
             got = bhInvariant(&ctx, base);

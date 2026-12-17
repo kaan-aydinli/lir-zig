@@ -33,17 +33,15 @@ pub export fn lir_gemm_f64(
 /// The tile is 4 x 4: 4 accumulators (ymm0..ymm3), 1 B vector (ymm4) and 4
 /// broadcast A scalars (ymm5..ymm8), 9 of 16 YMM registers live and no spill
 /// slot. It is deliberately narrow in the inner dimension and wide in rows,
-/// which is the opposite of the 4 x 16 shape this repo's design note predicted
-/// from a C model: measured through the native path, the wider tiles thrice
-/// failed to reach even 10 GFLOP/s on this host (see the table in
-/// ai/noema_v3/reports/phase2_step3_gemm.md), while 4 x 4 reaches 23.9 GFLOP/s
-/// NN on the same 2048x256x256 shape. Fewer live accumulators means the
+/// which is narrower than the 4 x 16 shape considered in an earlier design
+/// note. Native measurements on this host found that wider tiles failed to
+/// reach 10 GFLOP/s, while 4 x 4 reached 23.9 GFLOP/s NN on the same
+/// 2048x256x256 shape (see the archived kernel report). Fewer live accumulators means the
 /// compiler keeps the whole inner loop in registers.
 ///
-/// Both dimensions are compile-time constants. Every METRON-v4 shape is a
-/// multiple of 4 (M in {2048, 272, 256, 128}, N in {272, 256, 128, 32}), so
-/// the tail loops below never execute for the decoder; they exist because
-/// @gemm_f64 is a general API and 131x67x53 has to work. They are separate
+/// The benchmark's common dimensions are multiples of 4, so its tail loops do
+/// not execute; they remain because @gemm_f64 is a general API and 131x67x53
+/// also has to work. They are separate
 /// loops rather than an `if` inside the vector body so the full-tile path
 /// stays a straight line of FMAs with no branch.
 ///

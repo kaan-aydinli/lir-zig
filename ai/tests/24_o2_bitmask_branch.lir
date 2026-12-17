@@ -1,0 +1,16 @@
+// backends: native
+// Regresses an O2 allocator/emitter mismatch when the masked value is used
+// by the zero-test and again in the nonzero branch.
+fn main() -> i64 {
+    let p = @malloc(8) as *u64
+    p[0] = 0x3ff0000000000000
+    let bits = p[0]
+    let exponent = (bits >> 52) & 2047
+    if exponent == 0 {
+        printInt(-1022)
+    } else {
+        printInt(exponent - 1023)
+    }
+    @free(p as *u8)
+    return 0
+}

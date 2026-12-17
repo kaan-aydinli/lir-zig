@@ -1,0 +1,193 @@
+// RFC 9562 UUID utilities: validation, canonicalization, byte conversion, comparison, and v4 generation.
+// UUID strings are ASCII; v4 randomness comes from the compiler CSPRNG intrinsic.
+
+fn uuid_hex_value(ch: i64) -> i64 {
+    if ch >= 48 and ch <= 57 { return ch - 48 }
+    if ch >= 65 and ch <= 70 { return ch - 55 }
+    if ch >= 97 and ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn uuid_hex_char(value: i64) -> i64 {
+    if value < 10 { return 48 + value }
+    return 87 + value
+}
+
+fn uuid_parse_bytes(input: string, out: *u8) -> bool {
+    if input.len != 32 and input.len != 36 { return false }
+    var src: i64 = 0
+    var dst: i64 = 0
+    while dst < 16 {
+        if input.len == 36 and (src == 8 or src == 13 or src == 18 or src == 23) {
+            if input.ptr[src] != 45 { return false }
+            src += 1
+        }
+        if src + 1 >= input.len { return false }
+        let hi = uuid_hex_value(input.ptr[src])
+        let lo = uuid_hex_value(input.ptr[src + 1])
+        if hi < 0 or lo < 0 { return false }
+        @write_u8(@ptr_add(out, dst), (hi << 4) | lo)
+        src += 2
+        dst += 1
+    }
+    return src == input.len
+}
+
+fn uuid_format_bytes(raw: *u8) -> string {
+    let out = @malloc(36)
+    if out == 0 as *u8 { return "" }
+    var src: i64 = 0
+    var dst: i64 = 0
+    while src < 16 {
+        if src == 4 or src == 6 or src == 8 or src == 10 {
+            @write_u8(@ptr_add(out, dst), 45)
+            dst += 1
+        }
+        let byte = @read_u8(@ptr_add(raw, src)) & 255
+        @write_u8(@ptr_add(out, dst), uuid_hex_char((byte >> 4) & 15))
+        @write_u8(@ptr_add(out, dst + 1), uuid_hex_char(byte & 15))
+        dst += 2
+        src += 1
+    }
+    let result = @string_new(out, dst)
+    @free(out)
+    return result
+}
+
+fn uuid_is_valid(input: string) -> bool {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return false }
+    let valid = uuid_parse_bytes(input, raw)
+    @free(raw)
+    return valid
+}
+
+fn uuid_normalize(input: string) -> string {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return "" }
+    if !uuid_parse_bytes(input, raw) { @free(raw); return "" }
+    let result = uuid_format_bytes(raw)
+    @free(raw)
+    return result
+}
+
+fn uuid_compact(input: string) -> string {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return "" }
+    if !uuid_parse_bytes(input, raw) { @free(raw); return "" }
+    let out = @malloc(32)
+    if out == 0 as *u8 { @free(raw); return "" }
+    var i: i64 = 0
+    while i < 16 {
+        let byte = @read_u8(@ptr_add(raw, i)) & 255
+        @write_u8(@ptr_add(out, i * 2), uuid_hex_char((byte >> 4) & 15))
+        @write_u8(@ptr_add(out, i * 2 + 1), uuid_hex_char(byte & 15))
+        i += 1
+    }
+    let result = @string_new(out, 32)
+    @free(out)
+    @free(raw)
+    return result
+}
+
+fn uuid_to_bytes(input: string) -> string {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return "" }
+    if !uuid_parse_bytes(input, raw) { @free(raw); return "" }
+    let result = @string_new(raw, 16)
+    @free(raw)
+    return result
+}
+
+fn uuid_from_bytes(bytes: string) -> string {
+    if bytes.len != 16 { return "" }
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return "" }
+    @memcpy(raw, bytes.ptr, 16)
+    let result = uuid_format_bytes(raw)
+    @free(raw)
+    return result
+}
+
+fn uuid_version(input: string) -> i64 {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return -1 }
+    if !uuid_parse_bytes(input, raw) { @free(raw); return -1 }
+    let version = (@read_u8(@ptr_add(raw, 6)) & 255) >> 4
+    @free(raw)
+    return version
+}
+
+// 0=NCS, 1=RFC variant, 2=Microsoft, 3=future/reserved.
+fn uuid_variant(input: string) -> i64 {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return -1 }
+    if !uuid_parse_bytes(input, raw) { @free(raw); return -1 }
+    let byte = @read_u8(@ptr_add(raw, 8)) & 255
+    @free(raw)
+    if (byte & 128) == 0 { return 0 }
+    if (byte & 192) == 128 { return 1 }
+    if (byte & 224) == 192 { return 2 }
+    return 3
+}
+
+fn uuid_is_nil(input: string) -> bool {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return false }
+    if !uuid_parse_bytes(input, raw) { @free(raw); return false }
+    var i: i64 = 0
+    while i < 16 {
+        if (@read_u8(@ptr_add(raw, i)) & 255) != 0 { @free(raw); return false }
+        i += 1
+    }
+    @free(raw)
+    return true
+}
+
+fn uuid_compare(left: string, right: string) -> i64 {
+    let a = @malloc(16)
+    let b = @malloc(16)
+    if a == 0 as *u8 or b == 0 as *u8 {
+        if a != 0 as *u8 { @free(a) }
+        if b != 0 as *u8 { @free(b) }
+        return 2
+    }
+    if !uuid_parse_bytes(left, a) or !uuid_parse_bytes(right, b) {
+        @free(a)
+        @free(b)
+        return 2
+    }
+    var i: i64 = 0
+    while i < 16 {
+        let av = @read_u8(@ptr_add(a, i)) & 255
+        let bv = @read_u8(@ptr_add(b, i)) & 255
+        if av < bv { @free(a); @free(b); return -1 }
+        if av > bv { @free(a); @free(b); return 1 }
+        i += 1
+    }
+    @free(a)
+    @free(b)
+    return 0
+}
+
+fn uuid_generate_v4() -> string {
+    let raw = @malloc(16)
+    if raw == 0 as *u8 { return "" }
+    let first = @random_u64()
+    let second = @random_u64()
+    var i: i64 = 0
+    while i < 8 {
+        @write_u8(@ptr_add(raw, i), (first >> (i * 8)) & 255)
+        @write_u8(@ptr_add(raw, i + 8), (second >> (i * 8)) & 255)
+        i += 1
+    }
+    @write_u8(@ptr_add(raw, 6), ((@read_u8(@ptr_add(raw, 6)) & 15) | 64))
+    @write_u8(@ptr_add(raw, 8), ((@read_u8(@ptr_add(raw, 8)) & 63) | 128))
+    let result = uuid_format_bytes(raw)
+    @free(raw)
+    return result
+}
+
+fn uuid_is_version(input: string, expected: i64) -> bool {
+    return uuid_version(input) == expected
+}

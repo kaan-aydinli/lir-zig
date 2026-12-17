@@ -1,9 +1,14 @@
-# Phase 2, Step 3 — `@gemm_f64`, the AVX2+FMA kernel, and a batched METRON-v4 decoder
+# Phase 2, Step 3 — `@gemm_f64`, the AVX2+FMA kernel, and a historical decoder benchmark
+
+> Archived compiler benchmark from before the NOEMA-v3-only cleanup. The
+> METRON-v4 model, its pretrain workload, and the standalone GEMM probe were
+> removed; the recorded compiler measurements are historical, not a claim about
+> the retained NOEMA v3 architecture.
 
 Measured on `arena/8951dad5-lir-zig`, on top of Step 2 (`4739602`).
 All bench figures are the native `-O2` binary of
-`ai/bench/metron_v4_pretrain_throughput.lir` (T = 2048), three runs each,
-back-to-back in the same session on the same host.
+the former METRON-v4 pretrain barometer (T = 2048; source removed during the
+v3-only cleanup), three runs each, back-to-back in the same session on the same host.
 
 ---
 
@@ -52,7 +57,8 @@ before.
 ## 3. The kernel: three false starts, each caught by measurement
 
 The directive specified a 16-accumulator `4x16` tile ported from the C cost
-model in `ai/docs/METRON-V4-GEMM-DESIGN.md` (15.7 GFLOP/s there). That tile does
+model in the former METRON-v4 design note (removed during v3-only cleanup; it
+reported 15.7 GFLOP/s). That tile does
 not fit in the 16 available YMM registers, and the alternatives measured as
 follows on 2048x256x256, NN / TN / NT:
 
@@ -72,7 +78,7 @@ registers; the wider tiles either spill or lose to the dependency chain. The
 C model's 15.7 GFLOP/s was measured on a different unrolling and does not
 transfer. `KC` barely matters (64/128/256 within 2 %); 128 is kept.
 
-Measured through pure LIR (`ai/bench/gemm_f64_bench.lir`, 2048x256x256):
+Measured through the former pure-LIR GEMM probe (source removed during v3-only cleanup, 2048x256x256):
 
 ```
 NN_gflops=20.244775   TN_gflops=13.616083

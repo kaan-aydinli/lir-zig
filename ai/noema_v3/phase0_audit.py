@@ -31,23 +31,20 @@ def load_json(path: str):
 
 
 def main() -> int:
-    # 1) Legacy backend must report legacy output_mode, never v3 weight generation.
-    backend = read("ai/chat_site_backend.lir")
-    check("output_mode=legacy_retrieval_exemplar" in backend, "legacy backend emits legacy_retrieval_exemplar")
-    check("noema_v3_weight_generation" not in backend, "legacy backend does not emit noema_v3_weight_generation")
+    # 1) The deployed backend and HTTP server expose only NOEMA v3 output modes.
+    backend = read("ai/noema_v3_chat_backend.lir")
+    check("NOEMA_V3_OUTPUT_WEIGHT_GENERATION" in backend, "NOEMA v3 backend reports weight generation")
+    check("NOEMA_V3_OUTPUT_WEIGHT_GENERATION_ABSTAIN" in backend, "NOEMA v3 backend reports honest abstention")
 
     server = read("apps/noema-chat/server.mjs")
-    check("values.output_mode" in server, "server reads output_mode from backend")
-    check("legacy_retrieval_exemplar" in server, "server has legacy fallback/output mode")
-    check("output_mode_contract" in server, "health endpoint exposes output_mode_contract")
+    check("output_mode_contract" in server, "health endpoint exposes the v3 output-mode contract")
+    check("LEGACY_" not in server and "legacy:" not in server, "server routes only NOEMA v3 models")
 
-    # 2) Isolation markers present.
-    for path, marker in [
-        ("ai/src/noema_pretrain.lir", "LEGACY / ISOLATED (NOEMA v3 Phase 0)"),
-        ("ai/src/noema_decoder.lir", "LEGACY / ISOLATED (NOEMA v3 Phase 0)"),
-        ("ai/src/noema_v3/noema_v3_contract.lir", "NOEMA_V3_OUTPUT_WEIGHT_GENERATION"),
-    ]:
-        check(marker in read(path), f"isolation/contract marker present: {path}")
+    # 2) The shared contract defines the v3 output modes and schema.
+    contract = read("ai/src/noema_v3/noema_v3_contract.lir")
+    for marker in ["NOEMA_V3_SCHEMA_VERSION", "NOEMA_V3_OUTPUT_WEIGHT_GENERATION",
+                   "NOEMA_V3_OUTPUT_WEIGHT_GENERATION_ABSTAIN"]:
+        check(marker in contract, f"v3 contract marker present: {marker}")
 
     # 3) Manifest schema required fields.
     schema = load_json("ai/noema_v3/data/manifest_schema.json")

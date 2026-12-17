@@ -367,6 +367,11 @@ Importable with `import std::<module>` (or `import <module>`):
 - **net** — `htons`, `ipv4`, `tcp_socket`, `tcp_bind_listen`, `tcp_accept`, `tcp_connect`, `sock_send`, `sock_recv`, `sock_close`
 - **crypto** — `random_u64`, `random_bytes`, `secure_zero`, `const_time_eq`, `const_time_str_eq`, `fnv1a_64`
 - **json** — `json_quote`, `json_kv_str`, `json_kv_int`
+- **jsonl** — bounded JSON Lines reader with CRLF handling, line-size limits and explicit status codes
+- **csv** — streaming quoted-field reader, validation/count helpers and a geometrically growing writer
+- **path** — lexical basename/dirname/extension/join and O(n) normalization across slash styles
+- **url** — RFC-style percent/form encoding, URL parts, origin and query helpers
+- **uuid** — canonical/compact UUID validation, byte conversion, comparison and CSPRNG v4 generation
 - **testing** — `assert_true`, `assert_false`, `assert_eq_i64`, `assert_ne_i64`, `assert_eq_str` (plus `#[test]` + `lir test`)
 
 Security builtins: `@random_u64`, `@random_bytes`, `@secure_zero`, `@const_time_eq`, `@checked_add`/`@checked_sub`/`@checked_mul`, `@popcount`/`@clz`/`@ctz`/`@bswap`, `@getenv`, `@sleep_ms`, `@read_u*`/`@write_u*` (null-trapped).
@@ -385,16 +390,23 @@ myproject/
 
 ## Standard Library
 
-The intended standard library includes the following areas; implementation completeness must be verified against the current source and tests:
+LIR currently embeds 21 importable standard-library modules directly in the compiler. The extended modules add streaming CSV parsing/writing, optimized lexical path normalization, URL/component and query utilities, and UUID validation/conversion/v4 generation:
 
-- **core** — Primitives, Option, Result, panic
-- **collections** — Vec, HashMap, HashSet, Stack, Queue
-- **io** — File I/O, string builder, path manipulation
-- **net** — TCP sockets, HTTP client/server
-- **json** — JSON parser and serializer
-- **testing** — Test framework, assertions, benchmarks
-- **crypto** — Hashing, encryption, random numbers
-- **async** — Async/await runtime, channels, tasks
+```lir
+import path
+import url
+import csv
+import uuid
+
+fn main() -> i64 {
+    println(path_normalize("assets/../data.csv"))
+    println(url_percent_encode("LIR standard library"))
+    println(uuid_generate_v4())
+    return 0
+}
+```
+
+`import <module>` makes its members available without a namespace. See the [complete module and function index](docs/STDLIB.md). Compiler intrinsics are a separate catalogue: `lir builtins --json`.
 
 ## Performance Benchmarks: LIR vs Zig 0.13.0
 

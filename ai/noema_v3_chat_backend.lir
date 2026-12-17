@@ -1,5 +1,4 @@
 // NOEMA v3 Production Pure-LIR Chat Backend (`ai/noema_v3_chat_backend.lir`)
-// Strictly isolated from legacy `chat_site_backend.lir`.
 // Protocol:
 //   stdin : "<v3_selector>\n<raw UTF-8 prompt>"
 //           selectors: "noema_v3" | "noema_v3_scaled" | "noema_v3_user" | "noema_v3_user:<safe_stem>"

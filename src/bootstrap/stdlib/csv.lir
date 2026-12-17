@@ -1,0 +1,316 @@
+// Streaming RFC-4180-style CSV reader and bounded-growth writer.
+// Reader returns source views unless doubled quotes need decoding; embedded CR/LF are preserved.
+const CSV_EOF: i64 = 0
+const CSV_FIELD: i64 = 1
+const CSV_ROW_END: i64 = 2
+const CSV_INVALID: i64 = -1
+const CSV_NO_MEMORY: i64 = -2
+
+struct CsvReader {
+    source: string
+    pos: i64
+    delimiter: i64
+    status: i64
+    rows: i64
+    pending_empty: bool
+
+    fn init(source: string, delimiter: i64) -> CsvReader {
+        let good_delimiter = delimiter > 0 and delimiter < 128 and delimiter != 34 and delimiter != 10 and delimiter != 13
+        return CsvReader { source: source, pos: 0, delimiter: delimiter, status: if good_delimiter { CSV_FIELD } else { CSV_INVALID }, rows: 0, pending_empty: false }
+    }
+
+    fn next(self: *CsvReader) -> string {
+        if self.status == CSV_INVALID or self.status == CSV_NO_MEMORY { return "" }
+        let n = self.source.len
+        if self.pos >= n {
+            if self.pending_empty {
+                self.pending_empty = false
+                self.status = CSV_ROW_END
+                self.rows += 1
+                return ""
+            }
+            self.status = CSV_EOF
+            return ""
+        }
+        let field_start = self.pos
+        if self.source.ptr[self.pos] != 34 {
+            while self.pos < n {
+                let ch = self.source.ptr[self.pos] & 255
+                if ch == self.delimiter as u8 or ch == 10 or ch == 13 { break }
+                if ch == 34 { self.status = CSV_INVALID; return "" }
+                self.pos += 1
+            }
+            let field_len = self.pos - field_start
+            if self.pos < n and self.source.ptr[self.pos] == self.delimiter as u8 {
+                self.pos += 1
+                self.pending_empty = true
+                self.status = CSV_FIELD
+            } else if self.pos < n and self.source.ptr[self.pos] == 10 {
+                self.pos += 1
+                self.pending_empty = false
+                self.rows += 1
+                self.status = CSV_ROW_END
+            } else if self.pos < n and self.source.ptr[self.pos] == 13 {
+                if self.pos + 1 >= n or self.source.ptr[self.pos + 1] != 10 {
+                    self.status = CSV_INVALID
+                    return ""
+                }
+                self.pos += 2
+                self.pending_empty = false
+                self.rows += 1
+                self.status = CSV_ROW_END
+            } else {
+                self.pending_empty = false
+                self.rows += 1
+                self.status = CSV_ROW_END
+            }
+            if field_len == 0 { return "" }
+            return string { ptr: &self.source.ptr[field_start], len: field_len }
+        }
+
+        // Quoted fields without escapes are returned as zero-copy source views.
+        let content_start = self.pos + 1
+        self.pos += 1
+        var content_len: i64 = 0
+        var close_at: i64 = 0
+        var has_escaped_quote = false
+        var closed = false
+        while self.pos < n {
+            let ch = self.source.ptr[self.pos] & 255
+            if ch == 34 {
+                if self.pos + 1 < n and self.source.ptr[self.pos + 1] == 34 {
+                    has_escaped_quote = true
+                    content_len += 1
+                    self.pos += 2
+                } else {
+                    close_at = self.pos
+                    self.pos += 1
+                    closed = true
+                    break
+                }
+            } else {
+                content_len += 1
+                self.pos += 1
+            }
+        }
+        if !closed {
+            self.status = CSV_INVALID
+            return ""
+        }
+        if self.pos < n {
+            let after = self.source.ptr[self.pos]
+            if after == self.delimiter as u8 {
+                self.pos += 1
+                self.pending_empty = true
+                self.status = CSV_FIELD
+            } else if after == 10 {
+                self.pos += 1
+                self.pending_empty = false
+                self.rows += 1
+                self.status = CSV_ROW_END
+            } else if after == 13 and self.pos + 1 < n and self.source.ptr[self.pos + 1] == 10 {
+                self.pos += 2
+                self.pending_empty = false
+                self.rows += 1
+                self.status = CSV_ROW_END
+            } else {
+                self.status = CSV_INVALID
+                return ""
+            }
+        } else {
+            self.pending_empty = false
+            self.rows += 1
+            self.status = CSV_ROW_END
+        }
+        if !has_escaped_quote {
+            if content_len == 0 { return "" }
+            return string { ptr: &self.source.ptr[content_start], len: content_len }
+        }
+        let buf = @malloc(content_len + 1)
+        if buf == 0 as *u8 { self.status = CSV_NO_MEMORY; return "" }
+        var src = content_start
+        var used: i64 = 0
+        while src < close_at {
+            if self.source.ptr[src] == 34 and src + 1 < close_at and self.source.ptr[src + 1] == 34 {
+                @write_u8(@ptr_add(buf, used), 34)
+                src += 2
+            } else {
+                @write_u8(@ptr_add(buf, used), self.source.ptr[src])
+                src += 1
+            }
+            used += 1
+        }
+        let result = @string_new(buf, used)
+        @free(buf)
+        return result
+    }
+
+    fn skip_row(self: *CsvReader) -> bool {
+        while self.status != CSV_EOF and self.status != CSV_INVALID and self.status != CSV_NO_MEMORY {
+            self.next()
+            if self.status == CSV_ROW_END { return true }
+        }
+        return false
+    }
+}
+
+fn csv_valid_delimiter(delimiter: i64) -> bool {
+    return delimiter > 0 and delimiter < 128 and delimiter != 34 and delimiter != 10 and delimiter != 13
+}
+
+fn csv_validate(source: string, delimiter: i64) -> bool {
+    if !csv_valid_delimiter(delimiter) { return false }
+    var reader = CsvReader.init(source, delimiter)
+    while reader.status != CSV_EOF {
+        reader.next()
+        if reader.status == CSV_INVALID or reader.status == CSV_NO_MEMORY { return false }
+    }
+    return true
+}
+
+fn csv_count_rows(source: string, delimiter: i64) -> i64 {
+    if !csv_valid_delimiter(delimiter) { return -1 }
+    var reader = CsvReader.init(source, delimiter)
+    while reader.status != CSV_EOF {
+        reader.next()
+        if reader.status == CSV_INVALID or reader.status == CSV_NO_MEMORY { return -1 }
+    }
+    return reader.rows
+}
+
+fn csv_count_fields(source: string, delimiter: i64, row_index: i64) -> i64 {
+    if row_index < 0 or !csv_valid_delimiter(delimiter) { return -1 }
+    var reader = CsvReader.init(source, delimiter)
+    var row: i64 = 0
+    var fields: i64 = 0
+    while reader.status != CSV_EOF {
+        reader.next()
+        if reader.status == CSV_INVALID or reader.status == CSV_NO_MEMORY { return -1 }
+        if reader.status != CSV_EOF {
+            fields += 1
+            if reader.status == CSV_ROW_END {
+                if row == row_index { return fields }
+                row += 1
+                fields = 0
+            }
+        }
+    }
+    return 0
+}
+
+struct CsvWriter {
+    buffer: *u8
+    len: i64
+    capacity: i64
+    delimiter: i64
+    fields: i64
+    status: i64
+
+    fn init(delimiter: i64, initial_capacity: i64) -> CsvWriter {
+        if !csv_valid_delimiter(delimiter) {
+            return CsvWriter { buffer: 0 as *u8, len: 0, capacity: 0, delimiter: delimiter, fields: 0, status: CSV_INVALID }
+        }
+        let cap = if initial_capacity < 16 { 16 } else { initial_capacity }
+        let buf = @malloc(cap)
+        if buf == 0 as *u8 {
+            return CsvWriter { buffer: 0 as *u8, len: 0, capacity: 0, delimiter: delimiter, fields: 0, status: CSV_NO_MEMORY }
+        }
+        return CsvWriter { buffer: buf, len: 0, capacity: cap, delimiter: delimiter, fields: 0, status: CSV_FIELD }
+    }
+
+    fn push_field(self: *CsvWriter, value: string) -> bool {
+        if self.status == CSV_INVALID or self.status == CSV_NO_MEMORY or self.buffer == 0 as *u8 { return false }
+        let n = value.len
+        var needs_quote = false
+        var extra_quotes: i64 = 0
+        var i: i64 = 0
+        while i < n {
+            let ch = value.ptr[i]
+            if ch == self.delimiter as u8 or ch == 34 or ch == 10 or ch == 13 { needs_quote = true }
+            if ch == 34 { extra_quotes += 1 }
+            i += 1
+        }
+        let separator = if self.fields > 0 { 1 } else { 0 }
+        let quote_bytes = if needs_quote { 2 + extra_quotes } else { 0 }
+        let needed = separator + n + quote_bytes
+        if !csv_writer_reserve(self, needed) { return false }
+        if separator > 0 {
+            @write_u8(@ptr_add(self.buffer, self.len), self.delimiter)
+            self.len += 1
+        }
+        if needs_quote {
+            @write_u8(@ptr_add(self.buffer, self.len), 34)
+            self.len += 1
+        }
+        i = 0
+        while i < n {
+            let ch = value.ptr[i] & 255
+            @write_u8(@ptr_add(self.buffer, self.len), ch)
+            self.len += 1
+            if needs_quote and ch == 34 {
+                @write_u8(@ptr_add(self.buffer, self.len), 34)
+                self.len += 1
+            }
+            i += 1
+        }
+        if needs_quote {
+            @write_u8(@ptr_add(self.buffer, self.len), 34)
+            self.len += 1
+        }
+        self.fields += 1
+        return true
+    }
+
+    fn end_row(self: *CsvWriter) -> bool {
+        if self.status == CSV_INVALID or self.status == CSV_NO_MEMORY or self.buffer == 0 as *u8 { return false }
+        if !csv_writer_reserve(self, 1) { return false }
+        @write_u8(@ptr_add(self.buffer, self.len), 10)
+        self.len += 1
+        self.fields = 0
+        return true
+    }
+
+    fn finish(self: *CsvWriter) -> string {
+        if self.status == CSV_INVALID or self.status == CSV_NO_MEMORY or self.buffer == 0 as *u8 { return "" }
+        if self.len == 0 { return "" }
+        return @string_new(self.buffer, self.len)
+    }
+
+    fn reset(self: *CsvWriter) -> bool {
+        if self.buffer == 0 as *u8 { return false }
+        self.len = 0
+        self.fields = 0
+        self.status = CSV_FIELD
+        return true
+    }
+
+    fn free(self: *CsvWriter) {
+        if self.buffer != 0 as *u8 { @free(self.buffer) }
+        self.buffer = 0 as *u8
+        self.len = 0
+        self.capacity = 0
+        self.status = CSV_INVALID
+    }
+}
+
+fn csv_writer_reserve(self: *CsvWriter, extra: i64) -> bool {
+    if extra <= 0 { return true }
+    let required = self.len + extra
+    if required <= self.capacity { return true }
+    var next = self.capacity
+    if next < 16 { next = 16 }
+    while next < required {
+        if next > 4611686018427387903 { next = required; break }
+        next *= 2
+    }
+    let grown = @malloc(next)
+    if grown == 0 as *u8 {
+        self.status = CSV_NO_MEMORY
+        return false
+    }
+    if self.len > 0 { @memcpy(grown, self.buffer, self.len) }
+    if self.buffer != 0 as *u8 { @free(self.buffer) }
+    self.buffer = grown
+    self.capacity = next
+    return true
+}

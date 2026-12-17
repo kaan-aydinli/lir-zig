@@ -279,7 +279,7 @@ import std::crypto
 import "../lib/util.lir"
 ```
 
-Resolves to an embedded std module (core, io, os, sys, net, crypto, json, math, str, algo, testing, collections, hash, fmt, time, http), to a sibling/local .lir file, or to a quoted path. Members are unqualified after import. An unknown name that is not a local file stops compilation with LIR-E4004 and a suggestion.
+Resolves to an embedded std module (core, csv, io, os, sys, net, crypto, json, jsonl, math, str, algo, testing, collections, hash, fmt, time, http, path, url, uuid), to a sibling/local .lir file, or to a quoted path. Members are unqualified after import. An unknown name that is not a local file stops compilation with LIR-E4004 and a suggestion.
 
 **Avoid:** import MyLib (PascalCase), import lib.rs
 
@@ -1184,7 +1184,7 @@ const V = f(10)
 let w = comptime(2 + 3)
 ```
 
-Compile-time evaluation of pure constant expressions and comptime functions. Loops and recursion are supported with fixed bounds; I/O and runtime values are not.
+Compile-time evaluation of pure constant expressions and comptime functions. Constant-argument calls to explicitly comptime functions in runtime code are evaluated during compilation when the evaluator supports the body; unsupported calls remain runtime calls. Loops and recursion are supported with fixed bounds; I/O and runtime values are not.
 
 ```lir
 comptime fn fib(n: i64) -> i64 {

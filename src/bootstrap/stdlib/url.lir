@@ -1,0 +1,334 @@
+// RFC 3986 component helpers and a byte-oriented URL reference parser.
+// Encoders preserve UTF-8 bytes and percent-escape every non-unreserved byte.
+
+struct UrlParts {
+    scheme: string
+    authority: string
+    path: string
+    query: string
+    fragment: string
+    has_authority: bool
+    valid: bool
+}
+
+fn url_slice(source: string, start: i64, size: i64) -> string {
+    if size <= 0 { return string { ptr: "", len: 0 } }
+    return string { ptr: &source.ptr[start], len: size }
+}
+
+fn url_is_alpha(ch: i64) -> bool {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122)
+}
+
+fn url_is_digit(ch: i64) -> bool {
+    return ch >= 48 and ch <= 57
+}
+
+fn url_is_unreserved(ch: i64) -> bool {
+    return url_is_alpha(ch) or url_is_digit(ch) or ch == 45 or ch == 46 or ch == 95 or ch == 126
+}
+
+fn url_hex_value(ch: i64) -> i64 {
+    if ch >= 48 and ch <= 57 { return ch - 48 }
+    if ch >= 65 and ch <= 70 { return ch - 55 }
+    if ch >= 97 and ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn url_is_percent_encoded(s: string) -> bool {
+    var i: i64 = 0
+    while i < s.len {
+        if s.ptr[i] == 37 {
+            if i + 2 >= s.len or url_hex_value(s.ptr[i + 1]) < 0 or url_hex_value(s.ptr[i + 2]) < 0 { return false }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    return true
+}
+
+fn url_encode_impl(s: string, form_mode: bool, path_mode: bool) -> string {
+    let n = s.len
+    if n == 0 { return "" }
+    let buf = @malloc(n * 3 + 1)
+    if buf == 0 as *u8 { return "" }
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < n {
+        let ch = s.ptr[i] & 255
+        if url_is_unreserved(ch) or (path_mode and ch == 47) {
+            @write_u8(@ptr_add(buf, j), ch)
+            j += 1
+        } else if form_mode and ch == 32 {
+            @write_u8(@ptr_add(buf, j), 43)
+            j += 1
+        } else {
+            @write_u8(@ptr_add(buf, j), 37)
+            let hi = (ch >> 4) & 15
+            let lo = ch & 15
+            @write_u8(@ptr_add(buf, j + 1), if hi < 10 { hi + 48 } else { hi + 55 })
+            @write_u8(@ptr_add(buf, j + 2), if lo < 10 { lo + 48 } else { lo + 55 })
+            j += 3
+        }
+        i += 1
+    }
+    let result = @string_new(buf, j)
+    @free(buf)
+    return result
+}
+
+fn url_decode_impl(s: string, form_mode: bool) -> string {
+    let n = s.len
+    if n == 0 { return "" }
+    var needs_decode = false
+    var scan: i64 = 0
+    while scan < n {
+        if s.ptr[scan] == 37 {
+            if scan + 2 >= n { return "" }
+            if url_hex_value(s.ptr[scan + 1]) < 0 or url_hex_value(s.ptr[scan + 2]) < 0 { return "" }
+            needs_decode = true
+            scan += 3
+        } else {
+            if form_mode and s.ptr[scan] == 43 { needs_decode = true }
+            scan += 1
+        }
+    }
+    if !needs_decode { return s }
+    let buf = @malloc(n + 1)
+    if buf == 0 as *u8 { return "" }
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < n {
+        let ch = s.ptr[i] & 255
+        if ch == 37 {
+            let hi = url_hex_value(s.ptr[i + 1])
+            let lo = url_hex_value(s.ptr[i + 2])
+            @write_u8(@ptr_add(buf, j), (hi << 4) | lo)
+            i += 3
+        } else {
+            @write_u8(@ptr_add(buf, j), if form_mode and ch == 43 { 32 } else { ch })
+            i += 1
+        }
+        j += 1
+    }
+    let result = @string_new(buf, j)
+    @free(buf)
+    return result
+}
+
+fn url_percent_encode(s: string) -> string {
+    return url_encode_impl(s, false, false)
+}
+
+fn url_percent_decode(s: string) -> string {
+    return url_decode_impl(s, false)
+}
+
+fn url_form_encode(s: string) -> string {
+    return url_encode_impl(s, true, false)
+}
+
+fn url_form_decode(s: string) -> string {
+    return url_decode_impl(s, true)
+}
+
+fn url_path_encode(path: string) -> string {
+    return url_encode_impl(path, false, true)
+}
+
+fn url_parse(raw: string) -> UrlParts {
+    let invalid = UrlParts { scheme: "", authority: "", path: "", query: "", fragment: "", has_authority: false, valid: false }
+    let n = raw.len
+    if !url_is_percent_encoded(raw) { return invalid }
+    var end = n
+    var fragment = ""
+    var i: i64 = 0
+    while i < end {
+        if raw.ptr[i] == 35 {
+            fragment = url_slice(raw, i + 1, n - i - 1)
+            end = i
+            break
+        }
+        i += 1
+    }
+    var query = ""
+    i = 0
+    while i < end {
+        if raw.ptr[i] == 63 {
+            query = url_slice(raw, i + 1, end - i - 1)
+            end = i
+            break
+        }
+        i += 1
+    }
+
+    var scheme = ""
+    var pos: i64 = 0
+    var colon: i64 = -1
+    i = 0
+    while i < end {
+        if raw.ptr[i] == 58 { colon = i; break }
+        if raw.ptr[i] == 47 { break }
+        i += 1
+    }
+    if colon >= 0 {
+        if colon == 0 or !url_is_alpha(raw.ptr[0]) { return invalid }
+        i = 1
+        while i < colon {
+            let ch = raw.ptr[i]
+            if !url_is_alpha(ch) and !url_is_digit(ch) and ch != 43 and ch != 45 and ch != 46 { return invalid }
+            i += 1
+        }
+        scheme = url_slice(raw, 0, colon)
+        pos = colon + 1
+    }
+
+    var authority = ""
+    var has_authority = false
+    if pos + 1 < end and raw.ptr[pos] == 47 and raw.ptr[pos + 1] == 47 {
+        has_authority = true
+        let auth_start = pos + 2
+        var auth_end = auth_start
+        while auth_end < end and raw.ptr[auth_end] != 47 { auth_end += 1 }
+        authority = url_slice(raw, auth_start, auth_end - auth_start)
+        pos = auth_end
+    }
+    let path = url_slice(raw, pos, end - pos)
+    return UrlParts { scheme: scheme, authority: authority, path: path, query: query, fragment: fragment, has_authority: has_authority, valid: true }
+}
+
+fn url_is_absolute(raw: string) -> bool {
+    let parts = url_parse(raw)
+    return parts.valid and parts.scheme.len > 0
+}
+
+fn url_build(scheme: string, authority: string, path: string, query: string, fragment: string) -> string {
+    var query_prefix: i64 = 0
+    if query.len > 0 and query.ptr[0] != 63 { query_prefix = 1 }
+    var fragment_prefix: i64 = 0
+    if fragment.len > 0 and fragment.ptr[0] != 35 { fragment_prefix = 1 }
+    let total = scheme.len + (if scheme.len > 0 { 1 } else { 0 }) + authority.len + (if authority.len > 0 { 2 } else { 0 }) + path.len + query_prefix + query.len + fragment_prefix + fragment.len
+    if total == 0 { return "" }
+    let buf = @malloc(total)
+    if buf == 0 as *u8 { return "" }
+    var used: i64 = 0
+    if scheme.len > 0 {
+        @memcpy(@ptr_add(buf, used), scheme.ptr, scheme.len)
+        used += scheme.len
+        @write_u8(@ptr_add(buf, used), 58)
+        used += 1
+    }
+    if authority.len > 0 {
+        @write_u8(@ptr_add(buf, used), 47)
+        @write_u8(@ptr_add(buf, used + 1), 47)
+        used += 2
+        @memcpy(@ptr_add(buf, used), authority.ptr, authority.len)
+        used += authority.len
+    }
+    if path.len > 0 {
+        @memcpy(@ptr_add(buf, used), path.ptr, path.len)
+        used += path.len
+    }
+    if query.len > 0 {
+        if query_prefix > 0 { @write_u8(@ptr_add(buf, used), 63); used += 1 }
+        @memcpy(@ptr_add(buf, used), query.ptr, query.len)
+        used += query.len
+    }
+    if fragment.len > 0 {
+        if fragment_prefix > 0 { @write_u8(@ptr_add(buf, used), 35); used += 1 }
+        @memcpy(@ptr_add(buf, used), fragment.ptr, fragment.len)
+        used += fragment.len
+    }
+    let result = @string_new(buf, used)
+    @free(buf)
+    return result
+}
+fn url_origin(raw: string) -> string {
+    let parts = url_parse(raw)
+    if !parts.valid or parts.scheme.len == 0 or !parts.has_authority { return "" }
+    return url_build(parts.scheme, parts.authority, "", "", "")
+}
+
+fn url_strip_fragment(raw: string) -> string {
+    var i: i64 = 0
+    while i < raw.len {
+        if raw.ptr[i] == 35 { return url_slice(raw, 0, i) }
+        i += 1
+    }
+    return raw
+}
+
+fn url_strip_query(raw: string) -> string {
+    let clean = url_strip_fragment(raw)
+    var i: i64 = 0
+    while i < clean.len {
+        if clean.ptr[i] == 63 { return url_slice(clean, 0, i) }
+        i += 1
+    }
+    return clean
+}
+
+fn url_query_has(query: string, key: string) -> bool {
+    var start: i64 = 0
+    if query.len > 0 and query.ptr[0] == 63 { start = 1 }
+    while start <= query.len {
+        var end = start
+        while end < query.len and query.ptr[end] != 38 { end += 1 }
+        var eq = start
+        while eq < end and query.ptr[eq] != 61 { eq += 1 }
+        let raw_key = url_slice(query, start, eq - start)
+        if url_is_percent_encoded(raw_key) and url_form_decode(raw_key) == key { return true }
+        if end >= query.len { break }
+        start = end + 1
+    }
+    return false
+}
+
+fn url_query_get(query: string, key: string) -> string {
+    var start: i64 = 0
+    if query.len > 0 and query.ptr[0] == 63 { start = 1 }
+    while start <= query.len {
+        var end = start
+        while end < query.len and query.ptr[end] != 38 { end += 1 }
+        var eq = start
+        while eq < end and query.ptr[eq] != 61 { eq += 1 }
+        let raw_key = url_slice(query, start, eq - start)
+        if url_is_percent_encoded(raw_key) and url_form_decode(raw_key) == key {
+            if eq == end { return "" }
+            let raw_value = url_slice(query, eq + 1, end - eq - 1)
+            return url_form_decode(raw_value)
+        }
+        if end >= query.len { break }
+        start = end + 1
+    }
+    return ""
+}
+
+fn url_query_count(query: string) -> i64 {
+    var start: i64 = 0
+    if query.len > 0 and query.ptr[0] == 63 { start = 1 }
+    if start >= query.len { return 0 }
+    var count: i64 = 0
+    while start < query.len {
+        var end = start
+        while end < query.len and query.ptr[end] != 38 { end += 1 }
+        if end > start { count += 1 }
+        if end >= query.len { break }
+        start = end + 1
+    }
+    return count
+}
+
+fn url_query_pair(key: string, value: string) -> string {
+    return @string_concat(@string_concat(url_percent_encode(key), "="), url_percent_encode(value))
+}
+
+fn url_query_append(query: string, key: string, value: string) -> string {
+    let pair = url_query_pair(key, value)
+    if query.len == 0 or (query.len == 1 and query.ptr[0] == 63) { return pair }
+    if query.ptr[0] == 63 {
+        return @string_concat(@string_concat(query, "&"), pair)
+    }
+    return @string_concat(@string_concat(query, "&"), pair)
+}

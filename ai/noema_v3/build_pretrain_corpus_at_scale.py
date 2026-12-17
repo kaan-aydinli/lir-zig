@@ -3,11 +3,10 @@
 
 Why this file exists
 --------------------
-The largest corpus committed to this repository is 582 KB
-(`ai/noema-training/pretrain_corpus_large.tr.txt`), and the trainer's locked
-corpus is 646 bytes / 6 documents. Scaling questions ("does ingest clip at 600
-MB?", "where are the ceilings?") cannot be answered with those, and this
-environment has no route to a real web-scale Turkish dump: outbound access is
+The locked training corpus is intentionally small, so scaling questions
+("does ingest clip at 600 MB?", "where are the ceilings?") need a separate
+synthetic-at-document-level corpus. This environment has no route to a real
+web-scale Turkish dump: outbound access is
 limited to github.com, codeload.github.com, api.github.com, registry.npmjs.org,
 pypi.org and files.pythonhosted.org.
 
@@ -46,9 +45,8 @@ MAX_SENT_CHARS = 900
 SENTS_PER_DOC = (4, 9)
 
 PROSE_SOURCES = [
-    "ai/noema-training/pretrain_corpus_large.tr.txt",
-    "ai/noema-training/pretrain_corpus.tr.txt",
     "ai/noema_v3/corpus_prod_foundation.tr.txt",
+    "ai/noema_v3/prod_bridge_scaffold.tr.txt",
 ]
 TR_CHARS = re.compile(r"[çğıöşüÇĞİÖŞÜ]")
 CODEISH = re.compile(r"[`{}\[\]|_]|\bdef \b|\bimport \b|^fn |-->")

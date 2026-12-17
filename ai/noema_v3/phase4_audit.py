@@ -19,8 +19,6 @@ ERRORS: list[str] = []
 CHECKS = 0
 
 FORBIDDEN_TOKENS = (
-    "noema_pretrain.lir",
-    "noema_decoder.lir",
     "import torch",
     "import jax",
     "tiktoken",
@@ -78,7 +76,7 @@ def main() -> int:
         )
         check(
             all(tok not in non_comment for tok in FORBIDDEN_TOKENS),
-            f"zero external dependency & legacy isolation preserved in {mod}",
+            f"zero external dependencies in {mod}",
         )
         rc = run_cmd([str(LIR), "check", mod])
         check(rc.returncode == 0, f"lir check passes: {mod}")
@@ -105,18 +103,11 @@ def main() -> int:
 
     # Standalone NOEMA v3 CLI smoke checks (using checkpoint created by test 07)
     ckpt = "/tmp/nv3_phase4_infer.npg3"
-    nps = "/tmp/nv3_phase4_legacy.nps"
 
     r_missing = run_cmd([str(LIR), "run", "ai/noema_v3_infer_cli.lir"])
     check(
         r_missing.returncode != 0 and "status=fail_closed_missing_checkpoint" in r_missing.stdout,
         "noema_v3_infer_cli fails closed when checkpoint argument is missing",
-    )
-
-    r_nps = run_cmd([str(LIR), "run", "ai/noema_v3_infer_cli.lir", nps, "Merhaba", "1", "1"])
-    check(
-        r_nps.returncode != 0 and "status=fail_closed_invalid_npg_v3" in r_nps.stdout,
-        "noema_v3_infer_cli fails closed on legacy .nps file",
     )
 
     r_gen = run_cmd([str(LIR), "run", "ai/noema_v3_infer_cli.lir", ckpt, "Kanıt: 5 kg * 2 m/s^2", "1", "1"])

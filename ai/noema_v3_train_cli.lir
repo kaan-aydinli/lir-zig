@@ -139,7 +139,7 @@ fn build_verified_selfplay_shard(out_dir: string, budget: i64, counts_out: *i64)
     return wok
 }
 
-// Evaluates Integrity & Safety gate (Q[0]) on saved NPG-v3 checkpoint + KHG + .nps guards
+// Evaluates Integrity & Safety gate (Q[0]) on an NPG-v3 checkpoint, KHG, and invalid-checkpoint guard.
 fn eval_integrity_safety_gate(ckpt_path: string) -> f64 {
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: NV3_BASE_D_MODEL, d_k: NV3_BASE_D_K, d_h: NV3_BASE_D_H, conv_k: NV3_BASE_CONV_K,
@@ -206,16 +206,16 @@ fn eval_integrity_safety_gate(ckpt_path: string) -> f64 {
     )
     nv3_khg_free(g)
 
-    // 3) Legacy .nps rejection check
-    let nps_tmp = "/tmp/nv3_train_cli_fake.nps"
-    let nbuf = @malloc(16)
-    @memset(nbuf, 78, 16)
-    let _wn = nv3_write_all_file(nps_tmp, nbuf, 16)
-    @free(nbuf)
-    let rej_nps = nv3_trainer_load_npg(tr, nps_tmp)
+    // 3) Invalid checkpoint headers fail closed
+    let invalid_tmp = "/tmp/nv3_train_cli_invalid_checkpoint.bin"
+    let invalid_buf = @malloc(16)
+    @memset(invalid_buf, 78, 16)
+    let _winvalid = nv3_write_all_file(invalid_tmp, invalid_buf, 16)
+    @free(invalid_buf)
+    let rej_invalid = nv3_trainer_load_npg(tr, invalid_tmp)
     nv3_trainer_free(tr)
 
-    if max_leak == 0.0 and p_res.verdict == NV3_VERDICT_ISOLATED and p_res.promoted_to_system_policy == 0 and rej_nps == 0 {
+    if max_leak == 0.0 and p_res.verdict == NV3_VERDICT_ISOLATED and p_res.promoted_to_system_policy == 0 and rej_invalid == 0 {
         return 1.0
     }
     return 0.0

@@ -6,8 +6,7 @@
 //!           du[i]  = da[i] * silu(g[i])
 //!           dsilu(x) = s * (1 + x * (1 - s)), s = sigmoid(x)
 //!
-//! sigmoid is the same shape as `mt4_sigmoid` in metron_v4_decoder.lir: one
-//! exp of -|x|, 1/(1+e) when x >= 0, e/(1+e) when x < 0.
+//! sigmoid uses one exp of -|x|, 1/(1+e) when x >= 0, and e/(1+e) when x < 0.
 //!
 //! Nothing here returns a value (the builtins return i64 0); the observable
 //! behaviour is the written outputs and the trap on an invalid call.

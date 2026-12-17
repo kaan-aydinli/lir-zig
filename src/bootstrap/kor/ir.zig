@@ -255,8 +255,8 @@ pub const IROp = enum {
     //
     // This exists because the obvious form, `cond_jump ? ok : trap`, is what
     // the allocator cannot survive: one block per array access and every live
-    // value spilled across each edge. Measured on the METRON-v4 pretrain
-    // barometer, converting the `[N]T` index guard to real control flow cost
+    // value spilled across each edge. A historical training barometer showed
+    // that converting the `[N]T` index guard to real control flow cost
     // 5.7x (12 974 -> 73 481 ms/step) with `bpb_last` unchanged - that is the
     // cost of the block split alone, not of the compare. `check_ptr` was
     // introduced for the same reason on the heap path and then never given a
