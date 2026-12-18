@@ -312,8 +312,8 @@ pub const features = [_]Feature{
         .name = "generics",
         .category = .declaration,
         .status = .supported,
-        .syntax = "fn id<T>(x: T) -> T\nstruct Box<T> { v: T }\nid<i64>(3)\nBox<i64> { v: 3 }",
-        .notes = "Monomorphized generics: instantiate explicitly with <T> at call/construction sites. Nested generic arguments such as Option<Option<i64>> do not parse because '>>' lexes as a shift; bind an alias first.",
+        .syntax = "fn id<T>(x: T) -> T\nstruct Box<T> { v: T }\nid<i64>(3)\nBox<i64> { v: 3 }\nOption<Option<i64>>",
+        .notes = "Generics are monomorphized. Explicit <T> arguments are supported; simple function parameters can also infer T, including nested Some/Ok/Err constructors when their leaf payload has a concrete type. Nested generic type arguments are supported; a lexer-level '>>' closes two generic levels only in type context, while expressions retain right-shift behavior. Inference for arbitrary nested calls and context-only constructors such as None remains limited.",
         .example =
         \\struct Box<T> {
         \\    v: T
@@ -325,10 +325,14 @@ pub const features = [_]Feature{
         \\
         \\fn main() -> i64 {
         \\    let b = Box<i64> { v: 5 }
-        \\    return id<i64>(b.v)
+        \\    let nested: Option<Option<i64>> = Some(Some(b.v))
+        \\    return match id<Option<Option<i64>>>(nested) {
+        \\        Some(Some(value)) => value,
+        \\        _ => 0,
+        \\    }
         \\}
         ,
-        .avoid = "Option<Option<i64>>, Vec<Vec<i64>> (nested '>>')",
+        .avoid = "implicit numeric widening (write an explicit 'as T' cast)",
     },
     .{
         .name = "import",

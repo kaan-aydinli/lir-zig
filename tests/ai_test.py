@@ -98,7 +98,6 @@ class CatalogueTests(unittest.TestCase):
             "requires": "fn f(a: i64) -> i64 requires a > 0 { return a }\nfn main() -> i64 { return 0 }",
             "println_num": "fn main() -> i64 { println(42) return 0 }",
             "struct_field": "struct A { b: B }\nstruct B { v: i64 }\nfn main() -> i64 { return 0 }",
-            "nested_generic": "fn f() -> Option<Option<i64>> { return None }\nfn main() -> i64 { return 0 }",
         }
         with tempfile.TemporaryDirectory(prefix="lir-ai-neg-") as temp:
             for name, source in probes.items():

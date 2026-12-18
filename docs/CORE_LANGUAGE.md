@@ -146,9 +146,10 @@ Examples:
 2. Extend the conservative payload coverage model to prove unions of payload
    subspaces (e.g. `A(true)` plus `A(false)`), with independently checked tests.
 3. Implement binding-set unification for alternative patterns.
-4. Improve generic inference from typed locals, nested generic calls, and
-   contextual Option/Result constructors. Nested calls such as
-   `identity(Some(11))` are not established as supported by this phase; explicit
-   generic arguments and typed constructor-returning helpers remain useful.
+4. Extend generic inference beyond direct concrete arguments and nested
+   `Some`/`Ok`/`Err` constructors with concrete leaf values. Nested type syntax
+   such as `Option<Option<i64>>` and `identity(Some(Some(11)))` are supported;
+   inference for arbitrary nested generic calls and context-only constructors
+   such as `None` remains limited, so explicit `<T>` arguments are still useful.
 5. Unify tuple, closure, function, and branch type joins before claiming complete
    inference, then add lifetime/borrow analysis as a separately tested subsystem.

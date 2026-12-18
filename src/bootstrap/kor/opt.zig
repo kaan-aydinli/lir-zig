@@ -25,7 +25,6 @@ pub const OptLevel = enum(u8) {
 const MAX_TRACKED_VREGS = 4096;
 const MAX_PROMOTED_SLOTS = 256;
 
-
 const StructParamStats = struct { marked: u32 = 0, guards: u32 = 0, fi_dbg: u32 = 0 };
 
 /// Layer 2, SOUND path (section 18.4): one runtime span guard per STRUCT-VALUE
@@ -351,33 +350,33 @@ fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
     var iter: u32 = 0;
     while (iter < 8) : (iter += 1) {
         var changed = false;
-            if (!ssa_built) {
-                if (promoteEntrySingleDefSlots(f)) changed = true;
-                if (localStoreToLoadForward(f)) changed = true;
-            }
-            if (simplifyTrivialPhis(f)) changed = true;
-            if (sparseConditionalConstantPropagation(f)) changed = true;
-            // Read branch conditions as facts before the diamond they guard can
-            // be if-converted away: threading the short-circuit boolean removes
-            // the flag, and the remainder/division correlation needs the
-            // `x % 2^k == 0` test to still be a branch on a single-predecessor
-            // edge.
-            //
-            // NOTE: no simplifyCFG here on purpose. Running simplifyCFG at this
-            // early point in the -O2 loop miscompiles: inserting that one call,
-            // with none of the three passes above enabled, drops
-            // ai/tests/30_noema_training_data from 9/9 to 7/9 and
-            // ai/tests/37_noema_multimodal from 17/17 to 13/17 on all three
-            // backends. The unreachable blocks these passes leave behind are
-            // collected by the simplifyCFG that already runs later in the same
-            // iteration, so nothing is lost by not calling it twice.
-            // Tracked as Issue #7 (early-position simplifyCFG miscompile).
-            if (threadCondBoolDiamondFixpoint(f)) changed = true;
-            if (foldPow2ModZeroTest(f)) changed = true;
-            if (correlatedPow2DivToShift(f)) changed = true;
-            if (ifConversion(f)) changed = true;
-            if (localConstantFoldAndLVN(f)) changed = true;
-            if (sparseConditionalConstantPropagation(f)) changed = true;
+        if (!ssa_built) {
+            if (promoteEntrySingleDefSlots(f)) changed = true;
+            if (localStoreToLoadForward(f)) changed = true;
+        }
+        if (simplifyTrivialPhis(f)) changed = true;
+        if (sparseConditionalConstantPropagation(f)) changed = true;
+        // Read branch conditions as facts before the diamond they guard can
+        // be if-converted away: threading the short-circuit boolean removes
+        // the flag, and the remainder/division correlation needs the
+        // `x % 2^k == 0` test to still be a branch on a single-predecessor
+        // edge.
+        //
+        // NOTE: no simplifyCFG here on purpose. Running simplifyCFG at this
+        // early point in the -O2 loop miscompiles: inserting that one call,
+        // with none of the three passes above enabled, drops
+        // ai/tests/30_noema_training_data from 9/9 to 7/9 and
+        // ai/tests/37_noema_multimodal from 17/17 to 13/17 on all three
+        // backends. The unreachable blocks these passes leave behind are
+        // collected by the simplifyCFG that already runs later in the same
+        // iteration, so nothing is lost by not calling it twice.
+        // Tracked as Issue #7 (early-position simplifyCFG miscompile).
+        if (threadCondBoolDiamondFixpoint(f)) changed = true;
+        if (foldPow2ModZeroTest(f)) changed = true;
+        if (correlatedPow2DivToShift(f)) changed = true;
+        if (ifConversion(f)) changed = true;
+        if (localConstantFoldAndLVN(f)) changed = true;
+        if (sparseConditionalConstantPropagation(f)) changed = true;
         if (globalValueNumbering(f)) changed = true;
         // Numbering merges duplicate bounds checks into one shared boolean, which
         // leaves a second branch reading a vreg defined in another block and
@@ -612,7 +611,6 @@ fn inlineSmallFunctions(module: *IRModule) bool {
         if (!eligible[i] and leaves[i]) {
             eligible[i] = fnInlineEligibleLeaf(&module.fns[i], INLINE_MAX_INSTS_SINGLE_CALL);
         }
-
     }
 
     var fi: u32 = 0;
@@ -1383,8 +1381,7 @@ fn isSimpleSpeculatableInst(f: *IRFn, inst: *const IRInst) bool {
 
 fn isCmpOp(op: IROp) bool {
     return switch (op) {
-        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
-        .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge => true,
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge => true,
         else => false,
     };
 }
@@ -1563,7 +1560,10 @@ fn sinkCompareToConsumer(f: *IRFn) bool {
             var ok = true;
             while (k < target_i) : (k += 1) {
                 const mid = b.insts[k];
-                if (instReadsVreg(mid, inst.dest)) { ok = false; break; }
+                if (instReadsVreg(mid, inst.dest)) {
+                    ok = false;
+                    break;
+                }
                 if (mid.dest != 0 and (mid.dest == inst.src1 or mid.dest == inst.src2 or mid.dest == inst.dest)) {
                     ok = false;
                     break;
@@ -1757,7 +1757,7 @@ fn foldPow2ModZeroTest(f: *IRFn) bool {
         var ii: u16 = 0;
         while (ii < b.inst_count) {
             const dest = b.insts[ii].dest;
-            if (b.insts[ii].op != .@"mod" or dest == 0) {
+            if (b.insts[ii].op != .mod or dest == 0) {
                 ii += 1;
                 continue;
             }
@@ -1780,8 +1780,8 @@ fn foldPow2ModZeroTest(f: *IRFn) bool {
             };
             // optInsertConst either reused an earlier constant (no shift, the
             // remainder is still at ii) or inserted one at ii (remainder at ii+1).
-            const at: u16 = if (b.insts[ii].op == .@"mod" and b.insts[ii].dest == dest) ii else ii + 1;
-            if (at >= b.inst_count or b.insts[at].op != .@"mod" or b.insts[at].dest != dest) {
+            const at: u16 = if (b.insts[ii].op == .mod and b.insts[ii].dest == dest) ii else ii + 1;
+            if (at >= b.inst_count or b.insts[at].op != .mod or b.insts[at].dest != dest) {
                 ii = at + 1;
                 continue;
             }
@@ -1823,7 +1823,7 @@ fn optMaskZeroProof(f: *const IRFn, m: u16) ?OptDivProof {
                 const k = optPow2Exp(p) orelse return null;
                 return .{ .x = d.src1, .k = k, .bi = @intCast(bi), .ii = @intCast(ii) };
             }
-            if (d.op == .@"mod") {
+            if (d.op == .mod) {
                 const cv = optUniqueConst(f, d.src2) orelse return null;
                 const k = optPow2Exp(cv) orelse return null;
                 return .{ .x = d.src1, .k = k, .bi = @intCast(bi), .ii = @intCast(ii) };
@@ -1928,12 +1928,12 @@ fn correlatedPow2DivToShift(f: *IRFn) bool {
         while (jj + 1 < tb.inst_count) : (jj += 1) {
             const inst = tb.insts[jj];
             if (inst.dest == pf.x) break; // x redefined: the proof no longer applies
-            if (inst.op != .div and inst.op != .@"mod") continue;
+            if (inst.op != .div and inst.op != .mod) continue;
             if (inst.src1 != pf.x or inst.dest == 0) continue;
             const cv = optUniqueConst(f, inst.src2) orelse continue;
             const j = optPow2Exp(cv) orelse continue;
             if (j > pf.k) continue;
-            if (inst.op == .@"mod") {
+            if (inst.op == .mod) {
                 tb.insts[jj] = .{ .op = .const_int, .dest = inst.dest, .imm = 0 };
                 changed = true;
                 continue;
@@ -3426,7 +3426,6 @@ fn rewriteInstUses(inst: *IRInst, repl: []const u16) bool {
     return changed;
 }
 
-
 /// Bounded-table copy propagation for single-block functions. Equivalent to
 /// `globalCopyPropagate` when a function has one block and at most 24
 /// instructions: every vreg is still required to have exactly one definition
@@ -3445,13 +3444,16 @@ fn globalCopyPropagateSmall(f: *IRFn) bool {
         const d = b.insts[ii].dest;
         if (d > 0 and d < MAX_TRACKED_VREGS) {
             for (dests[0..n]) |seen| {
-                if (seen == d) { n = 25; break; } // duplicate def: bail out
+                if (seen == d) {
+                    n = 25;
+                    break;
+                } // duplicate def: bail out
             }
             if (n >= 24) {
-                    in_small_fallback = true;
-                    defer in_small_fallback = false;
-                    return globalCopyPropagate(f);
-                }
+                in_small_fallback = true;
+                defer in_small_fallback = false;
+                return globalCopyPropagate(f);
+            }
             dests[n] = d;
             n += 1;
         }
@@ -3479,12 +3481,18 @@ fn globalCopyPropagateSmall(f: *IRFn) bool {
             while (steps < 16) : (steps += 1) {
                 var next: u16 = 0;
                 for (dests[0..n], 0..) |d, k| {
-                    if (d == cur and src[k] != 0 and src[k] != cur) { next = src[k]; break; }
+                    if (d == cur and src[k] != 0 and src[k] != cur) {
+                        next = src[k];
+                        break;
+                    }
                 }
                 if (next == 0) break;
                 cur = next;
             }
-            if (cur != inst.src1) { inst.src1 = cur; changed = true; }
+            if (cur != inst.src1) {
+                inst.src1 = cur;
+                changed = true;
+            }
         }
         if (inst.src2 > 0) {
             var cur = inst.src2;
@@ -3492,12 +3500,18 @@ fn globalCopyPropagateSmall(f: *IRFn) bool {
             while (steps < 16) : (steps += 1) {
                 var next: u16 = 0;
                 for (dests[0..n], 0..) |d, k| {
-                    if (d == cur and src[k] != 0 and src[k] != cur) { next = src[k]; break; }
+                    if (d == cur and src[k] != 0 and src[k] != cur) {
+                        next = src[k];
+                        break;
+                    }
                 }
                 if (next == 0) break;
                 cur = next;
             }
-            if (cur != inst.src2) { inst.src2 = cur; changed = true; }
+            if (cur != inst.src2) {
+                inst.src2 = cur;
+                changed = true;
+            }
         }
         var ai: usize = 0;
         while (ai < inst.arg_count and ai < inst.args.len) : (ai += 1) {
@@ -3507,12 +3521,18 @@ fn globalCopyPropagateSmall(f: *IRFn) bool {
                 while (steps < 16) : (steps += 1) {
                     var next: u16 = 0;
                     for (dests[0..n], 0..) |d, k| {
-                        if (d == cur and src[k] != 0 and src[k] != cur) { next = src[k]; break; }
+                        if (d == cur and src[k] != 0 and src[k] != cur) {
+                            next = src[k];
+                            break;
+                        }
                     }
                     if (next == 0) break;
                     cur = next;
                 }
-                if (cur != inst.args[ai]) { inst.args[ai] = cur; changed = true; }
+                if (cur != inst.args[ai]) {
+                    inst.args[ai] = cur;
+                    changed = true;
+                }
             }
         }
     }
@@ -3624,7 +3644,7 @@ fn foldBinaryConsts(op: IROp, a: i64, bv: i64) ?i64 {
         .mul => a *% bv,
         .div => if (bv != 0 and !(a == std.math.minInt(i64) and bv == -1)) @divTrunc(a, bv) else null,
         .udiv => if (ub != 0) @bitCast(ua / ub) else null,
-        .@"mod" => if (bv != 0 and !(a == std.math.minInt(i64) and bv == -1)) @rem(a, bv) else null,
+        .mod => if (bv != 0 and !(a == std.math.minInt(i64) and bv == -1)) @rem(a, bv) else null,
         .umod => if (ub != 0) @bitCast(ua % ub) else null,
         .shl => if (bv >= 0 and bv < 64) @as(i64, @bitCast(ua << @as(u6, @intCast(bv)))) else null,
         .shr => if (bv >= 0 and bv < 64) a >> @as(u6, @intCast(bv)) else null,
@@ -3713,10 +3733,7 @@ fn sccpMarkEdge(
 
 fn sccpBinaryOp(op: IROp) bool {
     return switch (op) {
-        .add, .sub, .mul, .div, .udiv, .@"mod", .umod,
-        .shl, .shr, .ushr, .bit_and, .bit_or, .bit_xor,
-        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
-        .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge => true,
+        .add, .sub, .mul, .div, .udiv, .mod, .umod, .shl, .shr, .ushr, .bit_and, .bit_or, .bit_xor, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge => true,
         else => false,
     };
 }
@@ -3974,7 +3991,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                 .const_int => {
                     if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                         const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                        if (dirty_n < dirty.len) {
+                            dirty[dirty_n] = inst.dest;
+                            dirty_n += 1;
+                        }
                         const_val[inst.dest] = inst.imm;
                     }
                     for (expr_table[0..expr_count]) |ek| {
@@ -4018,7 +4038,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                         inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = val };
                         if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                             const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                            if (dirty_n < dirty.len) {
+                                dirty[dirty_n] = inst.dest;
+                                dirty_n += 1;
+                            }
                             const_val[inst.dest] = val;
                         }
                         changed = true;
@@ -4031,7 +4054,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                         inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = res };
                         if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                             const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                            if (dirty_n < dirty.len) {
+                                dirty[dirty_n] = inst.dest;
+                                dirty_n += 1;
+                            }
                             const_val[inst.dest] = res;
                         }
                         changed = true;
@@ -4059,7 +4085,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                 .mul,
                 .div,
                 .udiv,
-                .@"mod",
+                .mod,
                 .umod,
                 .shl,
                 .shr,
@@ -4086,7 +4112,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                             inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = res };
                             if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                                 const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                                if (dirty_n < dirty.len) {
+                                    dirty[dirty_n] = inst.dest;
+                                    dirty_n += 1;
+                                }
                                 const_val[inst.dest] = res;
                             }
                             changed = true;
@@ -4181,7 +4210,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                             inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = -1 };
                             if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                                 const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                                if (dirty_n < dirty.len) {
+                                    dirty[dirty_n] = inst.dest;
+                                    dirty_n += 1;
+                                }
                                 const_val[inst.dest] = -1;
                             }
                             changed = true;
@@ -4192,13 +4224,16 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                             changed = true;
                             continue;
                         }
-                        if ((inst.op == .mul or inst.op == .bit_and or inst.op == .@"mod" or inst.op == .umod) and
-                            ((inst.op != .@"mod" and inst.op != .umod and bv == 0) or ((inst.op == .@"mod" or inst.op == .umod) and bv == 1)))
+                        if ((inst.op == .mul or inst.op == .bit_and or inst.op == .mod or inst.op == .umod) and
+                            ((inst.op != .mod and inst.op != .umod and bv == 0) or ((inst.op == .mod or inst.op == .umod) and bv == 1)))
                         {
                             inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = 0 };
                             if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                                 const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                                if (dirty_n < dirty.len) {
+                                    dirty[dirty_n] = inst.dest;
+                                    dirty_n += 1;
+                                }
                                 const_val[inst.dest] = 0;
                             }
                             changed = true;
@@ -4334,7 +4369,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                             inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = -1 };
                             if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                                 const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                                if (dirty_n < dirty.len) {
+                                    dirty[dirty_n] = inst.dest;
+                                    dirty_n += 1;
+                                }
                                 const_val[inst.dest] = -1;
                             }
                             changed = true;
@@ -4349,7 +4387,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                             inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = 0 };
                             if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                                 const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                                if (dirty_n < dirty.len) {
+                                    dirty[dirty_n] = inst.dest;
+                                    dirty_n += 1;
+                                }
                                 const_val[inst.dest] = 0;
                             }
                             changed = true;
@@ -4385,7 +4426,10 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                             inst.* = .{ .op = .const_int, .dest = inst.dest, .imm = sr };
                             if (inst.dest > 0 and inst.dest < MAX_TRACKED_VREGS) {
                                 const_known[inst.dest] = true;
-                        if (dirty_n < dirty.len) { dirty[dirty_n] = inst.dest; dirty_n += 1; }
+                                if (dirty_n < dirty.len) {
+                                    dirty[dirty_n] = inst.dest;
+                                    dirty_n += 1;
+                                }
                                 const_val[inst.dest] = sr;
                             }
                             changed = true;
@@ -4393,7 +4437,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
                         }
                     }
 
-                    if (inst.op != .div and inst.op != .udiv and inst.op != .@"mod" and inst.op != .umod and inst.dest > 0) {
+                    if (inst.op != .div and inst.op != .udiv and inst.op != .mod and inst.op != .umod and inst.dest > 0) {
                         var ka = inst.src1;
                         var kb = inst.src2;
                         if (isCommutative(inst.op) and ka > kb) {
@@ -5171,7 +5215,7 @@ fn coalesceCopiesPostSSA(f: *IRFn) bool {
             if (inst1.dest == 0 or inst1.dest == tmp) continue;
             const dst = inst1.dest;
             const is_two_addr = switch (inst1.op) {
-                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr, .@"mod" => true,
+                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr, .mod => true,
                 else => false,
             };
             if (!is_two_addr) continue;
@@ -6132,6 +6176,17 @@ fn scevTransformLoop(
     return true;
 }
 
+/// A counted-loop body may also contain integer divisions. They can trap, but
+/// do not mutate observable state; cloning each iteration in source order keeps
+/// the first trap (if any) at the same point. Calls and memory accesses remain
+/// excluded so unrolling cannot reorder external effects.
+fn isUnrollableCountedBodyOp(op: IROp) bool {
+    return isPureHeaderOp(op) or switch (op) {
+        .div, .mod, .udiv, .umod => true,
+        else => false,
+    };
+}
+
 fn unrollCountedLoops(f: *IRFn) bool {
     if (f.block_count < 2 or f.block_count + 4 > MAX_BLOCKS_PER_FN) return false;
     if (f.vreg_count + 128 >= MAX_TRACKED_VREGS) return false;
@@ -6190,12 +6245,25 @@ fn unrollCountedLoops(f: *IRFn) bool {
         var iv_defs: u16 = 0;
         var iv_def_idx: u16 = 0;
         var limit_defs: u16 = 0;
+        var division_ops: u8 = 0;
         const body_len: u16 = b.inst_count - 2;
         for (0..body_len) |ii| {
             const inst = b.insts[ii];
-            if (!isPureHeaderOp(inst.op)) {
+            if (!isUnrollableCountedBodyOp(inst.op)) {
                 body_pure = false;
                 break;
+            }
+            if (inst.op == .div or inst.op == .mod or inst.op == .udiv or inst.op == .umod) {
+                division_ops += 1;
+                // Constant-division code is substantially larger than the
+                // other scalar ops this loop unroller targets. Keep the useful
+                // recurrence case (one divide per iteration) but reject heavy
+                // bodies such as matrix loops with multiple remainders; unrolling
+                // those duplicates too much code and regresses them.
+                if (division_ops > 1) {
+                    body_pure = false;
+                    break;
+                }
             }
             if (inst.dest == limit) limit_defs += 1;
             if (inst.dest == iv) {
@@ -6720,7 +6788,7 @@ fn isCheckTransparentOp(op: IROp) bool {
         .mul,
         .div,
         .udiv,
-        .@"mod",
+        .mod,
         .umod,
         .shl,
         .shr,
@@ -7371,7 +7439,6 @@ pub fn dedupAccessChecks(module: *IRModule) bool {
     return changed;
 }
 
-
 // ════════════════════════════════════════════════════════════════════════════
 // BOUNDS-HOIST — sound access-span hoisting (Issue #2, Option A, of
 // docs/CRITICAL_ISSUES_6.md).
@@ -7618,7 +7685,7 @@ fn bhLoopOpAllowed(op: IROp) bool {
         .mul,
         .div,
         .udiv,
-        .@"mod",
+        .mod,
         .umod,
         .shl,
         .shr,
@@ -8742,7 +8809,6 @@ fn bhTryLoop(
 ) bool {
     if (h >= f.block_count or back_src >= f.block_count) return false;
 
-
     // ── 1. the natural loop ───────────────────────────────────────────────
     var in_loop: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
     var loop_blocks: [MAX_BLOCKS_PER_FN]u16 = undefined;
@@ -8782,7 +8848,6 @@ fn bhTryLoop(
         .in_loop = &in_loop,
         .h = h,
     };
-
 
     // ── 2. body op allowlist, access sites ────────────────────────────────
     const Site = struct { b: u16, i: u16 };
@@ -8856,7 +8921,6 @@ fn bhTryLoop(
         if (exits != 1) return false;
     }
 
-
     // ── 3. the only way in is one preheader that dominates the header ─────
     var pre: i32 = -1;
     for (loop_blocks[0..loop_n]) |bi| {
@@ -8876,7 +8940,6 @@ fn bhTryLoop(
     if (!dominates(cfg, pre_b, h)) return false;
     const pblk = &f.blocks[pre_b];
     if (pblk.inst_count == 0) return false;
-
 
     // ── 4. canonical induction variable, from the backedge test ───────────
     const bb = &f.blocks[back_src];
@@ -8931,7 +8994,6 @@ fn bhTryLoop(
         if (right == iv) return false;
     }
     ctx.iv = iv;
-
 
     // ── 5. exactly two definitions of `iv`: init outside, increment at the
     //       bottom of the backedge block ──────────────────────────────────
@@ -9014,7 +9076,6 @@ fn bhTryLoop(
     // the length as an immediate.
     const lo_val = if (lo_const) |lc| bhSpanValue{ .val = lc } else bhSpanValue{ .v = iv };
 
-
     // ── 6. the entry edge must guarantee lo <= hi ─────────────────────────
     {
         const pterm = pblk.insts[pblk.inst_count - 1];
@@ -9076,7 +9137,6 @@ fn bhTryLoop(
             if (lo_const.? > hi_eff[0]) return false;
         }
     }
-
 
     // ── 7. offsets: group the accesses by (base, offset expression) ───────
     // An access whose address cannot be bounded is simply left out of every
@@ -9209,7 +9269,6 @@ fn bhTryLoop(
     }
     if (group_n == 0) return false;
 
-
     // ── 8. what the guard costs has to be earned back ─────────────────────
     // One verifier call replaces `trips` inline chunk-cache probes, so a short
     // provable trip count does not pay for a guard on its own edge. It can
@@ -9230,7 +9289,6 @@ fn bhTryLoop(
         const trips = @divTrunc(span_iv[0], step) + 1;
         trips_ok = trips >= HOIST_MIN_TRIPS;
     }
-
 
     // ── 9. build the guard block ──────────────────────────────────────────
     var nb: [HOIST_MAX_NB_INSTS]IRInst = undefined;
@@ -9339,7 +9397,6 @@ fn bhTryLoop(
     // The guard block is spliced in *at* `ins_h`, so its jump to the block that
     // follows it (ins_h + 1 after the shift) is a forward edge.
     if (!bhNbPush(&nb, &nb_n, .{ .op = .jump, .target_block = ins_h + 1 })) return false;
-
 
     // ── 10. commit: splice the block in, redirect the edge, uncheck the
     //        proven accesses ──────────────────────────────────────────────
@@ -9645,7 +9702,7 @@ fn isScalarUseOp(op: IROp) bool {
         .mul,
         .div,
         .udiv,
-        .@"mod",
+        .mod,
         .umod,
         .shl,
         .shr,

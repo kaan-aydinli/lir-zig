@@ -771,7 +771,7 @@ fn cmdAst(args: []const []const u8) void {
         sysExit(1);
     };
     defer alloc.destroy(lexer);
-    lexer.* = lex.Lexer.init(source_buf);
+    lexer.initInPlace(source_buf);
     lexer.tokenize();
     if (lexer.overflowed) {
         printErr("Error: token capacity exceeded (maximum ");

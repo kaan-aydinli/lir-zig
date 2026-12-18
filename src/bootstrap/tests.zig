@@ -227,7 +227,7 @@ test "lexer tokenizes basic LIR" {
     ;
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     // Should have tokens: fn, main, (, ), ->, i64, {, println, (, string, ), newline, 0, newline, }, eof
@@ -240,7 +240,7 @@ test "lexer get handles out of bounds index" {
     const source = "let x = 42";
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     try std.testing.expect(lexer.token_count > 0);
@@ -264,7 +264,7 @@ test "lexer get handles out of bounds index" {
     // Test un-tokenized lexer (token_count == 0)
     const uninit_lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(uninit_lexer);
-    uninit_lexer.* = main.Lexer.init(source);
+    uninit_lexer.initInPlace(source);
     const eof_uninit = uninit_lexer.get(0);
     try std.testing.expectEqual(main.TokenKind.eof, eof_uninit.kind);
     try std.testing.expectEqual(@as(u32, 0), eof_uninit.start);
@@ -276,7 +276,7 @@ test "lexer recognizes all operator tokens" {
     const source = "+ - * ** **= / % == != < > <= >= = += -= *= /= && || !";
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     const expected = [_]main.TokenKind{
@@ -298,7 +298,7 @@ test "lexer records token start line for multiline strings" {
     ;
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     try std.testing.expectEqual(main.TokenKind.string_literal, lexer.get(0).kind);
@@ -311,7 +311,7 @@ test "lexer flags unterminated strings" {
     const source = "\"unterminated";
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     try std.testing.expect(lexer.invalid);
@@ -322,7 +322,7 @@ test "lexer flags unknown characters instead of treating them as EOF" {
     const source = "fn main() { $ }";
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     try std.testing.expect(lexer.invalid);
@@ -337,7 +337,7 @@ test "parser parses function declaration" {
     ;
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     const ast = try std.testing.allocator.create(main.AST);
@@ -364,7 +364,7 @@ test "parser rejects out-of-range integer literals" {
     const source = "fn main() { let x = 9223372036854775808 }";
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
     const ast = try std.testing.allocator.create(main.AST);
     defer std.testing.allocator.destroy(ast);
@@ -379,7 +379,7 @@ test "parser rejects malformed integer separators" {
     const source = "fn main() { let x = 1__2 }";
     const lexer = try std.testing.allocator.create(main.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = main.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
     const ast = try std.testing.allocator.create(main.AST);
     defer std.testing.allocator.destroy(ast);
@@ -1360,7 +1360,7 @@ test "low-level bitwise and shift operators reach native code generation" {
 test "lexer distinguishes shift operators from comparisons" {
     const lexer = try std.testing.allocator.create(lexer_mod.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = lexer_mod.Lexer.init("1 << 2 >> 1 <= 4 >= 2");
+    lexer.initInPlace("1 << 2 >> 1 <= 4 >= 2");
     lexer.tokenize();
     const expected = [_]lexer_mod.TokenKind{
         .int_literal, .lshift,      .int_literal, .rshift,      .int_literal,
@@ -1374,7 +1374,7 @@ test "lexer recognizes low-level systems keywords without splitting identifiers"
     const source = "unsafe volatile asm align packed union unreachable as isize usize i128 u128 never unsafe_mode";
     const lexer = try std.testing.allocator.create(lexer_mod.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = lexer_mod.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     const expected = [_]lexer_mod.TokenKind{
@@ -1392,7 +1392,7 @@ test "lexer recognizes distinctive keywords: guard, unless, until, proc" {
     const source = "guard unless until proc guard_mode";
     const lexer = try std.testing.allocator.create(lexer_mod.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = lexer_mod.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
 
     const expected = [_]lexer_mod.TokenKind{
@@ -1413,7 +1413,7 @@ test "lexer supports radix literals, char literals, and nested block comments" {
     ;
     const lexer = try std.testing.allocator.create(lexer_mod.Lexer);
     defer std.testing.allocator.destroy(lexer);
-    lexer.* = lexer_mod.Lexer.init(source);
+    lexer.initInPlace(source);
     lexer.tokenize();
     try std.testing.expect(!lexer.invalid);
     try std.testing.expectEqual(lexer_mod.TokenKind.kw_let, lexer.get(0).kind);
@@ -1691,6 +1691,109 @@ test "ELF execution: 2M self-tail-call recursion executes in O(1) stack space" {
         try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
         try std.testing.expectEqualStrings("2000000\n", run_res.stdout);
     }
+}
+
+test "native call results stay live across calls and feed an immediate addition" {
+    const source =
+        \\fn fib(n: i64) -> i64 {
+        \\    if n <= 1 { return n }
+        \\    return fib(n - 1) + fib(n - 2)
+        \\}
+        \\
+        \\fn recursive_sum(n: i64) -> i64 {
+        \\    if n <= 0 { return 0 }
+        \\    return recursive_sum(n - 1) + n
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let keep_live = recursive_sum(10)
+        \\    let fib_value = fib(15)
+        \\    printInt(keep_live + fib_value)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "call_result_live");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings("665\n", run_res.stdout);
+}
+
+test "native O2 constant multiplication fast paths preserve signed wraparound" {
+    const source =
+        \\fn times_zero(x: i64) -> i64 { return x * 0 }
+        \\fn times_one(x: i64) -> i64 { return x * 1 }
+        \\fn times_neg_one(x: i64) -> i64 { return x * -1 }
+        \\fn times_two(x: i64) -> i64 { return x * 2 }
+        \\fn double_plus_x(x: i64) -> i64 {
+        \\    let doubled = x * 2
+        \\    return doubled + x
+        \\}
+        \\fn times_three(x: i64) -> i64 { return x * 3 }
+        \\fn times_four(x: i64) -> i64 { return x * 4 }
+        \\fn times_five(x: i64) -> i64 { return x * 5 }
+        \\fn times_eight(x: i64) -> i64 { return x * 8 }
+        \\fn times_nine(x: i64) -> i64 { return x * 9 }
+        \\fn times_sixteen(x: i64) -> i64 { return x * 16 }
+        \\
+        \\fn main() -> i64 {
+        \\    let min = 0 - 9223372036854775807 - 1
+        \\    printInt(times_zero(-13))
+        \\    printInt(times_one(-13))
+        \\    printInt(times_neg_one(-13))
+        \\    printInt(times_two(-13))
+        \\    printInt(double_plus_x(-13))
+        \\    printInt(times_three(-13))
+        \\    printInt(times_four(-13))
+        \\    printInt(times_five(-13))
+        \\    printInt(times_eight(-13))
+        \\    printInt(times_nine(-13))
+        \\    printInt(times_sixteen(-13))
+        \\    printInt(times_neg_one(min))
+        \\    printInt(times_two(4611686018427387904))
+        \\    printInt(times_four(2305843009213693952))
+        \\    printInt(times_eight(1152921504606846976))
+        \\    printInt(times_sixteen(576460752303423488))
+        \\    return 0
+        \\}
+    ;
+    const expected = "0\n-13\n13\n-26\n-39\n-39\n-52\n-65\n-104\n-117\n-208\n-9223372036854775808\n-9223372036854775808\n-9223372036854775808\n-9223372036854775808\n-9223372036854775808\n";
+    for ([_]main.OptLevel{ .O0, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const run_res = try runElfCapture(std.testing.allocator, elf, "mul_immediate_fast");
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings(expected, run_res.stdout);
+    }
+}
+
+test "native O2 fuses xor-shift loop mixing without changing hash results" {
+    const source =
+        \\fn hash_mix(n: i64) -> i64 {
+        \\    var h: i64 = -3750763034362895579
+        \\    let prime: i64 = 1099511628211
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        h = (h ^ i) * prime
+        \\        h = h ^ (h >> 32)
+        \\        i += 1
+        \\    }
+        \\    return h
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    printInt(hash_mix(19))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "xor_shift_mix");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings("7177766988625476347\n", run_res.stdout);
 }
 
 test "ELF execution: 10000-cycle slab malloc/free churn and @argc/@argv" {
@@ -2287,6 +2390,34 @@ test "ELF execution: generics, Option/Result, ?/??, and ADT match with guards ac
         defer std.testing.allocator.free(run_res.stdout);
         try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
         try std.testing.expectEqualStrings("77\ngenstr\n300\n3\n20\n1\n14\n-1\n13\n-2\n", run_res.stdout);
+    }
+}
+
+test "ELF execution: nested generic types split closing shift tokens only in type context" {
+    const source =
+        \\fn pass_nested(value: Option<Option<Option<i64>>>) -> Option<Option<Option<i64>>> { return value }
+        \\fn identity<T>(value: T) -> T { return value }
+        \\fn main() -> i64 {
+        \\    let nested: Option<Option<Option<i64>>> = Some(Some(Some(40)))
+        \\    let copied = identity<Option<Option<Option<i64>>>>(pass_nested(nested))
+        \\    let inferred = identity(Some(Some(Some(39))))
+        \\    let inferred_ok = identity(Ok(Some(Some(38))))
+        \\    let inferred_err = identity(Err(Some(37)))
+        \\    let shifted = 84 >> 1
+        \\    printInt(match copied { Some(Some(Some(value))) => value + shifted, _ => 0 })
+        \\    printInt(match inferred { Some(Some(Some(value))) => value + shifted, _ => 0 })
+        \\    printInt(match inferred_ok { Ok(Some(Some(value))) => value + shifted, _ => 0 })
+        \\    printInt(match inferred_err { Err(Some(value)) => value + shifted, _ => 0 })
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const run_res = try runElfCapture(std.testing.allocator, elf, "nested_generics");
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings("82\n81\n80\n79\n", run_res.stdout);
     }
 }
 
@@ -4992,6 +5123,60 @@ test "opt: O2 unrolls copy-backed counted loops and preserves loop ifs" {
     }
 }
 
+test "opt: counted-loop unrolling preserves modulo recurrence bodies" {
+    const src =
+        \\fn fib_mod(n: i64) -> i64 {
+        \\    var a: i64 = 0
+        \\    var b: i64 = 1
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        let c = (a + b) % 97
+        \\        a = b
+        \\        b = c
+        \\        i += 1
+        \\    }
+        \\    return a
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    printInt(fib_mod(-1))
+        \\    printInt(fib_mod(0))
+        \\    printInt(fib_mod(1))
+        \\    printInt(fib_mod(7))
+        \\    printInt(fib_mod(8))
+        \\    printInt(fib_mod(9))
+        \\    printInt(fib_mod(17))
+        \\    printInt(fib_mod(41))
+        \\    printInt(fib_mod(42))
+        \\    return 0
+        \\}
+    ;
+    {
+        const module = try std.testing.allocator.create(ir_mod.IRModule);
+        defer std.testing.allocator.destroy(module);
+        var compiler = main.Compiler.initWithOpts(src, "<unroll_mod_loop>", .O2);
+        compiler.quiet = true;
+        try compiler.compileToIR(module);
+
+        var counted_unrolled = false;
+        for (module.fns[0..module.fn_count]) |*f| {
+            const fsrc = module.sourceFor(f.source_id, src);
+            const fname = fsrc[f.name_start..][0..f.name_len];
+            if (std.mem.eql(u8, fname, "fib_mod")) counted_unrolled = f.block_count > 3;
+        }
+        try std.testing.expect(counted_unrolled);
+    }
+
+    inline for (.{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(src, opt);
+        defer std.testing.allocator.free(elf);
+        const run_res = try runElfCapture(std.testing.allocator, elf, "unroll_mod_loop_" ++ @tagName(opt));
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings("0\n0\n1\n13\n21\n34\n45\n74\n5\n", run_res.stdout);
+    }
+}
+
 test "codegen: two wide literals reused every iteration of a loop" {
     // The other side of the register budget: a 64-bit literal that does not fit
     // an imm32 and *is* read as an arithmetic operand still earns a register,
@@ -5510,6 +5695,64 @@ test "stdlib: expanded str and collections (trim, capitalize, join, queue, stack
     defer std.testing.allocator.free(run_res.stdout);
     try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
     try std.testing.expectEqualStrings("hi\nhi\nHello world\na-b\nq_full\n42\n99\nq_empty\n3\n", run_res.stdout);
+}
+
+test "stdlib: fast string search preserves byte offsets and replacement semantics" {
+    const src =
+        \\import std::str
+        \\fn main() -> i64 {
+        \\    printInt(str_index_of("", ""))
+        \\    printInt(str_count("banana", ""))
+        \\    println(str_replace("banana", "", "X"))
+        \\    printInt(str_index_of("banana", "nan"))
+        \\    printInt(str_index_of("aaaaaaab", "aaab"))
+        \\    printInt(str_index_of("banana", "xyz"))
+        \\    printInt(str_index_of("éclair", "a"))
+        \\    printInt(str_count("aaaaa", "aa"))
+        \\    printInt(str_count("banana", "ana"))
+        \\    printInt(str_count("ééé", "éé"))
+        \\    println(str_replace("banana", "ana", "X"))
+        \\    println(str_replace("a-b-a", "-", ""))
+        \\    println(str_replace("ééé", "éé", "X"))
+        \\    let large = str_repeat("abcdefghijklmnop", 64)
+        \\    let unicode_large = str_repeat("éa", 300)
+        \\    printInt(str_index_of(unicode_large, "aé"))
+        \\    printInt(str_index_of(large, "mnopabcdefghijkl"))
+        \\    printInt(str_index_of(large, "abcdefghijklmnopZ"))
+        \\    printInt(str_count(large, "abcdefghijklmnop"))
+        \\    let replaced = str_replace(large, "abcdefghijklmnop", "x")
+        \\    printInt(@string_len(replaced))
+        \\    printInt(@string_char_at(replaced, 63))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(src, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "stdlib_fast_search");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings("0\n0\nbanana\n2\n4\n-1\n4\n2\n1\n1\nbXna\naba\nXé\n2\n12\n-1\n64\n64\n120\n", run_res.stdout);
+}
+
+test "stdlib: Adler block reduction matches standard vectors across block boundaries" {
+    const src =
+        \\import std::hash
+        \\import std::str
+        \\fn main() -> i64 {
+        \\    printInt(crc32("123456789"))
+        \\    printInt(crc32c("123456789"))
+        \\    printInt(adler32("123456789"))
+        \\    printInt(adler32(""))
+        \\    printInt(adler32(str_repeat("a", 5553)))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(src, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "stdlib_fast_adler");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings("3421780262\n3808858755\n152961502\n1\n2143107210\n", run_res.stdout);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -8433,40 +8676,40 @@ test "@win_attn_fwd_f64 / @win_attn_bwd_f64 native: window attention matches the
 test "@dwconv1d_fwd_f64 / @win_attn_fwd_f64 native: bad arguments die with SIGILL" {
     const cases = [_]struct { name: []const u8, src: []const u8 }{
         .{ .name = "dwconv_alias", .src =
-            \\fn main() -> i64 {
-            \\    let x = @malloc(8 * 8) as *f64
-            \\    let w = @malloc(8 * 8) as *f64
-            \\    @dwconv1d_fwd_f64(x, w, x, 4, 2, 2)
-            \\    return 0
-            \\}
+        \\fn main() -> i64 {
+        \\    let x = @malloc(8 * 8) as *f64
+        \\    let w = @malloc(8 * 8) as *f64
+        \\    @dwconv1d_fwd_f64(x, w, x, 4, 2, 2)
+        \\    return 0
+        \\}
         },
         .{ .name = "dwconv_win", .src =
-            \\fn main() -> i64 {
-            \\    let x = @malloc(8 * 8) as *f64
-            \\    let w = @malloc(8 * 8) as *f64
-            \\    let o = @malloc(8 * 8) as *f64
-            \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 65)
-            \\    return 0
-            \\}
+        \\fn main() -> i64 {
+        \\    let x = @malloc(8 * 8) as *f64
+        \\    let w = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @dwconv1d_fwd_f64(x, w, o, 4, 2, 65)
+        \\    return 0
+        \\}
         },
         .{ .name = "attn_dims", .src =
-            \\fn main() -> i64 {
-            \\    let q = @malloc(8 * 8) as *f64
-            \\    let k = @malloc(8 * 8) as *f64
-            \\    let v = @malloc(8 * 8) as *f64
-            \\    let o = @malloc(8 * 8) as *f64
-            \\    @win_attn_fwd_f64(q, k, v, o, 1, 0 | (2 << 16) | (2 << 32))
-            \\    return 0
-            \\}
+        \\fn main() -> i64 {
+        \\    let q = @malloc(8 * 8) as *f64
+        \\    let k = @malloc(8 * 8) as *f64
+        \\    let v = @malloc(8 * 8) as *f64
+        \\    let o = @malloc(8 * 8) as *f64
+        \\    @win_attn_fwd_f64(q, k, v, o, 1, 0 | (2 << 16) | (2 << 32))
+        \\    return 0
+        \\}
         },
         .{ .name = "attn_alias", .src =
-            \\fn main() -> i64 {
-            \\    let q = @malloc(8 * 8) as *f64
-            \\    let k = @malloc(8 * 8) as *f64
-            \\    let v = @malloc(8 * 8) as *f64
-            \\    @win_attn_fwd_f64(q, k, v, v, 1, 2 | (2 << 16) | (2 << 32))
-            \\    return 0
-            \\}
+        \\fn main() -> i64 {
+        \\    let q = @malloc(8 * 8) as *f64
+        \\    let k = @malloc(8 * 8) as *f64
+        \\    let v = @malloc(8 * 8) as *f64
+        \\    @win_attn_fwd_f64(q, k, v, v, 1, 2 | (2 << 16) | (2 << 32))
+        \\    return 0
+        \\}
         },
     };
     for (cases) |c| {

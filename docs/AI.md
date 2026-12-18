@@ -72,14 +72,15 @@ Field semantics:
 | `example` | complete program; compiled and executed by `zig build test` |
 | `avoid` / `prefer` | do-not-emit spellings and their canonical replacement |
 
-Fifteen habits from other ecosystems are rejected by this compiler and are the
-most common cause of wasted generation attempts — see
+Common habits from other ecosystems that this compiler rejects are a frequent
+cause of wasted generation attempts — see
 `lir explain limitations` and `--status=unsupported`:
 
 `async/await`, `unsafe { }`, `asm(...)`, `extern fn`, `mod x`, `i128`, `char`,
 nested `fn`, `fn(x){}` closures, labelled loops, `for i, v in arr`,
-`a[..]` slicing, `{x:#x}` format specs, struct-typed struct fields,
-`Option<Option<T>>` (`>>` is a shift token), `not x`, implicit numeric widening,
+`a[..]` slicing, `{x:#x}` format specs, struct-typed struct fields, nested
+indexing such as `a[1][0]` without an intermediate binding, `not x`,
+implicit numeric widening,
 `pure fn`/`requires`/`ensures`, and same-scope shadowing.
 
 ---

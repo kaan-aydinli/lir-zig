@@ -51,9 +51,11 @@ limit; compiler paths are resolved before changing the working directory.
 2. **Optimization coverage:** CLI `build`, `run`, and `test` now honor `-O0`
    instead of silently promoting it to `-O2`. Continue extending the optimization
    matrix to advanced features and error paths before making performance claims.
-3. **IR verification:** structural verification is present, but needs a systematic
-   audit of register definitions/dominance, phi predecessor correspondence,
-   terminators, call signatures, and consistency with backend frame limits.
+3. **IR verification:** `ir_verify.zig` now checks structure, terminators,
+   definition-before-use, must-reach definitions, and phi/predecessor
+   correspondence. Continue auditing instruction-specific typing, call
+   signatures, and consistency with backend frame limits; the verifier is not a
+   proof of backend correctness.
 4. **Safety claims:** full ownership/lifetime checking is explicitly unfinished.
    Audit each README safety claim with positive and negative runtime tests for
    each backend before treating it as a language-wide guarantee.
@@ -74,10 +76,11 @@ The structural IR verifier now rejects every nonzero destination, operand, or
 call/phi argument register whose index is outside that function's declared
 virtual-register table. This check runs before and after optimization and prevents
 malformed IR from reaching register allocation/code generation with an invalid
-index. It does not yet verify definition-before-use, dominance, or complete phi
-predecessor correspondence; those remain explicit audit items. A negative unit
-test covers an out-of-range destination, and the ReleaseFast compiler plus the
-backend/core/CLI/call/project/browser suites pass after the change.
+index. At the time, definition-before-use, dominance, and complete phi/predecessor
+correspondence remained open. The current verifier has since added
+definition-before-use, must-reach (generalized dominance), and phi/predecessor
+checks; continue auditing instruction-specific typing and call signatures. The
+original negative unit test still covers an out-of-range destination.
 
 ## Second development pass: optimization and execution parity
 

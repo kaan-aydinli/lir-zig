@@ -112,6 +112,38 @@ class CoreTests(unittest.TestCase):
                             self.assertEqual(result.returncode, 0, result.stderr)
                             self.assertEqual(result.stdout, expected)
 
+    def test_nested_generic_types_preserve_right_shift_operators(self):
+        expected = "82\n81\n80\n79\n"
+        with tempfile.TemporaryDirectory(prefix="lir-nested-generics-") as temp:
+            for backend in BACKENDS:
+                for level in LEVELS:
+                    with self.subTest(backend=backend, level=level):
+                        args = ["run", str(EXAMPLES / "nested-generics.lir"), level,
+                                "--backend=" + backend]
+                        if backend == "wasm":
+                            args.append("--target=wasm32-wasi")
+                        result = self.invoke(temp, *args)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout, expected)
+
+    def test_deep_nested_match_patterns_do_not_overflow_parser_stack(self):
+        depth = 10
+        nested_type = "Option<" * depth + "i64" + ">" * depth
+        nested_value = "Some(" * depth + "41" + ")" * depth
+        pattern = "Some(" * depth + "value" + ")" * depth
+        source = f"""fn main() -> i64 {{
+    let nested: {nested_type} = {nested_value}
+    printInt(match nested {{ {pattern} => value + 1, _ => 0 }})
+    return 0
+}}
+"""
+        with tempfile.TemporaryDirectory(prefix="lir-deep-pattern-") as temp:
+            source_path = pathlib.Path(temp) / "deep-pattern.lir"
+            source_path.write_text(source)
+            result = self.invoke(temp, "run", str(source_path), "--backend=vm")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "42\n")
+
     def test_invalid_patterns_and_types(self):
         cases = (
             ("guard_type", 'fn main() -> i64 { return match 1 { 1 if 5 => 1, _ => 0 } }', "guard must be bool"),
