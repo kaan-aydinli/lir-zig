@@ -869,23 +869,67 @@ pub const str_src =
     \\    return @const_time_eq(@ptr_add(s, sn - xn), suffix, xn)
     \\}
     \\
+    \\fn str_build_skip_table(needle: string, skip: *i64) {
+    \\    let nn = @string_len(needle)
+    \\    var i: i64 = 0
+    \\    while i < 256 {
+    \\        skip[i] = nn
+    \\        i += 1
+    \\    }
+    \\    i = 0
+    \\    while i < nn - 1 {
+    \\        skip[needle.ptr[i] & 255] = nn - 1 - i
+    \\        i += 1
+    \\    }
+    \\}
+    \\
+    \\fn str_find_from(s: string, needle: string, skip: *i64, start: i64) -> i64 {
+    \\    let sn = @string_len(s)
+    \\    let nn = @string_len(needle)
+    \\    if nn == 0 { return start }
+    \\    if start < 0 or nn > sn { return -1 }
+    \\    let limit = sn - nn
+    \\    if start > limit { return -1 }
+    \\    var i = start
+    \\    while i <= limit {
+    \\        var j = nn - 1
+    \\        while j >= 0 and s.ptr[i + j] == needle.ptr[j] {
+    \\            j -= 1
+    \\        }
+    \\        if j < 0 { return i }
+    \\        var step = skip[s.ptr[i + nn - 1] & 255]
+    \\        if step < 1 { step = 1 }
+    \\        i += step
+    \\    }
+    \\    return -1
+    \\}
+    \\
+    \\fn str_index_of_bmh(s: string, needle: string) -> i64 {
+    \\    var skip = [0; 256]
+    \\    str_build_skip_table(needle, &skip[0])
+    \\    return str_find_from(s, needle, &skip[0], 0)
+    \\}
+    \\
     \\fn str_index_of(s: string, needle: string) -> i64 {
     \\    let sn = @string_len(s)
     \\    let nn = @string_len(needle)
     \\    if nn == 0 { return 0 }
     \\    if nn > sn { return -1 }
-    \\    let limit = sn - nn
-    \\    var i: i64 = 0
-    \\    while i <= limit {
-    \\        var j: i64 = 0
-    \\        while j < nn {
-    \\            if @string_char_at(s, i + j) != @string_char_at(needle, j) { break }
-    \\            j += 1
+    \\    if nn == 1 or sn < 512 {
+    \\        let limit = sn - nn
+    \\        var i: i64 = 0
+    \\        while i <= limit {
+    \\            var j: i64 = 0
+    \\            while j < nn {
+    \\                if @string_char_at(s, i + j) != @string_char_at(needle, j) { break }
+    \\                j += 1
+    \\            }
+    \\            if j == nn { return i }
+    \\            i += 1
     \\        }
-    \\        if j == nn { return i }
-    \\        i += 1
+    \\        return -1
     \\    }
-    \\    return -1
+    \\    return str_index_of_bmh(s, needle)
     \\}
     \\
     \\fn str_contains(s: string, needle: string) -> bool {
@@ -1970,10 +2014,14 @@ pub const hash_src =
     \\    let mod_val: i64 = 65521
     \\    var i: i64 = 0
     \\    while i < n {
-    \\        let ch = @string_char_at(s, i) & 255
-    \\        a = (a + ch) % mod_val
-    \\        b = (b + a) % mod_val
-    \\        i += 1
+    \\        let block_end = if n - i > 5552 { i + 5552 } else { n }
+    \\        while i < block_end {
+    \\            a += @string_char_at(s, i) & 255
+    \\            b += a
+    \\            i += 1
+    \\        }
+    \\        a %= mod_val
+    \\        b %= mod_val
     \\    }
     \\    return ((b << 16) | a) & 4294967295
     \\}

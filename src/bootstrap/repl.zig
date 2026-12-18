@@ -419,7 +419,7 @@ fn dumpReplExprAst(alloc: std.mem.Allocator, expr: []const u8) void {
     var diag = diag_mod.DiagList.init();
     const lexer = alloc.create(lexer_mod.Lexer) catch return;
     defer alloc.destroy(lexer);
-    lexer.* = lexer_mod.Lexer.init(wrap);
+    lexer.initInPlace(wrap);
     lexer.tokenize();
 
     const ast = alloc.create(parser_mod.AST) catch return;

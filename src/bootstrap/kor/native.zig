@@ -432,6 +432,12 @@ pub const IRCodegen = struct {
     /// write the result over a value the generic `.select` path still reads.
     vreg_abs_alias: [MAX_VREGS]u16 = undefined,
     vreg_pref_hw_reg: [MAX_VREGS]u8 = undefined,
+    /// Marks a `.shr` that starts the native `x ^ (x >> 32) ^ next` fusion.
+    /// The allocator aliases the final XOR result to x; emission replaces the
+    /// four-instruction IR chain with the reordered in-place sequence.
+    vreg_fused_xor_start: [MAX_VREGS]bool = undefined,
+    /// For each fused result, the product register it can reuse.
+    vreg_fused_xor_product: [MAX_VREGS]u16 = undefined,
     /// Magic multipliers of constant divisors used inside a loop, parked in a
     /// callee-saved register for the whole function (one `movabs` at entry
     /// instead of one per division).
@@ -2066,6 +2072,117 @@ pub const IRCodegen = struct {
     // never disagree about whether an instruction exists; a disagreement would
     // read a vreg the allocator was told to skip.
 
+    const FusedXor32 = struct {
+        shift_op: IROp,
+        product: u16,
+        shift: u16,
+        partial: u16,
+        index_step: u16,
+        index_base: u16,
+        index_imm: i32,
+        result: u16,
+        skip_count: u8,
+    };
+
+    /// Match the native-friendly chain `product >> 32`, XOR that with product,
+    /// add a nearby loop index, and XOR again. The four IR instructions can be
+    /// emitted as `lea index+imm, tmp; xor product,tmp; sar/shr product,32;
+    /// xor tmp,product`, avoiding a copy of product for the shift.
+    fn matchFusedXor32(self: *const IRCodegen, blk: *const IRBlock, ii: usize) ?FusedXor32 {
+        if (ii + 2 >= blk.inst_count) return null;
+        const shift = blk.insts[ii];
+        const partial = blk.insts[ii + 1];
+        var index_pos = ii + 2;
+        // The unroller often materializes the small addend immediately before
+        // its use. It is safe to jump over that definition only when ordinary
+        // codegen would elide it and rematerialize at any other use.
+        while (index_pos < blk.inst_count) : (index_pos += 1) {
+            const between = blk.insts[index_pos];
+            if (between.op != .const_int) break;
+            if (between.dest == 0 or between.dest >= MAX_VREGS or !self.vreg_elided_const[between.dest]) return null;
+        }
+        if (index_pos + 1 >= blk.inst_count or index_pos - ii > 253) return null;
+        const index = blk.insts[index_pos];
+        const result = blk.insts[index_pos + 1];
+        if ((shift.op != .shr and shift.op != .ushr) or shift.dest == 0 or shift.dest >= MAX_VREGS or
+            shift.src1 == 0 or shift.src1 >= MAX_VREGS or shift.src2 == 0 or shift.src2 >= MAX_VREGS or
+            !self.vreg_const_known[shift.src2] or self.vreg_const_imm[shift.src2] != 32)
+        {
+            return null;
+        }
+        if (partial.op != .bit_xor or partial.dest == 0 or partial.dest >= MAX_VREGS or
+            !((partial.src1 == shift.src1 and partial.src2 == shift.dest) or
+            (partial.src2 == shift.src1 and partial.src1 == shift.dest)))
+        {
+            return null;
+        }
+        if (index.op != .add or index.dest == 0 or index.dest >= MAX_VREGS or
+            result.op != .bit_xor or result.dest == 0 or result.dest >= MAX_VREGS or
+            !((result.src1 == partial.dest and result.src2 == index.dest) or
+            (result.src2 == partial.dest and result.src1 == index.dest)))
+        {
+            return null;
+        }
+
+        const lhs_const = index.src1 > 0 and index.src1 < MAX_VREGS and self.vreg_const_known[index.src1];
+        const rhs_const = index.src2 > 0 and index.src2 < MAX_VREGS and self.vreg_const_known[index.src2];
+        if (lhs_const == rhs_const) return null;
+        const base = if (lhs_const) index.src2 else index.src1;
+        const imm_v = if (lhs_const) index.src1 else index.src2;
+        if (base == 0 or base >= MAX_VREGS or base == shift.dest or base == partial.dest or
+            base == index.dest or base == result.dest or self.vreg_elided_const[base] or self.vreg_fold_away[base])
+        {
+            return null;
+        }
+        const imm = self.vreg_const_imm[imm_v];
+        if (imm < std.math.minInt(i32) or imm > std.math.maxInt(i32)) return null;
+        return .{
+            .shift_op = shift.op,
+            .product = shift.src1,
+            .shift = shift.dest,
+            .partial = partial.dest,
+            .index_step = index.dest,
+            .index_base = base,
+            .index_imm = @intCast(imm),
+            .result = result.dest,
+            .skip_count = @intCast(index_pos - ii + 2),
+        };
+    }
+
+    fn emitFusedXor32(self: *IRCodegen, fusion: FusedXor32) void {
+        var taken: u16 = 0;
+        const product_reg: u8 = if (self.vregPhys(fusion.product)) |r|
+            r
+        else blk: {
+            const r = self.pickScratchReg(taken);
+            self.loadVregToReg(fusion.product, r);
+            break :blk r;
+        };
+        taken |= @as(u16, 1) << @intCast(product_reg);
+
+        const index_reg: u8 = if (fusion.index_base == fusion.product)
+            product_reg
+        else if (self.vregPhys(fusion.index_base)) |r|
+            r
+        else blk: {
+            const r = self.pickScratchReg(taken);
+            self.loadVregToReg(fusion.index_base, r);
+            break :blk r;
+        };
+        taken |= @as(u16, 1) << @intCast(index_reg);
+
+        const temp_reg = self.pickScratchReg(taken);
+        self.emitLeaRegDisp(temp_reg, index_reg, fusion.index_imm);
+        self.emitBinRegReg(.bit_xor, temp_reg, product_reg);
+        const subop: u8 = if (fusion.shift_op == .shr) 7 else 5;
+        self.emit8(if (product_reg >= 8) 0x49 else 0x48);
+        self.emit8(0xC1);
+        self.emit8(0xC0 | (subop << 3) | (product_reg & 7));
+        self.emit8(32);
+        self.emitBinRegReg(.bit_xor, product_reg, temp_reg);
+        self.storeRegToVreg(product_reg, fusion.result);
+    }
+
     /// How often each vreg is read anywhere in the function.
     fn countVregUses(ir_fn: *const IRFn, out: *[MAX_VREGS]u16) void {
         const n: usize = @min(@as(usize, ir_fn.vreg_count) + 2, MAX_VREGS);
@@ -2501,6 +2618,8 @@ pub const IRCodegen = struct {
         @memset(self.vreg_copy_hint[0..n_vregs], 0);
         @memset(self.vreg_abs_alias[0..n_vregs], 0);
         @memset(self.vreg_pref_hw_reg[0..n_vregs], NO_REG);
+        @memset(self.vreg_fused_xor_start[0..n_vregs], false);
+        @memset(self.vreg_fused_xor_product[0..n_vregs], 0);
 
         self.pending_keep_const_count = 0;
         self.analyzeElidedConsts(ir_fn);
@@ -2559,6 +2678,61 @@ pub const IRCodegen = struct {
             const blk = &ir_fn.blocks[bi];
             for (0..blk.inst_count) |ii| {
                 const inst = blk.insts[ii];
+                if (self.matchFusedXor32(blk, ii)) |fusion| {
+                    const usable = vreg_use_cnt[fusion.product] == 2 and
+                        vreg_use_cnt[fusion.shift] == 1 and
+                        vreg_use_cnt[fusion.partial] == 1 and
+                        vreg_use_cnt[fusion.index_step] == 1 and
+                        self.vreg_def_cnt[fusion.product] == 1 and
+                        self.vreg_def_cnt[fusion.shift] == 1 and
+                        self.vreg_def_cnt[fusion.partial] == 1 and
+                        self.vreg_def_cnt[fusion.index_step] == 1 and
+                        self.vreg_def_cnt[fusion.result] == 1 and
+                        !self.vreg_elided_const[fusion.product] and
+                        !self.vreg_elided_const[fusion.result] and
+                        !vreg_fused_skip[fusion.product] and
+                        !vreg_fused_skip[fusion.shift] and
+                        !vreg_fused_skip[fusion.partial] and
+                        !vreg_fused_skip[fusion.index_step] and
+                        !vreg_fused_skip[fusion.result] and
+                        !vreg_fused_skip[fusion.index_base] and
+                        in_place_alias[fusion.result] == 0 and
+                        self.vreg_fused_xor_product[fusion.result] == 0;
+                    if (usable) {
+                        var product_root = fusion.product;
+                        var alias_hops: usize = 0;
+                        while (product_root < MAX_VREGS and in_place_alias[product_root] != 0 and alias_hops < MAX_VREGS) : (alias_hops += 1) {
+                            product_root = in_place_alias[product_root];
+                        }
+                        if (product_root != 0 and product_root < MAX_VREGS and alias_hops < MAX_VREGS) {
+                            vreg_fused_skip[fusion.shift] = true;
+                            vreg_fused_skip[fusion.partial] = true;
+                            vreg_fused_skip[fusion.index_step] = true;
+                            self.vreg_fused_xor_start[fusion.shift] = true;
+                            self.vreg_fused_xor_product[fusion.result] = product_root;
+                            in_place_alias[fusion.result] = product_root;
+
+                            // If the fused result feeds a multiply immediately, the
+                            // x86 two-address multiply can overwrite the same product
+                            // register too. This removes the multiply's input-to-
+                            // destination copy between unrolled hash steps.
+                            const mul_pos = ii + fusion.skip_count;
+                            if (mul_pos < blk.inst_count) {
+                                const mul = blk.insts[mul_pos];
+                                if (mul.op == .mul and mul.dest > 0 and mul.dest < MAX_VREGS and
+                                    (mul.src1 == fusion.result or mul.src2 == fusion.result) and
+                                    vreg_use_cnt[fusion.result] == 1 and self.vreg_def_cnt[mul.dest] == 1 and
+                                    mul.dest != product_root and !self.vreg_elided_const[mul.dest] and
+                                    !vreg_fused_skip[mul.dest] and in_place_alias[mul.dest] == 0 and
+                                    self.vreg_fused_xor_product[mul.dest] == 0)
+                                {
+                                    in_place_alias[mul.dest] = product_root;
+                                    self.vreg_fused_xor_product[mul.dest] = product_root;
+                                }
+                            }
+                        }
+                    }
+                }
                 if (inst.op == .copy and inst.dest > 0 and inst.dest < MAX_VREGS and
                     inst.src1 > 0 and inst.src1 < MAX_VREGS and !self.vreg_elided_const[inst.src1])
                 {
@@ -2615,7 +2789,7 @@ pub const IRCodegen = struct {
                         while (q < blk.inst_count) : (q += 1) {
                             const nq = blk.insts[q];
                             if (nq.op == .copy and nq.dest == two_addr_s1 and nq.src1 == inst.dest) {
-                                in_place_alias[inst.dest] = two_addr_s1;
+                                if (in_place_alias[inst.dest] == 0) in_place_alias[inst.dest] = two_addr_s1;
                                 break;
                             }
                             if (nq.dest == two_addr_s1 or nq.dest == inst.dest) break;
@@ -2890,6 +3064,19 @@ pub const IRCodegen = struct {
             }
         }
 
+        // A fused result occupies the product's physical register from the
+        // product definition through every use of the final XOR result. Merge
+        // those intervals after loop extension, so no intervening vreg is
+        // assigned to the register that emission will mutate in place.
+        for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |rv| {
+            const product = self.vreg_fused_xor_product[rv];
+            if (product == 0 or product >= MAX_VREGS) continue;
+            if (self.vreg_start[rv] > self.vreg_end[rv] or self.vreg_start[product] > self.vreg_end[product]) continue;
+            self.vreg_start[product] = @min(self.vreg_start[product], self.vreg_start[rv]);
+            self.vreg_end[product] = @max(self.vreg_end[product], self.vreg_end[rv]);
+            vreg_weight[product] +|= vreg_weight[rv];
+        }
+
         // Apply the absolute-value aliases now that every range is final. `x`
         // must die at the select - the fused form writes the result over it -
         // and its range then becomes the pair's range, so one register covers
@@ -2943,7 +3130,10 @@ pub const IRCodegen = struct {
             // pushes a real value out.
             if (in_place_alias[v] != 0 or abs_alias[v] != 0) continue;
             for (call_positions[0..call_pos_count]) |cp| {
-                if (self.vreg_start[v] <= cp and cp < self.vreg_end[v]) {
+                // A result defined by this call is live after the call, not
+                // across it. Its start position equals cp; only values already
+                // live before the call can be clobbered by it.
+                if (self.vreg_start[v] < cp and cp < self.vreg_end[v]) {
                     self.vreg_crosses_call[v] = true;
                     break;
                 }
@@ -2977,6 +3167,28 @@ pub const IRCodegen = struct {
             for (0..blk.inst_count) |ii| {
                 const inst = blk.insts[ii];
                 if (inst.op == .call) {
+                    // The ABI already returns a scalar in RAX. If its sole use
+                    // is the next commutative add into the other operand, keep
+                    // it there and consume it directly instead of copying it to
+                    // an allocator register. The adjacency and unique-definition
+                    // checks ensure no generated instruction can clobber RAX in
+                    // between.
+                    if (inst.dest > 0 and inst.dest < MAX_VREGS and ii + 1 < blk.inst_count and
+                        self.vreg_def_cnt[inst.dest] == 1 and !self.vreg_elided_const[inst.dest] and
+                        self.vreg_pref_hw_reg[inst.dest] == NO_REG and self.vreg_copy_hint[inst.dest] == 0)
+                    {
+                        const call_pos = block_start_pos[bi] + @as(u32, @intCast(ii));
+                        const next = blk.insts[ii + 1];
+                        if (next.op == .add and self.vreg_start[inst.dest] == call_pos and
+                            self.vreg_last_use[inst.dest] == call_pos + 1)
+                        {
+                            const other = if (next.src1 == inst.dest) next.src2 else if (next.src2 == inst.dest) next.src1 else 0;
+                            if (other > 0 and other < MAX_VREGS and other != inst.dest and next.dest == other) {
+                                self.vreg_pref_hw_reg[inst.dest] = 0;
+                            }
+                        }
+                    }
+
                     for (0..@min(inst.arg_count, ARG_REGS.len)) |ai| {
                         const av = inst.args[ai];
                         if (av > 0 and av < MAX_VREGS and !self.vreg_crosses_call[av]) {
@@ -3134,6 +3346,12 @@ pub const IRCodegen = struct {
         for (order[0..order_count]) |cur_v| {
             if (self.vreg_elided_const[cur_v]) continue;
             const cur_s = self.vreg_start[cur_v];
+
+            // RAX is reserved from ordinary allocation, but an immediately
+            // consumed call result may use it as its return-value home. Release
+            // that short-lived assignment once its inclusive interval is past.
+            const rax_owner = reg_owner[0];
+            if (rax_owner != 0 and self.vreg_end[rax_owner] < cur_s) reg_owner[0] = 0;
 
             for (ALL_ALLOC_REGS) |r| {
                 const own = reg_owner[r];
@@ -5251,9 +5469,9 @@ pub const IRCodegen = struct {
 
         self.emitBytes(&[_]u8{ 0x31, 0xC9 }); // xor ecx,ecx
         self.emitBytes(&[_]u8{ 0x0F, 0x01, 0xD0 }); // xgetbv: xcr0
-        self.emitBytes(&[_]u8{ 0x25 });
+        self.emitBytes(&[_]u8{0x25});
         self.emit32(0xE6); // and eax, XMM | YMM | opmask | ZMM_hi256 | hi16_ZMM
-        self.emitBytes(&[_]u8{ 0x3D });
+        self.emitBytes(&[_]u8{0x3D});
         self.emit32(0xE6); // cmp eax, all required state bits
         const no_zmm_state = self.emitJccReloc(0x5, .code_offset, 0, 0); // jnz done
 
@@ -6096,6 +6314,23 @@ pub const IRCodegen = struct {
             while (ii < blk.inst_count) {
                 const cur_pos = block_base_pos[bi] + ii;
                 const inst = blk.insts[ii];
+
+                // Fold `product >> 32`, `product ^ shifted`, `index + imm`,
+                // and the final XOR into an in-place sequence. The first XOR,
+                // shift, and index temporary were removed from the allocator by
+                // the matching analysis; the final result shares product's GPR.
+                if ((inst.op == .shr or inst.op == .ushr) and inst.dest > 0 and inst.dest < MAX_VREGS and
+                    self.vreg_fused_xor_start[inst.dest])
+                {
+                    const fusion = self.matchFusedXor32(blk, @intCast(ii)) orelse {
+                        self.invalid_reference = true;
+                        return;
+                    };
+                    self.cur_inst_pos = cur_pos;
+                    self.emitFusedXor32(fusion);
+                    ii += fusion.skip_count;
+                    continue;
+                }
 
                 // planAddrFolds folded this value into a later memory operand:
                 // the addressing mode computes it, so there is nothing to emit
@@ -10196,141 +10431,204 @@ pub const IRCodegen = struct {
                 if (inst.op == .call_vec_axpy and inst.imm == 5) {
                     self.emitVecAdd(inst, fi);
                 } else {
-                // Portable, sequential fallback. Prove both complete spans
-                // before touching memory; do not assume AVX or FMA support.
-                const axpy = inst.op == .call_vec_axpy;
-                const scaled_axpy = axpy and inst.imm == 4;
-                const scaled_dot = !axpy and inst.imm == 3;
-                const n_arg: usize = if (scaled_axpy) 4 else if (axpy or scaled_dot) 3 else 2;
-                const other_arg: usize = if (axpy) 2 else 1;
-                self.loadVregToReg(inst.args[n_arg], 1);
-                self.emit8(0x48);
-                self.emit8(0x85);
-                self.emit8(0xC9); // test rcx,rcx
-                const empty = self.emitJccReloc(0xE, .code_offset, 0, fi); // jle
-                // n*8 must fit in a positive signed span.
-                self.mov64imm(0, 0x0FFF_FFFF_FFFF_FFFF);
-                self.emit8(0x48);
-                self.emit8(0x39);
-                self.emit8(0xC1); // cmp rcx,rax
-                const size_ok = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
-                self.emit8(0x0F);
-                self.emit8(0x0B);
-                self.relocs[size_ok].target_id = self.code_len;
-                self.emit8(0x48);
-                self.emit8(0xC1);
-                self.emit8(0xE1);
-                self.emit8(0x03); // shl rcx,3
-                self.loadVregToReg(inst.args[0], 0);
-                self.emitCheckPtrSpanCachedRegs(0, 1);
-                self.loadVregToReg(inst.args[other_arg], 0);
-                self.emitCheckPtrSpanCachedRegs(0, 1);
-                self.loadVregToReg(inst.args[0], 7);
-                self.loadVregToReg(inst.args[other_arg], 6);
-                self.loadVregToReg(inst.args[n_arg], 1);
-                if (scaled_dot) {
-                    self.loadVregToReg(inst.args[2], 2);
-                    self.emitBytes(&[_]u8{ 0x66, 0x48, 0x0F, 0x6E, 0xDA }); // movq xmm3,rdx
-                    self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x14, 0xDB }); // unpcklpd xmm3,xmm3
-                }
-                var no_tail_reloc: ?u32 = null;
-                var dot_no_tail_reloc: ?u32 = null;
-                var avx512_to_sse: ?u32 = null;
-                if (axpy) {
-                    self.loadVregToReg(inst.args[1], 0);
-                    self.emit8(0x66);
+                    // Portable, sequential fallback. Prove both complete spans
+                    // before touching memory; do not assume AVX or FMA support.
+                    const axpy = inst.op == .call_vec_axpy;
+                    const scaled_axpy = axpy and inst.imm == 4;
+                    const scaled_dot = !axpy and inst.imm == 3;
+                    const n_arg: usize = if (scaled_axpy) 4 else if (axpy or scaled_dot) 3 else 2;
+                    const other_arg: usize = if (axpy) 2 else 1;
+                    self.loadVregToReg(inst.args[n_arg], 1);
                     self.emit8(0x48);
-                    self.emit8(0x0F);
-                    self.emit8(0x6E);
-                    self.emit8(0xC0); // xmm0=scale
-                    if (scaled_axpy) {
-                        self.loadVregToReg(inst.args[3], 0);
-                        self.emitBytes(&[_]u8{ 0x66, 0x48, 0x0F, 0x6E, 0xE0 }); // movq xmm4,rax (second scale)
-                    }
-                    // A forward-overlapping destination observes earlier writes;
-                    // that case must retain the scalar loop's ordering.
+                    self.emit8(0x85);
+                    self.emit8(0xC9); // test rcx,rcx
+                    const empty = self.emitJccReloc(0xE, .code_offset, 0, fi); // jle
+                    // n*8 must fit in a positive signed span.
+                    self.mov64imm(0, 0x0FFF_FFFF_FFFF_FFFF);
                     self.emit8(0x48);
                     self.emit8(0x39);
-                    self.emit8(0xF7); // cmp rdi,rsi
-                    const safe_order = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
-                    self.movRegReg(0, 7);
-                    self.emit8(0x48);
-                    self.emit8(0x29);
-                    self.emit8(0xF0); // sub rax,rsi
-                    self.movRegReg(2, 1);
+                    self.emit8(0xC1); // cmp rcx,rax
+                    const size_ok = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
+                    self.emit8(0x0F);
+                    self.emit8(0x0B);
+                    self.relocs[size_ok].target_id = self.code_len;
                     self.emit8(0x48);
                     self.emit8(0xC1);
-                    self.emit8(0xE2);
-                    self.emit8(0x03); // shl rdx,3
-                    self.emit8(0x48);
-                    self.emit8(0x39);
-                    self.emit8(0xD0); // cmp rax,rdx
-                    const overlap = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
-                    self.relocs[safe_order].target_id = self.code_len;
-                    if (self.cpu_simd_dispatch and inst.imm != 1) {
-                        // AVX-512F processes eight f64 values per ZMM instruction.
-                        // Keep very short spans on the AVX2/SSE2 paths, preserve
-                        // source rounding (separate muls and add), and go directly
-                        // to the SSE tail after the ZMM loop. `imm = 1` retains its
-                        // existing FMA-specific dispatch below.
-                        self.emitBytes(&[_]u8{ 0x80, 0x3C, 0x25 });
-                        self.emit32(@intCast(DATA_VADDR + 0xBA));
-                        self.emit8(0);
-                        const no_avx512 = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x10 }); // cmp rcx,16
-                        const short_avx512 = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb AVX2
-                        self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xC0 }); // vbroadcastsd zmm0,xmm0
-                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xE4 }); // vbroadcastsd zmm4,xmm4
-                        const avx512_loop = self.code_len;
-                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x08 }); // cmp rcx,8
-                        const avx512_tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb tail
-                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0x10, 0x0E }); // vmovupd zmm1,[rsi]
-                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x59, 0xC8 }); // vmulpd zmm1,zmm1,zmm0
-                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x59, 0xCC }); // vmulpd zmm1,zmm1,zmm4
-                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x58, 0x0F }); // vaddpd zmm1,zmm1,[rdi]
-                        self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0x11, 0x0F }); // vmovupd [rdi],zmm1
-                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC7, 0x40 }); // add rdi,64
-                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC6, 0x40 }); // add rsi,64
-                        self.emitBytes(&[_]u8{ 0x48, 0x83, 0xE9, 0x08 }); // sub rcx,8
-                        _ = self.emitJmpReloc(.code_offset, avx512_loop, fi);
-                        self.relocs[avx512_tail].target_id = self.code_len;
-                        self.emitBytes(&[_]u8{ 0xC5, 0xF8, 0x77 }); // vzeroupper before SSE2 tail
-                        avx512_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
-                        self.relocs[no_avx512].target_id = self.code_len;
-                        self.relocs[short_avx512].target_id = self.code_len;
+                    self.emit8(0xE1);
+                    self.emit8(0x03); // shl rcx,3
+                    self.loadVregToReg(inst.args[0], 0);
+                    self.emitCheckPtrSpanCachedRegs(0, 1);
+                    self.loadVregToReg(inst.args[other_arg], 0);
+                    self.emitCheckPtrSpanCachedRegs(0, 1);
+                    self.loadVregToReg(inst.args[0], 7);
+                    self.loadVregToReg(inst.args[other_arg], 6);
+                    self.loadVregToReg(inst.args[n_arg], 1);
+                    if (scaled_dot) {
+                        self.loadVregToReg(inst.args[2], 2);
+                        self.emitBytes(&[_]u8{ 0x66, 0x48, 0x0F, 0x6E, 0xDA }); // movq xmm3,rdx
+                        self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x14, 0xDB }); // unpcklpd xmm3,xmm3
                     }
-                    if (self.cpu_simd_dispatch) {
-                        // Runtime dispatch keeps one portable artifact: CPUs or
-                        // kernels without YMM state take the SSE2 path below.
-                        self.emit8(0x80);
-                        self.emit8(0x3C);
-                        self.emit8(0x25);
-                        self.emit32(@intCast(DATA_VADDR + 0xB8));
-                        self.emit8(0);
-                        const sse = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                        var fma_to_sse: ?u32 = null;
-                        if (inst.imm == 1) {
-                            // `imm = 1` is reserved for IR that explicitly permits
-                            // fused AXPY rounding. Automatic scalar AXPY uses `imm = 2`
-                            // and retains the source's separate multiply/add rounding.
+                    var no_tail_reloc: ?u32 = null;
+                    var dot_no_tail_reloc: ?u32 = null;
+                    var avx512_to_sse: ?u32 = null;
+                    if (axpy) {
+                        self.loadVregToReg(inst.args[1], 0);
+                        self.emit8(0x66);
+                        self.emit8(0x48);
+                        self.emit8(0x0F);
+                        self.emit8(0x6E);
+                        self.emit8(0xC0); // xmm0=scale
+                        if (scaled_axpy) {
+                            self.loadVregToReg(inst.args[3], 0);
+                            self.emitBytes(&[_]u8{ 0x66, 0x48, 0x0F, 0x6E, 0xE0 }); // movq xmm4,rax (second scale)
+                        }
+                        // A forward-overlapping destination observes earlier writes;
+                        // that case must retain the scalar loop's ordering.
+                        self.emit8(0x48);
+                        self.emit8(0x39);
+                        self.emit8(0xF7); // cmp rdi,rsi
+                        const safe_order = self.emitJccReloc(0x6, .code_offset, 0, fi); // jbe
+                        self.movRegReg(0, 7);
+                        self.emit8(0x48);
+                        self.emit8(0x29);
+                        self.emit8(0xF0); // sub rax,rsi
+                        self.movRegReg(2, 1);
+                        self.emit8(0x48);
+                        self.emit8(0xC1);
+                        self.emit8(0xE2);
+                        self.emit8(0x03); // shl rdx,3
+                        self.emit8(0x48);
+                        self.emit8(0x39);
+                        self.emit8(0xD0); // cmp rax,rdx
+                        const overlap = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar
+                        self.relocs[safe_order].target_id = self.code_len;
+                        if (self.cpu_simd_dispatch and inst.imm != 1) {
+                            // AVX-512F processes eight f64 values per ZMM instruction.
+                            // Keep very short spans on the AVX2/SSE2 paths, preserve
+                            // source rounding (separate muls and add), and go directly
+                            // to the SSE tail after the ZMM loop. `imm = 1` retains its
+                            // existing FMA-specific dispatch below.
+                            self.emitBytes(&[_]u8{ 0x80, 0x3C, 0x25 });
+                            self.emit32(@intCast(DATA_VADDR + 0xBA));
+                            self.emit8(0);
+                            const no_avx512 = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x10 }); // cmp rcx,16
+                            const short_avx512 = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb AVX2
+                            self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xC0 }); // vbroadcastsd zmm0,xmm0
+                            if (scaled_axpy) self.emitBytes(&[_]u8{ 0x62, 0xF2, 0xFD, 0x48, 0x19, 0xE4 }); // vbroadcastsd zmm4,xmm4
+                            const avx512_loop = self.code_len;
+                            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xF9, 0x08 }); // cmp rcx,8
+                            const avx512_tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb tail
+                            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0x10, 0x0E }); // vmovupd zmm1,[rsi]
+                            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x59, 0xC8 }); // vmulpd zmm1,zmm1,zmm0
+                            if (scaled_axpy) self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x59, 0xCC }); // vmulpd zmm1,zmm1,zmm4
+                            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xF5, 0x48, 0x58, 0x0F }); // vaddpd zmm1,zmm1,[rdi]
+                            self.emitBytes(&[_]u8{ 0x62, 0xF1, 0xFD, 0x48, 0x11, 0x0F }); // vmovupd [rdi],zmm1
+                            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC7, 0x40 }); // add rdi,64
+                            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xC6, 0x40 }); // add rsi,64
+                            self.emitBytes(&[_]u8{ 0x48, 0x83, 0xE9, 0x08 }); // sub rcx,8
+                            _ = self.emitJmpReloc(.code_offset, avx512_loop, fi);
+                            self.relocs[avx512_tail].target_id = self.code_len;
+                            self.emitBytes(&[_]u8{ 0xC5, 0xF8, 0x77 }); // vzeroupper before SSE2 tail
+                            avx512_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
+                            self.relocs[no_avx512].target_id = self.code_len;
+                            self.relocs[short_avx512].target_id = self.code_len;
+                        }
+                        if (self.cpu_simd_dispatch) {
+                            // Runtime dispatch keeps one portable artifact: CPUs or
+                            // kernels without YMM state take the SSE2 path below.
                             self.emit8(0x80);
                             self.emit8(0x3C);
                             self.emit8(0x25);
-                            self.emit32(@intCast(DATA_VADDR + 0xB9));
+                            self.emit32(@intCast(DATA_VADDR + 0xB8));
                             self.emit8(0);
-                            const no_fma = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                            // vbroadcastsd ymm0,xmm0
+                            const sse = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                            var fma_to_sse: ?u32 = null;
+                            if (inst.imm == 1) {
+                                // `imm = 1` is reserved for IR that explicitly permits
+                                // fused AXPY rounding. Automatic scalar AXPY uses `imm = 2`
+                                // and retains the source's separate multiply/add rounding.
+                                self.emit8(0x80);
+                                self.emit8(0x3C);
+                                self.emit8(0x25);
+                                self.emit32(@intCast(DATA_VADDR + 0xB9));
+                                self.emit8(0);
+                                const no_fma = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                                // vbroadcastsd ymm0,xmm0
+                                self.emit8(0xC4);
+                                self.emit8(0xE2);
+                                self.emit8(0x7D);
+                                self.emit8(0x19);
+                                self.emit8(0xC0);
+                                const fma_loop = self.code_len;
+                                self.emit8(0x48);
+                                self.emit8(0x83);
+                                self.emit8(0xF9);
+                                self.emit8(0x08);
+                                const fma_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                                self.emit8(0xC5);
+                                self.emit8(0xFD);
+                                self.emit8(0x10);
+                                self.emit8(0x0E); // vmovupd ymm1,[rsi]
+                                self.emit8(0xC5);
+                                self.emit8(0xFD);
+                                self.emit8(0x10);
+                                self.emit8(0x56);
+                                self.emit8(0x20); // vmovupd ymm2,[rsi+32]
+                                self.emit8(0xC4);
+                                self.emit8(0xE2);
+                                self.emit8(0xFD);
+                                self.emit8(0xA8);
+                                self.emit8(0x0F); // vfmadd213pd ymm1,ymm0,[rdi]
+                                self.emit8(0xC4);
+                                self.emit8(0xE2);
+                                self.emit8(0xFD);
+                                self.emit8(0xA8);
+                                self.emit8(0x57);
+                                self.emit8(0x20); // vfmadd213pd ymm2,ymm0,[rdi+32]
+                                self.emit8(0xC5);
+                                self.emit8(0xFD);
+                                self.emit8(0x11);
+                                self.emit8(0x0F); // vmovupd [rdi],ymm1
+                                self.emit8(0xC5);
+                                self.emit8(0xFD);
+                                self.emit8(0x11);
+                                self.emit8(0x57);
+                                self.emit8(0x20); // vmovupd [rdi+32],ymm2
+                                self.emit8(0x48);
+                                self.emit8(0x83);
+                                self.emit8(0xC7);
+                                self.emit8(0x40);
+                                self.emit8(0x48);
+                                self.emit8(0x83);
+                                self.emit8(0xC6);
+                                self.emit8(0x40);
+                                self.emit8(0x48);
+                                self.emit8(0x83);
+                                self.emit8(0xE9);
+                                self.emit8(0x08);
+                                _ = self.emitJmpReloc(.code_offset, fma_loop, fi);
+                                self.relocs[fma_tail].target_id = self.code_len;
+                                self.emit8(0xC5);
+                                self.emit8(0xF8);
+                                self.emit8(0x77); // vzeroupper
+                                fma_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
+                                self.relocs[no_fma].target_id = self.code_len;
+                            }
+                            // AVX2-only path for CPUs that lack FMA3.
                             self.emit8(0xC4);
                             self.emit8(0xE2);
                             self.emit8(0x7D);
                             self.emit8(0x19);
                             self.emit8(0xC0);
-                            const fma_loop = self.code_len;
+                            if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC4, 0xE2, 0x7D, 0x19, 0xE4 }); // vbroadcastsd ymm4,xmm4
+                            const avx_loop = self.code_len;
                             self.emit8(0x48);
                             self.emit8(0x83);
                             self.emit8(0xF9);
                             self.emit8(0x08);
-                            const fma_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                            const avx_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                            // Separate multiply and add retain scalar IEEE rounding.
                             self.emit8(0xC5);
                             self.emit8(0xFD);
                             self.emit8(0x10);
@@ -10340,17 +10638,25 @@ pub const IRCodegen = struct {
                             self.emit8(0x10);
                             self.emit8(0x56);
                             self.emit8(0x20); // vmovupd ymm2,[rsi+32]
-                            self.emit8(0xC4);
-                            self.emit8(0xE2);
-                            self.emit8(0xFD);
-                            self.emit8(0xA8);
-                            self.emit8(0x0F); // vfmadd213pd ymm1,ymm0,[rdi]
-                            self.emit8(0xC4);
-                            self.emit8(0xE2);
-                            self.emit8(0xFD);
-                            self.emit8(0xA8);
+                            self.emit8(0xC5);
+                            self.emit8(0xF5);
+                            self.emit8(0x59);
+                            self.emit8(0xC8); // vmulpd ymm1,ymm1,ymm0
+                            if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x59, 0xCC }); // vmulpd ymm1,ymm1,ymm4
+                            self.emit8(0xC5);
+                            self.emit8(0xED);
+                            self.emit8(0x59);
+                            self.emit8(0xD0); // vmulpd ymm2,ymm2,ymm0
+                            if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC5, 0xED, 0x59, 0xD4 }); // vmulpd ymm2,ymm2,ymm4
+                            self.emit8(0xC5);
+                            self.emit8(0xF5);
+                            self.emit8(0x58);
+                            self.emit8(0x0F); // vaddpd ymm1,ymm1,[rdi]
+                            self.emit8(0xC5);
+                            self.emit8(0xED);
+                            self.emit8(0x58);
                             self.emit8(0x57);
-                            self.emit8(0x20); // vfmadd213pd ymm2,ymm0,[rdi+32]
+                            self.emit8(0x20); // vaddpd ymm2,ymm2,[rdi+32]
                             self.emit8(0xC5);
                             self.emit8(0xFD);
                             self.emit8(0x11);
@@ -10372,368 +10678,297 @@ pub const IRCodegen = struct {
                             self.emit8(0x83);
                             self.emit8(0xE9);
                             self.emit8(0x08);
-                            _ = self.emitJmpReloc(.code_offset, fma_loop, fi);
-                            self.relocs[fma_tail].target_id = self.code_len;
+                            _ = self.emitJmpReloc(.code_offset, avx_loop, fi);
+                            self.relocs[avx_tail].target_id = self.code_len;
                             self.emit8(0xC5);
                             self.emit8(0xF8);
                             self.emit8(0x77); // vzeroupper
-                            fma_to_sse = self.emitJmpReloc(.code_offset, 0, fi);
-                            self.relocs[no_fma].target_id = self.code_len;
+                            const sse_tail = self.code_len;
+                            if (fma_to_sse) |reloc| self.relocs[reloc].target_id = sse_tail;
+                            if (avx512_to_sse) |reloc| self.relocs[reloc].target_id = sse_tail;
+                            self.relocs[sse].target_id = sse_tail;
                         }
-                        // AVX2-only path for CPUs that lack FMA3.
-                        self.emit8(0xC4);
-                        self.emit8(0xE2);
-                        self.emit8(0x7D);
-                        self.emit8(0x19);
-                        self.emit8(0xC0);
-                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC4, 0xE2, 0x7D, 0x19, 0xE4 }); // vbroadcastsd ymm4,xmm4
-                        const avx_loop = self.code_len;
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x14);
+                        self.emit8(0xC0); // unpcklpd xmm0,xmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x14, 0xE4 }); // unpcklpd xmm4,xmm4
+                        // Process four elements per branch with two independent
+                        // SSE2 registers, then leave the last 0..3 to the 2-wide
+                        // and scalar tails. Overlap was excluded above.
+                        const vector4_loop = self.code_len;
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xF9);
-                        self.emit8(0x08);
-                        const avx_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
-                        // Separate multiply and add retain scalar IEEE rounding.
-                        self.emit8(0xC5);
-                        self.emit8(0xFD);
+                        self.emit8(0x04); // cmp rcx,4
+                        const vector2_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x10);
-                        self.emit8(0x0E); // vmovupd ymm1,[rsi]
-                        self.emit8(0xC5);
-                        self.emit8(0xFD);
+                        self.emit8(0x0E); // movupd xmm1,[rsi]
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x10);
                         self.emit8(0x56);
-                        self.emit8(0x20); // vmovupd ymm2,[rsi+32]
-                        self.emit8(0xC5);
-                        self.emit8(0xF5);
+                        self.emit8(0x10); // movupd xmm2,[rsi+16]
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x59);
-                        self.emit8(0xC8); // vmulpd ymm1,ymm1,ymm0
-                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC5, 0xF5, 0x59, 0xCC }); // vmulpd ymm1,ymm1,ymm4
-                        self.emit8(0xC5);
-                        self.emit8(0xED);
+                        self.emit8(0xC8); // mulpd xmm1,xmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xCC }); // mulpd xmm1,xmm4
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x59);
-                        self.emit8(0xD0); // vmulpd ymm2,ymm2,ymm0
-                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xC5, 0xED, 0x59, 0xD4 }); // vmulpd ymm2,ymm2,ymm4
-                        self.emit8(0xC5);
-                        self.emit8(0xF5);
+                        self.emit8(0xD0); // mulpd xmm2,xmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xD4 }); // mulpd xmm2,xmm4
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x10);
+                        self.emit8(0x1F); // movupd xmm3,[rdi]
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x58);
-                        self.emit8(0x0F); // vaddpd ymm1,ymm1,[rdi]
-                        self.emit8(0xC5);
-                        self.emit8(0xED);
+                        self.emit8(0xCB); // addpd xmm1,xmm3
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x10);
+                        self.emit8(0x5F);
+                        self.emit8(0x10); // movupd xmm3,[rdi+16]
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x58);
-                        self.emit8(0x57);
-                        self.emit8(0x20); // vaddpd ymm2,ymm2,[rdi+32]
-                        self.emit8(0xC5);
-                        self.emit8(0xFD);
+                        self.emit8(0xD3); // addpd xmm2,xmm3
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x11);
-                        self.emit8(0x0F); // vmovupd [rdi],ymm1
-                        self.emit8(0xC5);
-                        self.emit8(0xFD);
+                        self.emit8(0x0F); // movupd [rdi],xmm1
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
                         self.emit8(0x11);
                         self.emit8(0x57);
-                        self.emit8(0x20); // vmovupd [rdi+32],ymm2
+                        self.emit8(0x10); // movupd [rdi+16],xmm2
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xC7);
-                        self.emit8(0x40);
+                        self.emit8(0x20);
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xC6);
-                        self.emit8(0x40);
+                        self.emit8(0x20);
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xE9);
-                        self.emit8(0x08);
-                        _ = self.emitJmpReloc(.code_offset, avx_loop, fi);
-                        self.relocs[avx_tail].target_id = self.code_len;
-                        self.emit8(0xC5);
-                        self.emit8(0xF8);
-                        self.emit8(0x77); // vzeroupper
-                        const sse_tail = self.code_len;
-                        if (fma_to_sse) |reloc| self.relocs[reloc].target_id = sse_tail;
-                        if (avx512_to_sse) |reloc| self.relocs[reloc].target_id = sse_tail;
-                        self.relocs[sse].target_id = sse_tail;
-                    }
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x14);
-                    self.emit8(0xC0); // unpcklpd xmm0,xmm0
-                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x14, 0xE4 }); // unpcklpd xmm4,xmm4
-                    // Process four elements per branch with two independent
-                    // SSE2 registers, then leave the last 0..3 to the 2-wide
-                    // and scalar tails. Overlap was excluded above.
-                    const vector4_loop = self.code_len;
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xF9);
-                    self.emit8(0x04); // cmp rcx,4
-                    const vector2_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x0E); // movupd xmm1,[rsi]
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x56);
-                    self.emit8(0x10); // movupd xmm2,[rsi+16]
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x59);
-                    self.emit8(0xC8); // mulpd xmm1,xmm0
-                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xCC }); // mulpd xmm1,xmm4
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x59);
-                    self.emit8(0xD0); // mulpd xmm2,xmm0
-                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xD4 }); // mulpd xmm2,xmm4
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x1F); // movupd xmm3,[rdi]
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x58);
-                    self.emit8(0xCB); // addpd xmm1,xmm3
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x5F);
-                    self.emit8(0x10); // movupd xmm3,[rdi+16]
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x58);
-                    self.emit8(0xD3); // addpd xmm2,xmm3
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x11);
-                    self.emit8(0x0F); // movupd [rdi],xmm1
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x11);
-                    self.emit8(0x57);
-                    self.emit8(0x10); // movupd [rdi+16],xmm2
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xC7);
-                    self.emit8(0x20);
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xC6);
-                    self.emit8(0x20);
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xE9);
-                    self.emit8(0x04);
-                    _ = self.emitJmpReloc(.code_offset, vector4_loop, fi);
-                    self.relocs[vector2_tail].target_id = self.code_len;
-                    const vector_loop = self.code_len;
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xF9);
-                    self.emit8(0x02); // cmp rcx,2
-                    const tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar tail
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x0E); // movupd xmm1,[rsi]
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x59);
-                    self.emit8(0xC8); // mulpd xmm1,xmm0
-                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xCC }); // mulpd xmm1,xmm4
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x1F); // movupd xmm3,[rdi]
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x58);
-                    self.emit8(0xCB); // addpd xmm1,xmm3
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x11);
-                    self.emit8(0x0F); // movupd [rdi],xmm1
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xC7);
-                    self.emit8(0x10);
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xC6);
-                    self.emit8(0x10);
-                    self.emit8(0x48);
-                    self.emit8(0x83);
-                    self.emit8(0xE9);
-                    self.emit8(0x02);
-                    _ = self.emitJmpReloc(.code_offset, vector_loop, fi);
-                    self.relocs[tail].target_id = self.code_len;
-                    self.relocs[overlap].target_id = self.code_len;
-                    self.emit8(0x48);
-                    self.emit8(0x85);
-                    self.emit8(0xC9); // test rcx,rcx
-                    no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                } else {
-                    if (inst.imm == 2 or inst.imm == 3) {
-                        // Exact-order automatic dot: calculate two independent
-                        // products with SSE2, then add the low and high lanes to
-                        // the scalar accumulator in source order. This removes
-                        // half the loop branches without reassociating the sum.
-                        self.emit8(0x66);
-                        self.emit8(0x0F);
-                        self.emit8(0x57);
-                        self.emit8(0xC0); // xorpd xmm0,xmm0
-                        const exact_pair_loop = self.code_len;
+                        self.emit8(0x04);
+                        _ = self.emitJmpReloc(.code_offset, vector4_loop, fi);
+                        self.relocs[vector2_tail].target_id = self.code_len;
+                        const vector_loop = self.code_len;
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xF9);
                         self.emit8(0x02); // cmp rcx,2
-                        const exact_pair_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
-                        if (scaled_dot) {
-                            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x28, 0xCB }); // movapd xmm1,xmm3 (scale)
-                            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0x0F }); // mulpd xmm1,[rdi] (scale * a)
-                            self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0x0E }); // mulpd xmm1,[rsi] (* b)
-                        } else {
-                            self.emit8(0x66);
-                            self.emit8(0x0F);
-                            self.emit8(0x10);
-                            self.emit8(0x0E); // movupd xmm1,[rsi]
-                            self.emit8(0x66);
-                            self.emit8(0x0F);
-                            self.emit8(0x59);
-                            self.emit8(0x0F); // mulpd xmm1,[rdi]
-                        }
-                        self.emit8(0xF2);
-                        self.emit8(0x0F);
-                        self.emit8(0x58);
-                        self.emit8(0xC1); // addsd xmm0,xmm1 (product 0)
+                        const tail = self.emitJccReloc(0x2, .code_offset, 0, fi); // jb scalar tail
                         self.emit8(0x66);
                         self.emit8(0x0F);
-                        self.emit8(0x15);
-                        self.emit8(0xC9); // unpckhpd xmm1,xmm1 (product 1 -> low lane)
-                        self.emit8(0xF2);
+                        self.emit8(0x10);
+                        self.emit8(0x0E); // movupd xmm1,[rsi]
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x59);
+                        self.emit8(0xC8); // mulpd xmm1,xmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0xCC }); // mulpd xmm1,xmm4
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x10);
+                        self.emit8(0x1F); // movupd xmm3,[rdi]
+                        self.emit8(0x66);
                         self.emit8(0x0F);
                         self.emit8(0x58);
-                        self.emit8(0xC1); // addsd xmm0,xmm1 (product 1)
+                        self.emit8(0xCB); // addpd xmm1,xmm3
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x11);
+                        self.emit8(0x0F); // movupd [rdi],xmm1
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xC7);
-                        self.emit8(0x10); // add rdi,16
+                        self.emit8(0x10);
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xC6);
-                        self.emit8(0x10); // add rsi,16
+                        self.emit8(0x10);
                         self.emit8(0x48);
                         self.emit8(0x83);
                         self.emit8(0xE9);
-                        self.emit8(0x02); // sub rcx,2
-                        _ = self.emitJmpReloc(.code_offset, exact_pair_loop, fi);
-                        self.relocs[exact_pair_tail].target_id = self.code_len;
+                        self.emit8(0x02);
+                        _ = self.emitJmpReloc(.code_offset, vector_loop, fi);
+                        self.relocs[tail].target_id = self.code_len;
+                        self.relocs[overlap].target_id = self.code_len;
                         self.emit8(0x48);
                         self.emit8(0x85);
                         self.emit8(0xC9); // test rcx,rcx
-                        dot_no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                    } else if (self.cpu_simd_dispatch and inst.imm == 1) {
-                        self.emit8(0x80);
-                        self.emit8(0x3C);
-                        self.emit8(0x25);
-                        self.emit32(@intCast(DATA_VADDR + 0xB8));
-                        self.emit8(0);
-                        const no_avx = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                        self.emit8(0x80);
-                        self.emit8(0x3C);
-                        self.emit8(0x25);
-                        self.emit32(@intCast(DATA_VADDR + 0xB9));
-                        self.emit8(0);
-                        const no_fma = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                        const fma_to_tail = self.emitVecDotAvxLoop(fi, true);
-                        self.relocs[no_fma].target_id = self.code_len;
-                        const avx_to_tail = self.emitVecDotAvxLoop(fi, false);
-                        const scalar_init = self.code_len;
-                        self.emit8(0x66);
-                        self.emit8(0x0F);
-                        self.emit8(0x57);
-                        self.emit8(0xC0); // xorpd xmm0,xmm0
-                        const scalar_loop_start = self.code_len;
-                        self.relocs[no_avx].target_id = scalar_init;
-                        self.relocs[fma_to_tail].target_id = scalar_loop_start;
-                        self.relocs[avx_to_tail].target_id = scalar_loop_start;
+                        no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
                     } else {
-                        self.emit8(0x66);
+                        if (inst.imm == 2 or inst.imm == 3) {
+                            // Exact-order automatic dot: calculate two independent
+                            // products with SSE2, then add the low and high lanes to
+                            // the scalar accumulator in source order. This removes
+                            // half the loop branches without reassociating the sum.
+                            self.emit8(0x66);
+                            self.emit8(0x0F);
+                            self.emit8(0x57);
+                            self.emit8(0xC0); // xorpd xmm0,xmm0
+                            const exact_pair_loop = self.code_len;
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xF9);
+                            self.emit8(0x02); // cmp rcx,2
+                            const exact_pair_tail = self.emitJccReloc(0x2, .code_offset, 0, fi);
+                            if (scaled_dot) {
+                                self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x28, 0xCB }); // movapd xmm1,xmm3 (scale)
+                                self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0x0F }); // mulpd xmm1,[rdi] (scale * a)
+                                self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x59, 0x0E }); // mulpd xmm1,[rsi] (* b)
+                            } else {
+                                self.emit8(0x66);
+                                self.emit8(0x0F);
+                                self.emit8(0x10);
+                                self.emit8(0x0E); // movupd xmm1,[rsi]
+                                self.emit8(0x66);
+                                self.emit8(0x0F);
+                                self.emit8(0x59);
+                                self.emit8(0x0F); // mulpd xmm1,[rdi]
+                            }
+                            self.emit8(0xF2);
+                            self.emit8(0x0F);
+                            self.emit8(0x58);
+                            self.emit8(0xC1); // addsd xmm0,xmm1 (product 0)
+                            self.emit8(0x66);
+                            self.emit8(0x0F);
+                            self.emit8(0x15);
+                            self.emit8(0xC9); // unpckhpd xmm1,xmm1 (product 1 -> low lane)
+                            self.emit8(0xF2);
+                            self.emit8(0x0F);
+                            self.emit8(0x58);
+                            self.emit8(0xC1); // addsd xmm0,xmm1 (product 1)
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xC7);
+                            self.emit8(0x10); // add rdi,16
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xC6);
+                            self.emit8(0x10); // add rsi,16
+                            self.emit8(0x48);
+                            self.emit8(0x83);
+                            self.emit8(0xE9);
+                            self.emit8(0x02); // sub rcx,2
+                            _ = self.emitJmpReloc(.code_offset, exact_pair_loop, fi);
+                            self.relocs[exact_pair_tail].target_id = self.code_len;
+                            self.emit8(0x48);
+                            self.emit8(0x85);
+                            self.emit8(0xC9); // test rcx,rcx
+                            dot_no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                        } else if (self.cpu_simd_dispatch and inst.imm == 1) {
+                            self.emit8(0x80);
+                            self.emit8(0x3C);
+                            self.emit8(0x25);
+                            self.emit32(@intCast(DATA_VADDR + 0xB8));
+                            self.emit8(0);
+                            const no_avx = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                            self.emit8(0x80);
+                            self.emit8(0x3C);
+                            self.emit8(0x25);
+                            self.emit32(@intCast(DATA_VADDR + 0xB9));
+                            self.emit8(0);
+                            const no_fma = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                            const fma_to_tail = self.emitVecDotAvxLoop(fi, true);
+                            self.relocs[no_fma].target_id = self.code_len;
+                            const avx_to_tail = self.emitVecDotAvxLoop(fi, false);
+                            const scalar_init = self.code_len;
+                            self.emit8(0x66);
+                            self.emit8(0x0F);
+                            self.emit8(0x57);
+                            self.emit8(0xC0); // xorpd xmm0,xmm0
+                            const scalar_loop_start = self.code_len;
+                            self.relocs[no_avx].target_id = scalar_init;
+                            self.relocs[fma_to_tail].target_id = scalar_loop_start;
+                            self.relocs[avx_to_tail].target_id = scalar_loop_start;
+                        } else {
+                            self.emit8(0x66);
+                            self.emit8(0x0F);
+                            self.emit8(0x57);
+                            self.emit8(0xC0); // xorpd xmm0,xmm0
+                        }
+                        if (self.cpu_simd_dispatch and inst.imm == 1) {
+                            self.emit8(0x48);
+                            self.emit8(0x85);
+                            self.emit8(0xC9); // test rcx,rcx (vector path may consume all elements)
+                            dot_no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
+                        }
+                    }
+                    const loop = self.code_len;
+                    if (axpy) {
+                        self.emit8(0xF2);
                         self.emit8(0x0F);
-                        self.emit8(0x57);
-                        self.emit8(0xC0); // xorpd xmm0,xmm0
+                        self.emit8(0x10);
+                        self.emit8(0x0E); // movsd xmm1,[rsi]
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x59);
+                        self.emit8(0xC8); // mulsd xmm1,xmm0
+                        if (scaled_axpy) self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0xCC }); // mulsd xmm1,xmm4
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x58);
+                        self.emit8(0x0F); // addsd xmm1,[rdi]
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x11);
+                        self.emit8(0x0F); // movsd [rdi],xmm1
+                    } else if (scaled_dot) {
+                        self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x28, 0xCB }); // movapd xmm1,xmm3 (scale)
+                        self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0x0F }); // mulsd xmm1,[rdi] (scale * a)
+                        self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0x0E }); // mulsd xmm1,[rsi] (* b)
+                        self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0,xmm1
+                    } else {
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x10);
+                        self.emit8(0x0E); // movsd xmm1,[rsi]
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x59);
+                        self.emit8(0x0F); // mulsd xmm1,[rdi]
+                        self.emit8(0xF2);
+                        self.emit8(0x0F);
+                        self.emit8(0x58);
+                        self.emit8(0xC1); // addsd xmm0,xmm1
                     }
-                    if (self.cpu_simd_dispatch and inst.imm == 1) {
-                        self.emit8(0x48);
-                        self.emit8(0x85);
-                        self.emit8(0xC9); // test rcx,rcx (vector path may consume all elements)
-                        dot_no_tail_reloc = self.emitJccReloc(0x4, .code_offset, 0, fi);
-                    }
-                }
-                const loop = self.code_len;
-                if (axpy) {
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x0E); // movsd xmm1,[rsi]
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x59);
-                    self.emit8(0xC8); // mulsd xmm1,xmm0
-                    if (scaled_axpy) self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0xCC }); // mulsd xmm1,xmm4
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x58);
-                    self.emit8(0x0F); // addsd xmm1,[rdi]
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x11);
-                    self.emit8(0x0F); // movsd [rdi],xmm1
-                } else if (scaled_dot) {
-                    self.emitBytes(&[_]u8{ 0x66, 0x0F, 0x28, 0xCB }); // movapd xmm1,xmm3 (scale)
-                    self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0x0F }); // mulsd xmm1,[rdi] (scale * a)
-                    self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x59, 0x0E }); // mulsd xmm1,[rsi] (* b)
-                    self.emitBytes(&[_]u8{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0,xmm1
-                } else {
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x10);
-                    self.emit8(0x0E); // movsd xmm1,[rsi]
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x59);
-                    self.emit8(0x0F); // mulsd xmm1,[rdi]
-                    self.emit8(0xF2);
-                    self.emit8(0x0F);
-                    self.emit8(0x58);
-                    self.emit8(0xC1); // addsd xmm0,xmm1
-                }
-                self.emit8(0x48);
-                self.emit8(0x83);
-                self.emit8(0xC7);
-                self.emit8(0x08);
-                self.emit8(0x48);
-                self.emit8(0x83);
-                self.emit8(0xC6);
-                self.emit8(0x08);
-                self.emit8(0x48);
-                self.emit8(0xFF);
-                self.emit8(0xC9);
-                _ = self.emitJccReloc(0x5, .code_offset, loop, fi); // jnz
-                if (!axpy) {
-                    if (dot_no_tail_reloc) |reloc| self.relocs[reloc].target_id = self.code_len;
-                    self.emit8(0x66);
                     self.emit8(0x48);
-                    self.emit8(0x0F);
-                    self.emit8(0x7E);
-                    self.emit8(0xC0); // movq rax,xmm0
-                } else self.xorReg(0, 0);
-                const finished = self.emitJmpReloc(.code_offset, 0, fi);
-                self.relocs[empty].target_id = self.code_len;
-                if (no_tail_reloc) |reloc| self.relocs[reloc].target_id = self.code_len;
-                self.xorReg(0, 0);
-                self.relocs[finished].target_id = self.code_len;
-                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+                    self.emit8(0x83);
+                    self.emit8(0xC7);
+                    self.emit8(0x08);
+                    self.emit8(0x48);
+                    self.emit8(0x83);
+                    self.emit8(0xC6);
+                    self.emit8(0x08);
+                    self.emit8(0x48);
+                    self.emit8(0xFF);
+                    self.emit8(0xC9);
+                    _ = self.emitJccReloc(0x5, .code_offset, loop, fi); // jnz
+                    if (!axpy) {
+                        if (dot_no_tail_reloc) |reloc| self.relocs[reloc].target_id = self.code_len;
+                        self.emit8(0x66);
+                        self.emit8(0x48);
+                        self.emit8(0x0F);
+                        self.emit8(0x7E);
+                        self.emit8(0xC0); // movq rax,xmm0
+                    } else self.xorReg(0, 0);
+                    const finished = self.emitJmpReloc(.code_offset, 0, fi);
+                    self.relocs[empty].target_id = self.code_len;
+                    if (no_tail_reloc) |reloc| self.relocs[reloc].target_id = self.code_len;
+                    self.xorReg(0, 0);
+                    self.relocs[finished].target_id = self.code_len;
+                    if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
                 }
             },
             .call_fabs => {
@@ -11726,6 +11961,52 @@ pub const IRCodegen = struct {
         }
     }
 
+    /// Emit common constant multiplies without a general IMUL where a single
+    /// shift, LEA, move, or negate does the same work. The LEA forms cover
+    /// 2x/3x/5x/9x; in-place powers of two are safe only when the allocator has
+    /// coalesced the result with its dying source. Other constants retain the
+    /// one-instruction IMUL immediate path.
+    fn emitMulImmediateFast(self: *IRCodegen, dst: u8, src: u8, imm: i32) bool {
+        if (imm == 2) {
+            self.emitLeaRegIdxScale(dst, src, src, 0);
+            return true;
+        }
+        if (imm == 3) {
+            self.emitLeaRegIdxScale(dst, src, src, 1);
+            return true;
+        }
+        if (imm == 5) {
+            self.emitLeaRegIdxScale(dst, src, src, 2);
+            return true;
+        }
+        if (imm == 9) {
+            self.emitLeaRegIdxScale(dst, src, src, 3);
+            return true;
+        }
+        if (imm == 0) {
+            self.xorReg(dst, dst);
+            return true;
+        }
+        if (imm == 1) {
+            self.movRegReg(dst, src);
+            return true;
+        }
+        if (imm == -1 and dst == src) {
+            self.emitNegReg(dst);
+            return true;
+        }
+        if (dst == src and imm > 0 and (@as(u32, @intCast(imm)) & (@as(u32, @intCast(imm)) - 1)) == 0) {
+            const shift: u8 = @intCast(@ctz(@as(u32, @intCast(imm))));
+            if (shift == 0) return true;
+            self.emit8(if (dst >= 8) 0x49 else 0x48);
+            self.emit8(0xC1);
+            self.emit8(0xE0 | (dst & 7)); // shl r/m64, imm8
+            self.emit8(shift);
+            return true;
+        }
+        return false;
+    }
+
     fn compileRegBinOp(self: *IRCodegen, inst: IRInst) void {
         const op = inst.op;
         var s1 = inst.src1;
@@ -11758,16 +12039,7 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(s1, 0);
                     break :blk 0;
                 };
-                if (imm == 3) {
-                    self.emitLeaRegIdxScale(rd, rs, rs, 1);
-                    return;
-                } else if (imm == 5) {
-                    self.emitLeaRegIdxScale(rd, rs, rs, 2);
-                    return;
-                } else if (imm == 9) {
-                    self.emitLeaRegIdxScale(rd, rs, rs, 3);
-                    return;
-                }
+                if (self.emitMulImmediateFast(rd, rs, imm)) return;
                 self.emitRex(rd, rs);
                 if (imm >= -128 and imm <= 127) {
                     self.emit8(0x6B);
@@ -11783,13 +12055,7 @@ pub const IRCodegen = struct {
             const dst_reg: u8 = rd_opt orelse 0;
             self.loadVregToReg(s1, dst_reg);
             if (op == .mul) {
-                if (imm == 3) {
-                    self.emitLeaRegIdxScale(dst_reg, dst_reg, dst_reg, 1);
-                } else if (imm == 5) {
-                    self.emitLeaRegIdxScale(dst_reg, dst_reg, dst_reg, 2);
-                } else if (imm == 9) {
-                    self.emitLeaRegIdxScale(dst_reg, dst_reg, dst_reg, 3);
-                } else {
+                if (!self.emitMulImmediateFast(dst_reg, dst_reg, imm)) {
                     self.emitRex(dst_reg, dst_reg);
                     if (imm >= -128 and imm <= 127) {
                         self.emit8(0x6B);

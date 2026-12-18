@@ -690,6 +690,23 @@ fn formatTypeName(ast: *const AST, t: ParsedType, buf: []u8) []const u8 {
             const ed = ast.enum_defs[t.extra - 1];
             break :blk ast.nodeTextSrcFrom(ed.name_start, ed.name_len, ed.source_id);
         } else "enum",
+        .generic_inst => if (t.extra > 0 and t.extra < ast.type_desc_count) blk: {
+            const td = ast.type_descs[t.extra];
+            const base = ast.nodeTextSrcFrom(td.base_name.start, td.base_name.len, td.base_name.source_id);
+            var fbs = std.io.fixedBufferStream(buf);
+            const writer = fbs.writer();
+            writer.writeAll(base) catch {};
+            for (0..td.param_count) |pi| {
+                var arg_buf: [128]u8 = undefined;
+                writer.writeAll("__") catch {};
+                writer.writeAll(formatTypeName(ast, .{
+                    .tag = td.param_tags[pi],
+                    .extra = td.param_extras[pi],
+                    .elem_type = td.param_elems[pi],
+                }, &arg_buf)) catch {};
+            }
+            break :blk fbs.getWritten();
+        } else "generic",
         .fn_ptr => "fn",
         .tuple => "tuple",
         .map => "map",
@@ -1015,7 +1032,7 @@ fn instantiateGenericType(ast: *AST, base_name: []const u8, args: []const Parsed
     return null;
 }
 
-fn inferExprTypeSimple(ast: *const AST, expr: u32) ParsedType {
+fn inferExprTypeSimple(ast: *AST, expr: u32) ParsedType {
     if (expr == 0 or expr >= ast.count) return .{ .tag = .i64 };
     const n = ast.nodes[expr];
     return switch (n.kind) {
@@ -1028,6 +1045,28 @@ fn inferExprTypeSimple(ast: *const AST, expr: u32) ParsedType {
             const lt = inferExprTypeSimple(ast, n.child0);
             if (lt.tag.isFloat()) break :blk lt;
             break :blk inferExprTypeSimple(ast, n.child1);
+        },
+        .call_expr => blk: {
+            if (n.child0 == 0 or n.child2 == 0 or ast.nodes[n.child2].child1 != 0) break :blk .{ .tag = .i64 };
+            const callee = ast.nodeText(n.child0);
+            const arg_ty = inferExprTypeSimple(ast, ast.nodes[n.child2].child0);
+            if (std.mem.eql(u8, callee, "Some")) {
+                break :blk instantiateGenericType(ast, "Option", &.{arg_ty}) orelse .{ .tag = .i64 };
+            }
+            if (std.mem.eql(u8, callee, "Ok")) {
+                break :blk instantiateGenericType(ast, "Result", &.{ arg_ty, .{ .tag = .i64 } }) orelse .{ .tag = .i64 };
+            }
+            if (std.mem.eql(u8, callee, "Err")) {
+                break :blk instantiateGenericType(ast, "Result", &.{ .{ .tag = .i64 }, arg_ty }) orelse .{ .tag = .i64 };
+            }
+            break :blk .{ .tag = .i64 };
+        },
+        .scoped_access => blk: {
+            if (n.child0 == 0) break :blk .{ .tag = .i64 };
+            const base_name = ast.nodeText(n.child0);
+            if (ast.findEnumBySlice("", base_name)) |ei| break :blk .{ .tag = .enum_type, .extra = ei + 1 };
+            if (ast.findStructBySlice("", base_name)) |si| break :blk .{ .tag = .struct_type, .extra = si + 1 };
+            break :blk .{ .tag = .i64 };
         },
         else => .{ .tag = .i64 },
     };
@@ -1069,6 +1108,32 @@ fn instantiateGenericFn(ast: *AST, gen_fn_node: u32, args: []const ParsedType) ?
     return mangled_sp;
 }
 
+fn enumPayloadType(ast: *const AST, enum_plus1: u32, variant_name: []const u8, payload_index: usize) ?ParsedType {
+    if (enum_plus1 == 0 or enum_plus1 - 1 >= ast.enum_count) return null;
+    const ed = ast.enum_defs[enum_plus1 - 1];
+    const variant_count = @min(@as(usize, ed.variant_count), ed.variants.len);
+    for (ed.variants[0..variant_count]) |variant| {
+        const name = ast.nodeTextSrcFrom(variant.name_start, variant.name_len, ed.source_id);
+        if (!std.mem.eql(u8, name, variant_name) or payload_index >= variant.payload_count) continue;
+        var ty = ParsedType{
+            .tag = variant.payload_tags[payload_index],
+            .extra = variant.payload_extras[payload_index],
+            .elem_type = variant.payload_elems[payload_index],
+        };
+        // Generic instantiations are normally resolved before this pass, but
+        // unwrap the descriptor defensively so nested Option/Result constructors
+        // can still receive their full expected enum type.
+        var depth: u32 = 0;
+        while (ty.tag == .generic_inst and ty.extra > 0 and ty.extra < ast.type_desc_count and depth < ast.type_desc_count) : (depth += 1) {
+            const td = ast.type_descs[ty.extra];
+            if (td.ret_tag == .none or td.ret_tag == .generic_inst) break;
+            ty = .{ .tag = td.ret_tag, .extra = td.ret_extra, .elem_type = td.ret_elem };
+        }
+        return ty;
+    }
+    return null;
+}
+
 fn rewriteCtxConstructors(ast: *AST, node_idx: u32, expected_enum_plus1: u32) void {
     if (node_idx == 0 or node_idx >= ast.count) return;
     const n = &ast.nodes[node_idx];
@@ -1095,9 +1160,21 @@ fn rewriteCtxConstructors(ast: *AST, node_idx: u32, expected_enum_plus1: u32) vo
         }
         if (n.kind == .call_expr and n.child0 != 0) {
             const cname = ast.nodeText(n.child0);
-            if ((is_opt and std.mem.eql(u8, cname, "Some")) or
-                (is_res and (std.mem.eql(u8, cname, "Ok") or std.mem.eql(u8, cname, "Err"))))
-            {
+            const is_some = is_opt and std.mem.eql(u8, cname, "Some");
+            const is_ok = is_res and std.mem.eql(u8, cname, "Ok");
+            const is_err = is_res and std.mem.eql(u8, cname, "Err");
+            if (is_some or is_ok or is_err) {
+                // Propagate the constructor's expected payload enum before
+                // rewriting the outer node so nested typed Option/Result
+                // constructors remain visible to monomorphization.
+                if (n.child2 != 0 and ast.nodes[n.child2].child1 == 0) {
+                    const payload_index: usize = 0;
+                    if (enumPayloadType(ast, expected_enum_plus1, cname, payload_index)) |payload_ty| {
+                        if (payload_ty.tag == .enum_type and payload_ty.extra > 0) {
+                            rewriteCtxConstructors(ast, ast.nodes[n.child2].child0, payload_ty.extra);
+                        }
+                    }
+                }
                 const eid = ast.addNode(.identifier, n.line);
                 if (eid != 0) {
                     ast.nodes[eid].text_start = ed.name_start;
@@ -1144,6 +1221,27 @@ fn rewriteCtxConstructors(ast: *AST, node_idx: u32, expected_enum_plus1: u32) vo
             rewriteCtxConstructors(ast, n.child2, expected_enum_plus1);
         },
         else => {},
+    }
+}
+
+fn markPatternSubtree(ast: *const AST, root: u32, marked: *[parser_mod.MAX_AST_NODES]bool) void {
+    if (root == 0 or root >= ast.count or root >= marked.len or marked[root]) return;
+    var stack: [parser_mod.MAX_AST_NODES]u32 = undefined;
+    var stack_len: usize = 0;
+    marked[root] = true;
+    stack[stack_len] = root;
+    stack_len += 1;
+    while (stack_len > 0) {
+        stack_len -= 1;
+        const idx = stack[stack_len];
+        const n = ast.nodes[idx];
+        const children = [_]u32{ n.child0, n.child1, n.child2, ast.stmt_chains[idx] };
+        for (children) |child| {
+            if (child == 0 or child >= ast.count or child >= marked.len or marked[child]) continue;
+            marked[child] = true;
+            stack[stack_len] = child;
+            stack_len += 1;
+        }
     }
 }
 
@@ -1340,8 +1438,8 @@ fn monomorphizeAll(ast: *AST) void {
     // Collect match_arm pattern roots so standalone Some/Ok/Err fallback never corrupts match patterns
     var is_match_pat: [parser_mod.MAX_AST_NODES]bool = [_]bool{false} ** parser_mod.MAX_AST_NODES;
     for (1..ast.count) |mi| {
-        if (ast.nodes[mi].kind == .match_arm and ast.nodes[mi].child0 < is_match_pat.len) {
-            is_match_pat[ast.nodes[mi].child0] = true;
+        if (ast.nodes[mi].kind == .match_arm) {
+            markPatternSubtree(ast, ast.nodes[mi].child0, &is_match_pat);
         }
     }
 

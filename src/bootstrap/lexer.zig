@@ -310,6 +310,21 @@ pub const Lexer = struct {
         };
     }
 
+    /// Initialize an already-allocated Lexer without materializing its large
+    /// fixed token buffer as a temporary stack value. Use this for lexers that
+    /// live on the heap, especially the one created while parsing interpolation.
+    pub fn initInPlace(self: *Lexer, source: []const u8) void {
+        self.src = source;
+        self.pos = 0;
+        self.line = 1;
+        self.line_start = 0;
+        self.token_count = 0;
+        self.overflowed = false;
+        self.invalid = false;
+        self.invalid_line = 0;
+        self.invalid_col = 0;
+    }
+
     fn peek(self: *const Lexer) u8 {
         if (self.pos >= self.src.len) return 0;
         return self.src[self.pos];

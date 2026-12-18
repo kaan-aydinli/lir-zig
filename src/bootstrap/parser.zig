@@ -624,6 +624,10 @@ pub const Parser = struct {
     pending_post_expr: u32 = 0,
     pending_is_pure: bool = false,
     recursion_depth: u32 = 0,
+    /// A lexer-level `>>` token can close two nested generic argument lists.
+    /// The type parser consumes one `>` and leaves the other as this virtual
+    /// token; expression parsing still sees `>>` as a shift operator.
+    pending_type_gt: ?Token = null,
 
     const MAX_RECURSION_DEPTH: u32 = 64;
     const parser_mod_TextSpan = TextSpan;
@@ -642,10 +646,15 @@ pub const Parser = struct {
     }
 
     fn peek(self: *const Parser) Token {
+        if (self.pending_type_gt) |tok| return tok;
         return self.lex.get(self.pos);
     }
 
     fn advance(self: *Parser) Token {
+        if (self.pending_type_gt) |tok| {
+            self.pending_type_gt = null;
+            return tok;
+        }
         const t = self.peek();
         if (t.kind != .eof) self.pos += 1;
         return t;
@@ -653,6 +662,37 @@ pub const Parser = struct {
 
     fn match(self: *const Parser, kind: TokenKind) bool {
         return self.peek().kind == kind;
+    }
+
+    /// `>>` is normally one shift token. While parsing a generic type list,
+    /// however, two adjacent closing angle brackets may have no whitespace
+    /// between them (`Option<Option<T>>`). Split exactly one token in that
+    /// context; never change the lexer's expression-level shift semantics.
+    fn matchesTypeClose(self: *const Parser, close_kind: TokenKind) bool {
+        return self.match(close_kind) or (close_kind == .gt and self.match(.rshift));
+    }
+
+    fn expectTypeClose(self: *Parser, close_kind: TokenKind) Token {
+        if (close_kind != .gt) return self.expect(close_kind);
+        if (self.match(.gt)) return self.advance();
+        if (self.match(.rshift)) {
+            const shift = self.advance();
+            self.pending_type_gt = .{
+                .kind = .gt,
+                .start = shift.start + 1,
+                .len = 1,
+                .line = shift.line,
+                .col = shift.col + 1,
+            };
+            return .{
+                .kind = .gt,
+                .start = shift.start,
+                .len = 1,
+                .line = shift.line,
+                .col = shift.col,
+            };
+        }
+        return self.expect(.gt);
     }
 
     fn reportErr(self: *Parser, tok: Token, comptime fmt: []const u8, args: anytype) void {
@@ -872,9 +912,9 @@ pub const Parser = struct {
         if (self.match(.lt) or (allow_parens and self.match(.lparen))) {
             const close_kind: TokenKind = if (self.match(.lt)) .gt else .rparen;
             _ = self.advance();
-            while (!self.match(close_kind) and !self.match(.eof)) {
+            while (!self.matchesTypeClose(close_kind) and !self.match(.eof)) {
                 self.skipOnlyNewlines();
-                if (self.match(close_kind)) break;
+                if (self.matchesTypeClose(close_kind)) break;
                 const pt = self.expect(.identifier);
                 if (self.active_gen_count < 4) {
                     self.active_gen_params[self.active_gen_count] = .{
@@ -891,7 +931,7 @@ pub const Parser = struct {
                 }
                 if (self.match(.comma)) _ = self.advance() else break;
             }
-            _ = self.expect(close_kind);
+            _ = self.expectTypeClose(close_kind);
         }
     }
 
@@ -1110,7 +1150,7 @@ pub const Parser = struct {
                         desc.param_extras[1] = vt.extra;
                         desc.param_elems[1] = vt.elem_type;
                     }
-                    _ = self.expect(ck);
+                    _ = self.expectTypeClose(ck);
                 }
                 const td = self.ast.addTypeDesc(desc);
                 return .{ .tag = .map, .extra = td };
@@ -1123,7 +1163,7 @@ pub const Parser = struct {
                     _ = self.advance();
                     const et = self.parseTypeSpec(false);
                     elem_tag = et.tag;
-                    _ = self.expect(ck);
+                    _ = self.expectTypeClose(ck);
                 }
                 return .{ .tag = .chan, .elem_type = elem_tag };
             }
@@ -1140,7 +1180,7 @@ pub const Parser = struct {
                     .kind = .generic_inst,
                     .base_name = .{ .start = tok.start, .len = tok.len, .source_id = self.source_id },
                 };
-                while (!self.match(ck) and !self.match(.eof)) {
+                while (!self.matchesTypeClose(ck) and !self.match(.eof)) {
                     const ta = self.parseTypeSpec(false);
                     if (desc.param_count < 8) {
                         const i = desc.param_count;
@@ -1151,7 +1191,7 @@ pub const Parser = struct {
                     }
                     if (self.match(.comma)) _ = self.advance() else break;
                 }
-                _ = self.expect(ck);
+                _ = self.expectTypeClose(ck);
                 const td = self.ast.addTypeDesc(desc);
                 return .{ .tag = .generic_inst, .extra = td };
             }
@@ -1567,8 +1607,13 @@ pub const Parser = struct {
             var depth: u32 = 1;
             while (depth > 0 and !self.match(.eof)) {
                 const k = self.advance().kind;
-                if (k == .lt or k == .lparen) depth += 1 else if (k == .gt or k == .rparen) depth -= 1;
-                _ = ck;
+                if (k == .lt or k == .lparen) {
+                    depth += 1;
+                } else if (k == .gt or k == .rparen) {
+                    depth -= 1;
+                } else if (k == .rshift and ck == .gt) {
+                    depth = if (depth > 1) depth - 2 else 0;
+                }
             }
         }
 
@@ -2629,7 +2674,7 @@ pub const Parser = struct {
                         const expr_slice = self.ast.sources[SYNTH_SOURCE_ID][expr_sp.start..][0..expr_sp.len];
                         if (std.heap.page_allocator.create(Lexer)) |sub_lex| {
                             defer std.heap.page_allocator.destroy(sub_lex);
-                            sub_lex.* = Lexer.init(expr_slice);
+                            sub_lex.initInPlace(expr_slice);
                             sub_lex.tokenize();
                             if (!sub_lex.invalid and sub_lex.token_count > 0) {
                                 var temp_diag = diag_mod.DiagList.init();
@@ -2766,13 +2811,25 @@ pub const Parser = struct {
         if (self.lex.get(look).kind != .lt) return false;
         look += 1;
         var depth: i32 = 1;
+        var square_depth: u32 = 0;
         var steps: u32 = 0;
         while (depth > 0 and steps < 32) : (steps += 1) {
             const t = self.lex.get(look);
             switch (t.kind) {
                 .eof, .newline, .semicolon, .lbrace, .rbrace => return false,
-                .lt => depth += 1,
-                .gt => depth -= 1,
+                .lbracket => square_depth += 1,
+                .rbracket => if (square_depth > 0) {
+                    square_depth -= 1;
+                },
+                .lt => if (square_depth == 0) {
+                    depth += 1;
+                },
+                .gt => if (square_depth == 0) {
+                    depth -= 1;
+                },
+                .rshift => if (square_depth == 0) {
+                    depth -= 2;
+                },
                 else => {},
             }
             look += 1;
@@ -3084,7 +3141,7 @@ pub const Parser = struct {
                     .kind = .generic_inst,
                     .base_name = .{ .start = tok.start, .len = tok.len, .source_id = self.source_id },
                 };
-                while (!self.match(.gt) and !self.match(.eof)) {
+                while (!self.matchesTypeClose(.gt) and !self.match(.eof)) {
                     const ta = self.parseTypeSpec(false);
                     if (desc.param_count < 8) {
                         const ti = desc.param_count;
@@ -3095,7 +3152,7 @@ pub const Parser = struct {
                     }
                     if (self.match(.comma)) _ = self.advance() else break;
                 }
-                _ = self.expect(.gt);
+                _ = self.expectTypeClose(.gt);
                 gen_td = self.ast.addTypeDesc(desc);
                 if (self.match(.colon_colon)) {
                     self.ast.nodes[result].extra = gen_td;

@@ -475,7 +475,7 @@ pub const topics = [_]Topic{
         \\  a[..] slice ranges          no slicing syntax
         \\  {expr:#x} format specs      interpolation has no specifiers
         \\  struct A { b: B }           struct-typed field (use *B)
-        \\  Option<Option<T>>           '>>' lexes as shift; alias it first
+        \\  a[1][0]                     bind the intermediate result first
         \\  implicit numeric widening   always write 'as T'
         \\  immutable shadowing in one scope (use a nested block)
         \\  'not x'                     use '!x'

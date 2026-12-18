@@ -120,7 +120,7 @@ pub const Compiler = struct {
     ) !void {
         const lexer = alloc.create(lex.Lexer) catch return error.OutOfMemory;
         defer alloc.destroy(lexer);
-        lexer.* = lex.Lexer.init(src);
+        lexer.initInPlace(src);
         lexer.tokenize();
         if (lexer.overflowed) {
             diag.addCodedAt(.lex_token_capacity, .err, source_id, 1, 1, 1, std.fmt.comptimePrint("token capacity exceeded (maximum {d} tokens)", .{lex.MAX_TOKENS}));

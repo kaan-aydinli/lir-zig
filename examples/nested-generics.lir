@@ -1,0 +1,35 @@
+// Nested type arguments are allowed even though the lexer tokenizes `>>` as a
+// shift operator. In type position the parser treats it as two generic closes.
+fn pass_nested(value: Option<Option<Option<i64>>>) -> Option<Option<Option<i64>>> {
+    return value
+}
+
+fn identity<T>(value: T) -> T {
+    return value
+}
+
+fn main() -> i64 {
+    let nested: Option<Option<Option<i64>>> = Some(Some(Some(40)))
+    let copied = identity<Option<Option<Option<i64>>>>(pass_nested(nested))
+    let inferred = identity(Some(Some(Some(39))))
+    let inferred_ok = identity(Ok(Some(Some(38))))
+    let inferred_err = identity(Err(Some(37)))
+    let shifted = 84 >> 1
+    printInt(match copied {
+        Some(Some(Some(value))) => value + shifted,
+        _ => 0,
+    })
+    printInt(match inferred {
+        Some(Some(Some(value))) => value + shifted,
+        _ => 0,
+    })
+    printInt(match inferred_ok {
+        Ok(Some(Some(value))) => value + shifted,
+        _ => 0,
+    })
+    printInt(match inferred_err {
+        Err(Some(value)) => value + shifted,
+        _ => 0,
+    })
+    return 0
+}

@@ -249,11 +249,12 @@ fn id<T>(x: T) -> T
 struct Box<T> { v: T }
 id<i64>(3)
 Box<i64> { v: 3 }
+Option<Option<i64>>
 ```
 
-Monomorphized generics: instantiate explicitly with <T> at call/construction sites. Nested generic arguments such as Option<Option<i64>> do not parse because '>>' lexes as a shift; bind an alias first.
+Generics are monomorphized. Explicit <T> arguments are supported; simple function parameters can also infer T, including nested Some/Ok/Err constructors when their leaf payload has a concrete type. Nested generic type arguments are supported; a lexer-level '>>' closes two generic levels only in type context, while expressions retain right-shift behavior. Inference for arbitrary nested calls and context-only constructors such as None remains limited.
 
-**Avoid:** Option<Option<i64>>, Vec<Vec<i64>> (nested '>>')
+**Avoid:** implicit numeric widening (write an explicit 'as T' cast)
 
 ```lir
 struct Box<T> {
@@ -266,7 +267,11 @@ fn id<T>(x: T) -> T {
 
 fn main() -> i64 {
     let b = Box<i64> { v: 5 }
-    return id<i64>(b.v)
+    let nested: Option<Option<i64>> = Some(Some(b.v))
+    return match id<Option<Option<i64>>>(nested) {
+        Some(Some(value)) => value,
+        _ => 0,
+    }
 }
 ```
 

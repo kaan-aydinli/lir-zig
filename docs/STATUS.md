@@ -24,7 +24,7 @@ see the known gaps below.
 
 | Area | Supported | Partial / limits |
 |---|---|---|
-| Declarations | `fn`, `const`, `struct`, `enum`, `union`, `impl`, `trait` + `dyn`, `type` alias incl. `i64 range lo..hi`, `import`, generics on functions/structs | nested generics `Option<Option<i64>>` (`>>` is a shift token); struct fields cannot be struct/function types |
+| Declarations | `fn`, `const`, `struct`, `enum`, `union`, `impl`, `trait` + `dyn`, `type` alias incl. `i64 range lo..hi`, `import`, generics on functions/structs including nested type arguments (`Option<Option<T>>`) | struct fields cannot be struct/function types |
 | Statements | `let`, `let mut`, assignment, `op=` (`+= -= *= /= %= &= \|= ^= <<= >>= **=`), `if/elif/else`, `unless`, `while`, `loop`, `until`, `for a..b` / `..=`, `for v in array\|string`, `break`, `continue`, `return`, `defer`, `guard … else`, `match`, `unreachable` | no labelled loops; no `for i, v in arr` |
 | Expressions | arithmetic incl. `**` right-assoc, comparison, `and`/`or`/`!` (+`&&`/`||`), ternary `?:`, `as` casts, string concat/interp, char literal as `i64`, array literals `[..]`/`[v; n]`, tuples ≤8, `Option`/`Result` + `?`/`??`, pointers `*T`/`*mut T`, `fn` values, closures `\|x\| …`, method calls, named args + defaults (free fns), comprehensions | `[]T` slice type is partial; free functions only for named/default args |
 | Memory | `@malloc`/`@free`/`@realloc`, `@array_*`, `@map_*`, `@memcpy`/`@memset`, bounds traps | no GC, no `no_std`, no allocator interface |
@@ -73,17 +73,14 @@ see the known gaps below.
 ## Known gaps (tracked, not hidden)
 
 1. Full borrow/lifetime checking — only the conservative subset above.
-2. `Option<Option<T>>` and `a[1][0]`-style nesting need a local binding first.
+2. Nested indexing such as `a[1][0]` needs an intermediate local binding. Generic inference remains intentionally explicit in many contexts; nested generic type syntax is supported.
 3. Contract verification is constant-only; runtime checks are not emitted.
 4. No DWARF, no package manager, no LSP.
 5. Threads/channels are unavailable on wasm32-wasi by design (`LIR-E7004`).
 6. Cross-targets through the C11 backend need `zig` (or a matching `CC`) on
    PATH; without it the compiler fails with `CrossCompilerNotFound` and a hint
    instead of emitting a host binary.
-7. The IR structural verifier (`ir_verify.zig`) checks shapes, indices and
-   branch targets, but not def-before-use ordering or dominance. Six
-   wrong-answer bugs in codegen and in the phi handling of `mem2reg` /
-   `simplifyTrivialPhis` / `globalCopyPropagate` were found by hand in
-   2026-11 (see [ROADMAP Phase 3](ROADMAP.md)); a real dominance-checking
-   verifier would have caught four of them automatically. It is the next
-   soundness item, ahead of any further optimization work.
+7. The IR verifier checks structural invariants, def-before-use, must-reach
+   definitions (a generalized dominance check), and phi/predecessor correspondence.
+   Continue expanding verifier coverage for instruction-specific typing and call
+   signatures; passing the verifier is not a proof of backend correctness.

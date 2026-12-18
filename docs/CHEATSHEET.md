@@ -26,7 +26,7 @@ Exactly one `fn main() -> i64`; its return value is the exit code. Newline-separ
 | `trait_dyn` | `trait T { fn m(self) -> T } struct S { .. } impl T for S { fn m(self) -> T { ... } } fn f(x: dyn T) -> T` | Dynamic dispatch through a 'dyn Trait' parameter. Every declared method must be implemented, and the … |
 | `type_alias` | `type Alias = i64` | Plain alias; the alias name is interchangeable with the aliased type. |
 | `bounded_range_type` | `type Percent = i64 range 0..100` | Bounded integer type. Constant assignments outside the range are compile errors (LIR-E3004); dynamic values … |
-| `generics` | `fn id<T>(x: T) -> T struct Box<T> { v: T } id<i64>(3) Box<i64> { v: 3 }` | Monomorphized generics: instantiate explicitly with <T> at call/construction sites. Nested generic arguments … |
+| `generics` | `fn id<T>(x: T) -> T struct Box<T> { v: T } id<i64>(3) Box<i64> { v: 3 } Option<Option<i64>>` | Generics are monomorphized. Explicit <T> arguments are supported; simple function parameters can also infer T, … |
 | `import` | `import core import math import std::crypto import "../lib/util.lir"` | Resolves to an embedded std module (core, csv, io, os, sys, net, crypto, json, jsonl, math, str, algo, … |
 
 ## Statements
