@@ -54,7 +54,7 @@ try.**
 | Error handling | `Result<T,E>`, `?`, `??`, `Option<T>` | multiple returns + `or_return` / `or_else` |
 | Sum types | `enum` with payloads, exhaustive `match` | tagged `union` + exhaustive `switch` |
 | Distinct/new types | no (`type X = i64` is a plain alias) | **yes** — `distinct` with explicit casts |
-| Slices | `[]T` accepted, **no range slicing** (`a[1..3]` rejected) | **yes** — `x[:]`, `x[a:b]` free on arrays/dynamic/slices |
+| Slices | `[]T` type plus range slicing `a[lo..hi]`, `a[..hi]`, `a[lo..]`, `a[..]` on arrays and strings (a slice is a fresh copy, not a view) | **yes** — `x[:]`, `x[a:b]` free on arrays/dynamic/slices |
 | Dynamic arrays | `@array_new` / `@array_push` (raw pointer) | `[dynamic]T` + `append`, `make`/`delete` |
 | Maps | `@map_*` builtins | `map[K]V` with `m[k]`, `v, ok :=` |
 | Data-oriented layout | no `#soa`, no swizzling | **`#soa`, array programming, swizzles** |
@@ -247,9 +247,10 @@ iteration.
    SIMD/SoA workload is simply not LIR's territory yet.
 4. **`distinct` types.** `type Celsius = distinct i64` buys unit safety for free.
    In LIR an alias is transparent and `let c: Celsius = 5` is unguarded.
-5. **Slices.** `x[:]`, `x[1..3]`, `for &x in xs`. LIR accepts `[]T` but rejects
-   range slicing (`LIR-E2001 expected rbracket, got dot_dot`) — this is the
-   single most annoying difference when porting Odin-shaped code.
+5. **Slices.** `x[:]`, `x[1..3]`, `for &x in xs`. LIR supports range slicing
+   (`a[lo..hi]`, `a[..hi]`, `a[lo..]`, `a[..]`) on arrays and strings, but a
+   slice is a fresh copy rather than a zero-copy view, and `for &x in xs`
+   reference iteration is still rejected.
 6. **C FFI.** `foreign import` + `#link_name` is a first-class feature and the
    reason Odin ships DirectX/Metal/Vulkan/OpenGL bindings. LIR accepts
    `extern "C" fn` declarations, but only the C11 backend emits a real C

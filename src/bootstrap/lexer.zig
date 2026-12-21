@@ -240,6 +240,7 @@ pub const keyword_entries = [_]KeywordEntry{
     .{ .word = "elif", .kind = .kw_elif },
     .{ .word = "and", .kind = .and_and },
     .{ .word = "or", .kind = .pipe_pipe },
+    .{ .word = "not", .kind = .bang },
     .{ .word = "i8", .kind = .kw_i8 },
     .{ .word = "i16", .kind = .kw_i16 },
     .{ .word = "i32", .kind = .kw_i32 },

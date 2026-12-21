@@ -470,15 +470,12 @@ pub const topics = [_]Topic{
         \\  extern fn / mod foo         no FFI or module declarations
         \\  i128 / u128 / char          no such types
         \\  nested fn inside a body     closures use |x| ... instead
-        \\  labelled loops, 'break v'   not implemented
-        \\  for i, v in arr             no index/value form
-        \\  a[..] slice ranges          no slicing syntax
+        \\  'break v' value             not implemented (labels exist: 'name: loop')
         \\  {expr:#x} format specs      interpolation has no specifiers
         \\  struct A { b: B }           struct-typed field (use *B)
-        \\  a[1][0]                     bind the intermediate result first
-        \\  implicit numeric widening   always write 'as T'
+        \\  implicit runtime widening   write 'as T' (compile-time-constant
+        \\                              integers do coerce to float)
         \\  immutable shadowing in one scope (use a nested block)
-        \\  'not x'                     use '!x'
         \\  'pure fn' / 'requires'      use #[pure] / #[pre(...)]
         \\
         \\Whole subsystems still missing: package registry, LSP, formatter,

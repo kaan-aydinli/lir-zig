@@ -73,6 +73,9 @@ pub const IRGen = struct {
     loop_break: [32]u16 = undefined,
     loop_continue: [32]u16 = undefined,
     loop_scope_depths: [32]u32 = undefined,
+    /// Label of the loop at the same stack slot ("" = unlabelled), from the
+    /// loop node's extra_text span when flags bit3 is set.
+    loop_labels: [32][]const u8 = @splat(""),
     loop_depth: u32 = 0,
 
     // Defer LIFO stack
@@ -148,6 +151,29 @@ pub const IRGen = struct {
         if (idx == 0 or idx >= self.ast.count) return "";
         const n = self.ast.nodes[idx];
         return self.srcText(n.text_start, n.text_len, n.source_id);
+    }
+
+    /// Label of a loop node: its extra_text span when flags bit3 is set.
+    fn loopLabelOf(self: *const IRGen, idx: u32) []const u8 {
+        if (idx == 0 or idx >= self.ast.count) return "";
+        const n = self.ast.nodes[idx];
+        if ((n.flags & 8) == 0 or n.extra_text_len == 0) return "";
+        return self.srcText(n.extra_text_start, n.extra_text_len, n.source_id);
+    }
+
+    /// Resolve a break/continue node's target loop slot: the innermost loop,
+    /// or the innermost loop carrying the node's label (flags bit0).
+    fn resolveLoopTarget(self: *IRGen, idx: u32, node: ASTNode) ?u32 {
+        if (self.loop_depth == 0) return null;
+        if ((node.flags & 1) == 0) return self.loop_depth - 1;
+        const name = self.nodeText(idx);
+        var k = self.loop_depth;
+        while (k > 0) {
+            k -= 1;
+            if (eql(self.loop_labels[k], name)) return k;
+        }
+        self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "no enclosing loop is labelled '{s}'", .{name});
+        return null;
     }
 
     fn curFn(self: *IRGen) *IRFn {
@@ -745,8 +771,8 @@ pub const IRGen = struct {
                 eql(cname, "@println") or eql(cname, "@array_push") or eql(cname, "@panic")) return false;
             return true;
         }
-        return switch (k) {
-            .int_literal, .float_literal, .identifier, .binary_expr, .unary_expr, .cast_expr, .field_access, .index_expr, .ternary_expr, .match_expr, .deref, .addr_of, .struct_init, .method_call, .scoped_access, .array_lit, .tuple_lit, .closure_expr, .try_expr, .coalesce_expr, .comptime_expr, .list_comp, .map_lit, .spawn_expr, .interp_string => true,
+            return switch (k) {
+            .int_literal, .float_literal, .identifier, .binary_expr, .unary_expr, .cast_expr, .field_access, .index_expr, .slice_expr, .ternary_expr, .match_expr, .deref, .addr_of, .struct_init, .method_call, .scoped_access, .array_lit, .tuple_lit, .closure_expr, .try_expr, .coalesce_expr, .comptime_expr, .list_comp, .map_lit, .spawn_expr, .interp_string => true,
             else => false,
         };
     }
@@ -766,11 +792,40 @@ pub const IRGen = struct {
                 }
             },
             .return_stmt => {
-                const v = if (node.child0 != 0) self.genExpr(node.child0) else blk: {
+                var v = if (node.child0 != 0) self.genExpr(node.child0) else blk: {
                     const zero = self.allocVreg();
                     self.emit(.{ .op = .const_int, .dest = zero, .imm = 0 });
                     break :blk zero;
                 };
+                if (node.child0 != 0) {
+                    const rty = if (self.sema_info) |si| si.node_types[node.child0] else sema_mod.SemaType.unknown;
+                    if (rty == .fixed_array) {
+                        // A fixed array value is a pointer into a stack
+                        // alloca; returning it bare hands the caller a
+                        // dangling frame pointer (the VM faults on the
+                        // first read after the callee frame pops). Copy
+                        // the aggregate to the heap, like struct_init
+                        // values, so the returned pointer stays valid on
+                        // every backend.
+                        const bytes = rty.fixedTotalBytes();
+                        if (bytes == 0) {
+                            self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "cannot return this fixed array: its element size is not statically known", .{});
+                        } else {
+                            const sz_v = self.constVregOf(@intCast(bytes));
+                            var margs: [8]u16 = @splat(0);
+                            margs[0] = sz_v;
+                            const heap_v = self.allocVreg();
+                            self.emit(.{ .op = .call_malloc, .dest = heap_v, .args = margs, .arg_count = 1, .struct_alloc = true });
+                            const cv = self.constVregOf(@intCast(bytes));
+                            var cargs: [8]u16 = @splat(0);
+                            cargs[0] = heap_v;
+                            cargs[1] = v;
+                            cargs[2] = cv;
+                            self.emit(.{ .op = .call_memcpy, .dest = heap_v, .args = cargs, .arg_count = 3 });
+                            v = heap_v;
+                        }
+                    }
+                }
                 self.emitDefersDownTo(1, false);
                 self.emit(.{ .op = .ret, .src1 = v });
             },
@@ -801,31 +856,62 @@ pub const IRGen = struct {
                     }
                     return;
                 }
-                const fixed_count: ?u32 = if (node.type_tag == .fixed_array)
-                    @max(node.extra, 1)
-                else if (node.child0 != 0 and self.sema_info != null and self.sema_info.?.node_types[node.child0] == .fixed_array)
-                    @max(self.sema_info.?.node_types[node.child0].fixed_array.len, 1)
+                const init_ty: sema_mod.SemaType = if (node.child0 != 0 and self.sema_info != null)
+                    self.sema_info.?.node_types[node.child0]
                 else
+                    sema_mod.SemaType.unknown;
+                const nested_ann = node.type_tag == .fixed_array and node.elem_type == .fixed_array;
+                const nested_init = init_ty == .fixed_array and init_ty.fixed_array.elem == .fixed_array;
+                const fixed_count: ?u32 = if (node.type_tag == .fixed_array) blk: {
+                    var c: u64 = @max(node.extra, 1);
+                    if (nested_ann) c *= @max(node.elem_extra, 1);
+                    break :blk @intCast(@min(c, 1_000_000));
+                } else if (init_ty == .fixed_array) blk: {
+                    const ifa = init_ty.fixed_array;
+                    var c: u64 = @max(ifa.len, 1);
+                    if (ifa.elem == .fixed_array) c *= @max(ifa.elem_extra, 1);
+                    break :blk @intCast(@min(c, 1_000_000));
+                } else
                     null;
 
                 if (fixed_count) |count| {
                     const init_is_splat = node.child0 != 0 and
                         self.ast.nodes[node.child0].kind == .call_expr and
                         eql(self.nodeText(self.ast.nodes[node.child0].child0), "@splat");
-                    if (node.child0 == 0 or self.ast.nodes[node.child0].kind == .array_lit or init_is_splat) {
+                    if (node.child0 == 0 or init_is_splat or (!nested_ann and !nested_init and self.ast.nodes[node.child0].kind == .array_lit)) {
                         const base_slot = self.allocMultiSlots(count);
                         const ptr_v = self.allocVreg();
                         self.emit(.{ .op = .alloca, .dest = ptr_v, .slot = base_slot, .imm = @intCast(count * 8) });
                         if (base_slot < self.curFn().local_addr_taken.len) {
                             self.curFn().local_addr_taken[base_slot] = true;
                         }
-                        const elem_is_byte = node.elem_type == .u8 or node.elem_type == .i8;
+                        const elem_is_byte = blk2: {
+                            if (nested_ann) break :blk2 node.elem_elem == .u8 or node.elem_elem == .i8;
+                            if (nested_init) break :blk2 init_ty.fixed_array.elem_elem == .u8 or init_ty.fixed_array.elem_elem == .i8;
+                            break :blk2 node.elem_type == .u8 or node.elem_type == .i8;
+                        };
                         if (init_is_splat) {
                             // @splat(v) takes its length from the annotation.
                             const splat_call = self.ast.nodes[node.child0];
                             const vnode = self.ast.nodes[splat_call.child2].child0;
-                            const fill_v = self.genExpr(vnode);
-                            self.emitFixedArrayFill(ptr_v, count, fill_v, 0, elem_is_byte);
+                            if (nested_ann or nested_init) {
+                                const cols: u32 = if (nested_ann) node.elem_extra else init_ty.fixed_array.elem_extra;
+                                const rows: u32 = if (cols > 0) count / cols else 0;
+                                if (self.ast.nodes[vnode].kind == .array_lit) {
+                                    var r: u32 = 0;
+                                    while (r < rows) : (r += 1) self.fillRowFromLiteral(ptr_v, vnode, r * cols, cols, elem_is_byte);
+                                } else {
+                                    const src = self.genExpr(vnode);
+                                    var r: u32 = 0;
+                                    while (r < rows) : (r += 1) {
+                                        const dst = self.emitSlotAddr(ptr_v, @as(i64, @intCast(r * cols)) * 8);
+                                        self.emitCopySlots(dst, src, cols, elem_is_byte);
+                                    }
+                                }
+                            } else {
+                                const fill_v = self.genExpr(vnode);
+                                self.emitFixedArrayFill(ptr_v, count, fill_v, 0, elem_is_byte);
+                            }
                         } else if (node.child0 != 0) {
                             const init_node = self.ast.nodes[node.child0];
                             if ((init_node.flags & 1) != 0) {
@@ -895,18 +981,20 @@ pub const IRGen = struct {
                     self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "break outside loop", .{});
                     return;
                 }
-                const ldepth = self.loop_scope_depths[self.loop_depth - 1];
+                const target = self.resolveLoopTarget(idx, node) orelse return;
+                const ldepth = self.loop_scope_depths[target];
                 self.emitDefersDownTo(ldepth + 1, false);
-                self.emit(.{ .op = .jump, .target_block = self.loop_break[self.loop_depth - 1] });
+                self.emit(.{ .op = .jump, .target_block = self.loop_break[target] });
             },
             .continue_stmt => {
                 if (self.loop_depth == 0) {
                     self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "continue outside loop", .{});
                     return;
                 }
-                const ldepth = self.loop_scope_depths[self.loop_depth - 1];
+                const target = self.resolveLoopTarget(idx, node) orelse return;
+                const ldepth = self.loop_scope_depths[target];
                 self.emitDefersDownTo(ldepth + 1, false);
-                self.emit(.{ .op = .jump, .target_block = self.loop_continue[self.loop_depth - 1] });
+                self.emit(.{ .op = .jump, .target_block = self.loop_continue[target] });
             },
             .expr_stmt => {
                 if (node.child0 != 0) _ = self.genExpr(node.child0);
@@ -1026,6 +1114,216 @@ pub const IRGen = struct {
         const res = self.allocVreg();
         self.emit(.{ .op = ir_op, .dest = res, .src1 = old_v, .src2 = rhs_v });
         return res;
+    }
+
+    /// Address of `base + byte_off` (base itself when off == 0).
+    fn emitSlotAddr(self: *IRGen, base: u16, byte_off: i64) u16 {
+        if (byte_off == 0) return base;
+        const ov = self.allocVreg();
+        self.emit(.{ .op = .const_int, .dest = ov, .imm = byte_off });
+        const p = self.allocVreg();
+        self.emit(.{ .op = .add, .dest = p, .src1 = base, .src2 = ov });
+        return p;
+    }
+
+    fn emitSlotStore(self: *IRGen, base: u16, byte_off: i64, val: u16, is_byte: bool) void {
+        const ep = self.emitSlotAddr(base, byte_off);
+        if (is_byte) {
+            var wa: [8]u16 = @splat(0);
+            wa[0] = ep;
+            wa[1] = val;
+            self.emit(.{ .op = .call_write_byte, .args = wa, .arg_count = 2 });
+        } else {
+            self.emit(.{ .op = .deref_store, .src1 = ep, .src2 = val });
+        }
+    }
+
+    /// Copy `slots` consecutive slots (8-byte each, or single bytes when
+    /// is_byte) from src to dst. Used for nested fixed-array rows, whose
+    /// storage lives inline in the outer aggregate.
+    fn emitCopySlots(self: *IRGen, dst: u16, src: u16, slots: u32, is_byte: bool) void {
+        if (slots == 0) return;
+        const step: i64 = if (is_byte) 1 else 8;
+        if (slots <= 8) {
+            var k: u32 = 0;
+            while (k < slots) : (k += 1) {
+                const off = @as(i64, @intCast(k)) * step;
+                const sp = self.emitSlotAddr(src, off);
+                const dp = self.emitSlotAddr(dst, off);
+                const v = self.allocVreg();
+                if (is_byte) {
+                    var ra: [8]u16 = @splat(0);
+                    ra[0] = sp;
+                    self.emit(.{ .op = .call_read_byte, .dest = v, .args = ra, .arg_count = 1 });
+                    var wa: [8]u16 = @splat(0);
+                    wa[0] = dp;
+                    wa[1] = v;
+                    self.emit(.{ .op = .call_write_byte, .args = wa, .arg_count = 2 });
+                } else {
+                    self.emit(.{ .op = .deref_load, .dest = v, .src1 = sp });
+                    self.emit(.{ .op = .deref_store, .src1 = dp, .src2 = v });
+                }
+            }
+            return;
+        }
+        const dst_slot = self.allocHiddenSlot();
+        self.emit(.{ .op = .store_local, .src1 = dst, .slot = dst_slot });
+        const src_slot = self.allocHiddenSlot();
+        self.emit(.{ .op = .store_local, .src1 = src, .slot = src_slot });
+        const idx_slot = self.allocHiddenSlot();
+        const zero_v = self.constVregOf(0);
+        self.emit(.{ .op = .store_local, .src1 = zero_v, .slot = idx_slot });
+
+        const cond_blk = self.newBlock();
+        const body_blk = self.newBlock();
+        const done_blk = self.newBlock();
+        self.emit(.{ .op = .jump, .target_block = cond_blk });
+
+        self.cur_block_idx = cond_blk;
+        const cur_i = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = cur_i, .slot = idx_slot });
+        const lim_v = self.constVregOf(@intCast(slots));
+        const cmp_v = self.allocVreg();
+        self.emit(.{ .op = .cmp_lt, .dest = cmp_v, .src1 = cur_i, .src2 = lim_v });
+        self.emit(.{ .op = .cond_jump, .src1 = cmp_v, .target_block = body_blk, .alt_block = done_blk });
+
+        self.cur_block_idx = body_blk;
+        const bi = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = bi, .slot = idx_slot });
+        const step_v = self.constVregOf(step);
+        const off_v = self.allocVreg();
+        self.emit(.{ .op = .mul, .dest = off_v, .src1 = bi, .src2 = step_v });
+        const src_l = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = src_l, .slot = src_slot });
+        const sp = self.allocVreg();
+        self.emit(.{ .op = .add, .dest = sp, .src1 = src_l, .src2 = off_v });
+        const dst_l = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = dst_l, .slot = dst_slot });
+        const dp = self.allocVreg();
+        self.emit(.{ .op = .add, .dest = dp, .src1 = dst_l, .src2 = off_v });
+        const v = self.allocVreg();
+        if (is_byte) {
+            var ra: [8]u16 = @splat(0);
+            ra[0] = sp;
+            self.emit(.{ .op = .call_read_byte, .dest = v, .args = ra, .arg_count = 1 });
+            var wa: [8]u16 = @splat(0);
+            wa[0] = dp;
+            wa[1] = v;
+            self.emit(.{ .op = .call_write_byte, .args = wa, .arg_count = 2 });
+        } else {
+            self.emit(.{ .op = .deref_load, .dest = v, .src1 = sp });
+            self.emit(.{ .op = .deref_store, .src1 = dp, .src2 = v });
+        }
+        const one_v = self.constVregOf(1);
+        const next_i = self.allocVreg();
+        self.emit(.{ .op = .add, .dest = next_i, .src1 = bi, .src2 = one_v });
+        self.emit(.{ .op = .store_local, .src1 = next_i, .slot = idx_slot });
+        self.emit(.{ .op = .jump, .target_block = cond_blk });
+
+        self.cur_block_idx = done_blk;
+    }
+
+    /// Fill `cols` slots starting at `start_slot` from a row literal node
+    /// (repeat `[v; n]` or element list). Missing elements zero-fill.
+    fn fillRowFromLiteral(self: *IRGen, ptr_v: u16, row_idx: u32, start_slot: u32, cols: u32, is_byte: bool) void {
+        const rn = self.ast.nodes[row_idx];
+        const step: i64 = if (is_byte) 1 else 8;
+        if ((rn.flags & 1) != 0) {
+            const v = self.genExpr(rn.child0);
+            self.emitFixedArrayFill(ptr_v, start_slot + cols, v, start_slot, is_byte);
+            return;
+        }
+        var elem = rn.child0;
+        var c: u32 = 0;
+        while (elem != 0 and c < cols) : (elem = self.ast.nodes[elem].child1) {
+            const ev = self.genExpr(self.ast.nodes[elem].child0);
+            self.emitSlotStore(ptr_v, @as(i64, @intCast(start_slot + c)) * step, ev, is_byte);
+            c += 1;
+        }
+        if (c < cols) {
+            const zero_v = self.constVregOf(0);
+            self.emitFixedArrayFill(ptr_v, start_slot + cols, zero_v, start_slot + c, is_byte);
+        }
+    }
+
+    /// Materialize a fixed-array literal whose sema type is .fixed_array
+    /// (nested `[[...], ...]` forms and repeat forms) into a fresh alloca
+    /// and return its pointer. Rows are stored inline (cols slots each),
+    /// never as dynamic-array handles.
+    fn genFixedArrayLiteral(self: *IRGen, idx: u32, ty: sema_mod.SemaType) u16 {
+        const node = self.ast.nodes[idx];
+        if (ty != .fixed_array) return 0;
+        const fa = ty.fixed_array;
+        const nested = fa.elem == .fixed_array;
+        var slots_per: u64 = 1;
+        if (nested) {
+            if (!ty.nestedElemKnown()) {
+                self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "nested fixed array element size is unknown (inner length lost); bind the row to a typed local first", .{});
+                return 0;
+            }
+            slots_per = fa.elem_extra;
+        }
+        const total64 = @as(u64, fa.len) * slots_per;
+        if (total64 == 0 or total64 > 1_000_000) {
+            self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "fixed array literal of {d} slots is out of supported range", .{total64});
+            return 0;
+        }
+        const total_slots: u32 = @intCast(total64);
+        const base_slot = self.allocMultiSlots(total_slots);
+        const ptr_v = self.allocVreg();
+        self.emit(.{ .op = .alloca, .dest = ptr_v, .slot = base_slot, .imm = @intCast(total64 * 8) });
+        if (base_slot < self.curFn().local_addr_taken.len) {
+            self.curFn().local_addr_taken[base_slot] = true;
+        }
+        const elem_tag = if (nested) fa.elem_elem else fa.elem;
+        const is_byte = elem_tag == .u8 or elem_tag == .i8;
+        const step: i64 = if (is_byte) 1 else 8;
+        if ((node.flags & 1) != 0) {
+            // Repeat [v; N]
+            if (nested) {
+                if (self.ast.nodes[node.child0].kind == .array_lit) {
+                    var r: u32 = 0;
+                    while (r < fa.len) : (r += 1) {
+                        self.fillRowFromLiteral(ptr_v, node.child0, @intCast(@as(u64, r) * slots_per), @intCast(slots_per), is_byte);
+                    }
+                } else {
+                    const src = self.genExpr(node.child0);
+                    var r: u32 = 0;
+                    while (r < fa.len) : (r += 1) {
+                        const dst = self.emitSlotAddr(ptr_v, @as(i64, @intCast(@as(u64, r) * slots_per)) * 8);
+                        self.emitCopySlots(dst, src, @intCast(slots_per), is_byte);
+                    }
+                }
+            } else {
+                const fill_v = self.genExpr(node.child0);
+                self.emitFixedArrayFill(ptr_v, total_slots, fill_v, 0, is_byte);
+            }
+            return ptr_v;
+        }
+        var elem = node.child0;
+        var ordinal: u32 = 0;
+        while (elem != 0) : (elem = self.ast.nodes[elem].child1) {
+            if (ordinal >= fa.len) break;
+            const e = self.ast.nodes[elem].child0;
+            if (nested) {
+                if (self.ast.nodes[e].kind == .array_lit) {
+                    self.fillRowFromLiteral(ptr_v, e, @intCast(@as(u64, ordinal) * slots_per), @intCast(slots_per), is_byte);
+                } else {
+                    const src = self.genExpr(e);
+                    const dst = self.emitSlotAddr(ptr_v, @as(i64, @intCast(@as(u64, ordinal) * slots_per)) * 8);
+                    self.emitCopySlots(dst, src, @intCast(slots_per), is_byte);
+                }
+            } else {
+                const ev = self.genExpr(e);
+                self.emitSlotStore(ptr_v, @as(i64, ordinal) * step, ev, is_byte);
+            }
+            ordinal += 1;
+        }
+        if (ordinal < fa.len) {
+            const zero_v = self.constVregOf(0);
+            self.emitFixedArrayFill(ptr_v, total_slots, zero_v, @intCast(@as(u64, ordinal) * slots_per), is_byte);
+        }
+        return ptr_v;
     }
 
     fn isContiguousIndexed(self: *const IRGen, index_node_idx: u32) bool {
@@ -1159,7 +1457,8 @@ pub const IRGen = struct {
             .index_expr => {
                 const arr_v = self.genExpr(lhs.child0);
                 const idx_v = self.genExpr(lhs.child1);
-                const rhs_v = self.genExpr(node.child1);
+                const row_assign = if (self.sema_info) |si| si.node_types[lhs_idx] == .fixed_array else false;
+                const rhs_v = if (row_assign) @as(u16, 0) else self.genExpr(node.child1);
                 const is_map = if (self.sema_info) |si| si.node_types[lhs.child0] == .map_t else false;
                 if (is_map) {
                     const val_v = if (op == .assign) rhs_v else blk: {
@@ -1175,6 +1474,35 @@ pub const IRGen = struct {
                     sargs[1] = idx_v;
                     sargs[2] = val_v;
                     self.emit(.{ .op = .call_map_set, .dest = 0, .args = sargs, .arg_count = 3 });
+                } else if (row_assign) {
+                    // Whole-row assignment `m[i] = row`: copy the row's
+                    // slots inline into the outer aggregate. Compound ops
+                    // on a row are rejected (the rhs is not evaluated as a
+                    // scalar here).
+                    if (op != .assign) {
+                        self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "compound assignment to a nested fixed-array row is not supported; assign a whole row", .{});
+                    }
+                    self.emitFixedArrayBoundsCheck(lhs_idx, idx_v);
+                    const base_lty = self.sema_info.?.node_types[lhs.child0];
+                    const lty = self.sema_info.?.node_types[lhs_idx];
+                    const cols = base_lty.fixed_array.elem_extra;
+                    const stride = self.sema_info.?.node_types[lhs.child0].fixedElemBytes();
+                    if (stride == 0 or cols == 0) {
+                        self.recordErrorAt(error.InvalidConstruct, lhs.source_id, lhs.line, lhs.col, "nested fixed array element size is unknown (inner length lost); bind the row to a typed local first", .{});
+                    } else {
+                        const sv = self.constVregOf(@intCast(stride));
+                        const off = self.allocVreg();
+                        self.emit(.{ .op = .mul, .dest = off, .src1 = idx_v, .src2 = sv });
+                        const elem_ptr = self.allocVreg();
+                        self.emit(.{ .op = .add, .dest = elem_ptr, .src1 = arr_v, .src2 = off });
+                        const e_is_byte = lty.fixed_array.elem_elem == .u8 or lty.fixed_array.elem_elem == .i8;
+                        if (self.ast.nodes[node.child1].kind == .array_lit) {
+                            self.fillRowFromLiteral(elem_ptr, node.child1, 0, cols, e_is_byte);
+                        } else {
+                            const src = self.genExpr(node.child1);
+                            self.emitCopySlots(elem_ptr, src, cols, e_is_byte);
+                        }
+                    }
                 } else if (self.isContiguousIndexed(lhs_idx)) {
                     self.emitFixedArrayBoundsCheck(lhs_idx, idx_v);
                     self.emitPtrIndexGuard(idx_v, 1);
@@ -1348,6 +1676,7 @@ pub const IRGen = struct {
             self.loop_break[self.loop_depth] = after_blk;
             self.loop_continue[self.loop_depth] = cond_blk;
             self.loop_scope_depths[self.loop_depth] = self.scope_depth;
+            self.loop_labels[self.loop_depth] = self.loopLabelOf(idx);
             self.loop_depth += 1;
         }
 
@@ -1434,6 +1763,7 @@ pub const IRGen = struct {
                 self.loop_break[self.loop_depth] = after_blk;
                 self.loop_continue[self.loop_depth] = step_blk;
                 self.loop_scope_depths[self.loop_depth] = self.scope_depth;
+                self.loop_labels[self.loop_depth] = self.loopLabelOf(idx);
                 self.loop_depth += 1;
             }
 
@@ -1468,10 +1798,23 @@ pub const IRGen = struct {
             self.emit(.{ .op = .store_local, .src1 = zero, .slot = idx_slot });
 
             var fixed_len: ?u32 = null;
+            var is_string_iter = false;
+            var iter_stride: u64 = 8;
+            var iter_nested = false;
             if (self.sema_info) |si| {
                 if (si.node_types[node.child0] == .fixed_array) {
                     fixed_len = si.node_types[node.child0].fixed_array.len;
+                    iter_stride = si.node_types[node.child0].fixedElemBytes();
+                    iter_nested = si.node_types[node.child0].fixed_array.elem == .fixed_array;
+                    if (iter_stride == 0) {
+                        self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "nested fixed array element size is unknown (inner length lost); bind the iterable to a typed local first", .{});
+                        iter_stride = 8;
+                    }
                 }
+                // Strings iterate byte by byte through the string ops, not
+                // the dynamic-array ops (different handle layout): routing a
+                // string through call_array_len/call_array_get faults.
+                is_string_iter = si.node_types[node.child0] == .string;
             }
 
             const len_v = self.allocVreg();
@@ -1480,13 +1823,22 @@ pub const IRGen = struct {
             } else {
                 var len_args: [8]u16 = @splat(0);
                 len_args[0] = arr_v;
-                self.emit(.{ .op = .call_array_len, .dest = len_v, .args = len_args, .arg_count = 1 });
+                self.emit(.{ .op = if (is_string_iter) .call_string_len else .call_array_len, .dest = len_v, .args = len_args, .arg_count = 1 });
             }
             const len_slot = self.allocHiddenSlot();
             self.emit(.{ .op = .store_local, .src1 = len_v, .slot = len_slot });
 
             self.pushScope();
-            const var_slot = self.defineLocal(loop_var_name);
+            // Pair form `for i, v in xs`: the value variable takes the
+            // extra_text name and the index variable (loop_var_name) gets
+            // its own slot, refreshed from the hidden counter each round.
+            const is_pair_form = (node.flags & 4) != 0;
+            const value_var_name = if (is_pair_form)
+                self.srcText(node.extra_text_start, node.extra_text_len, node.source_id)
+            else
+                loop_var_name;
+            const var_slot = self.defineLocal(value_var_name);
+            const index_var_slot: ?u16 = if (is_pair_form) self.defineLocal(loop_var_name) else null;
 
             const cond_blk = self.newBlock();
             const body_blk = self.newBlock();
@@ -1508,6 +1860,7 @@ pub const IRGen = struct {
                 self.loop_break[self.loop_depth] = after_blk;
                 self.loop_continue[self.loop_depth] = step_blk;
                 self.loop_scope_depths[self.loop_depth] = self.scope_depth;
+                self.loop_labels[self.loop_depth] = self.loopLabelOf(idx);
                 self.loop_depth += 1;
             }
 
@@ -1516,8 +1869,18 @@ pub const IRGen = struct {
             self.emit(.{ .op = .load_local, .dest = arr_l, .slot = arr_slot });
             const idx_l = self.allocVreg();
             self.emit(.{ .op = .load_local, .dest = idx_l, .slot = idx_slot });
+            if (index_var_slot) |islot| {
+                self.emit(.{ .op = .store_local, .src1 = idx_l, .slot = islot });
+            }
             const elem_v = self.allocVreg();
-            if (fixed_len != null) {
+            if (fixed_len != null and iter_nested) {
+                // Nested rows: the loop variable binds the row ADDRESS
+                // (inline in the outer aggregate), not a loaded scalar.
+                const sv = self.constVregOf(@intCast(iter_stride));
+                const off = self.allocVreg();
+                self.emit(.{ .op = .mul, .dest = off, .src1 = idx_l, .src2 = sv });
+                self.emit(.{ .op = .add, .dest = elem_v, .src1 = arr_l, .src2 = off });
+            } else if (fixed_len != null) {
                 const three = self.allocVreg();
                 self.emit(.{ .op = .const_int, .dest = three, .imm = 3 });
                 const off = self.allocVreg();
@@ -1529,7 +1892,7 @@ pub const IRGen = struct {
                 var get_args: [8]u16 = @splat(0);
                 get_args[0] = arr_l;
                 get_args[1] = idx_l;
-                self.emit(.{ .op = .call_array_get, .dest = elem_v, .args = get_args, .arg_count = 2 });
+                self.emit(.{ .op = if (is_string_iter) .call_string_char_at else .call_array_get, .dest = elem_v, .args = get_args, .arg_count = 2 });
             }
             self.emit(.{ .op = .store_local, .src1 = elem_v, .slot = var_slot });
             if (node.child1 != 0) self.genBlockRoot(node.child1, false, false);
@@ -1551,6 +1914,169 @@ pub const IRGen = struct {
             self.popScope();
             self.cur_block_idx = after_blk;
         }
+    }
+
+    /// Lower `base[lo..hi]` (either bound may be omitted). Strings delegate
+    /// to the `call_string_slice` runtime op. Arrays, fixed arrays, slices,
+    /// and pointers copy the selected elements into a fresh dynamic array
+    /// with a synthesized loop over existing IR ops, so every backend
+    /// inherits the semantics. Bounds are half-open (0 <= lo <= hi <= len):
+    /// fixed-length bases get a branchless `bounds_check` against len+1,
+    /// the lo<=hi relation and raw pointers get a trapping branch, matching
+    /// the language's trap-on-invalid-access rule (exit via unreachable_trap).
+    fn genSlice(self: *IRGen, idx: u32) u16 {
+        const node = self.ast.nodes[idx];
+        const base_v = self.genExpr(node.child0);
+        const base_ty = if (self.sema_info) |si| si.node_types[node.child0] else sema_mod.SemaType.unknown;
+        if (base_ty == .fixed_array and base_ty.fixed_array.elem == .fixed_array) {
+            self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "slicing the outer dimension of a nested fixed array is not supported; slice a row instead, e.g. m[i][lo..hi]", .{});
+            return 0;
+        }
+        const has_lo = (node.flags & 1) != 0;
+        const has_hi = (node.flags & 2) != 0;
+
+        if (base_ty == .string) {
+            const lo_v = if (has_lo) self.genExpr(node.child1) else self.constVregOf(0);
+            const hi_v = blk: {
+                if (has_hi) break :blk self.genExpr(node.child2);
+                var largs: [8]u16 = @splat(0);
+                largs[0] = base_v;
+                const lv = self.allocVreg();
+                self.emit(.{ .op = .call_string_len, .dest = lv, .args = largs, .arg_count = 1 });
+                break :blk lv;
+            };
+            var sargs: [8]u16 = @splat(0);
+            sargs[0] = base_v;
+            sargs[1] = lo_v;
+            sargs[2] = hi_v;
+            const dest = self.allocVreg();
+            self.emit(.{ .op = .call_string_slice, .dest = dest, .args = sargs, .arg_count = 3 });
+            return dest;
+        }
+
+        // Runtime length where one is knowable. Raw pointers have none:
+        // sema requires both bounds for them, and the checks below degrade
+        // to the lo<=hi trap (the same trust level as pointer indexing).
+        const len_v: ?u16 = switch (base_ty) {
+            .fixed_array => |fa| self.constVregOf(@intCast(fa.len)),
+            .array => blk: {
+                var largs: [8]u16 = @splat(0);
+                largs[0] = base_v;
+                const lv = self.allocVreg();
+                self.emit(.{ .op = .call_array_len, .dest = lv, .args = largs, .arg_count = 1 });
+                break :blk lv;
+            },
+            else => null,
+        };
+        const lo_v = if (has_lo) self.genExpr(node.child1) else self.constVregOf(0);
+        const hi_v = if (has_hi) self.genExpr(node.child2) else (len_v orelse self.constVregOf(0));
+
+        if (len_v) |lv| {
+            const one = self.constVregOf(1);
+            const lenp1 = self.allocVreg();
+            self.emit(.{ .op = .add, .dest = lenp1, .src1 = lv, .src2 = one });
+            self.emit(.{ .op = .bounds_check, .src1 = lo_v, .src2 = lenp1, .arg_count = 2 });
+            self.emit(.{ .op = .bounds_check, .src1 = hi_v, .src2 = lenp1, .arg_count = 2 });
+        }
+        // lo <= hi (also rejects a negative hi when lo was omitted as 0).
+        {
+            const cmp_v = self.allocVreg();
+            self.emit(.{ .op = .cmp_le, .dest = cmp_v, .src1 = lo_v, .src2 = hi_v });
+            const ok_blk = self.newBlock();
+            const trap_blk = self.newBlock();
+            self.emit(.{ .op = .cond_jump, .src1 = cmp_v, .target_block = ok_blk, .alt_block = trap_blk });
+            self.cur_block_idx = trap_blk;
+            self.emit(.{ .op = .unreachable_trap });
+            self.cur_block_idx = ok_blk;
+        }
+
+        const cap_v = self.allocVreg();
+        self.emit(.{ .op = .sub, .dest = cap_v, .src1 = hi_v, .src2 = lo_v });
+        const esize_v = self.constVregOf(8);
+        var nargs: [8]u16 = @splat(0);
+        nargs[0] = cap_v;
+        nargs[1] = esize_v;
+        const out_v = self.allocVreg();
+        self.emit(.{ .op = .call_array_new, .dest = out_v, .args = nargs, .arg_count = 2 });
+
+        const base_slot = self.allocHiddenSlot();
+        self.emit(.{ .op = .store_local, .src1 = base_v, .slot = base_slot });
+        const out_slot = self.allocHiddenSlot();
+        self.emit(.{ .op = .store_local, .src1 = out_v, .slot = out_slot });
+        const i_slot = self.allocHiddenSlot();
+        self.emit(.{ .op = .store_local, .src1 = lo_v, .slot = i_slot });
+        const hi_slot = self.allocHiddenSlot();
+        self.emit(.{ .op = .store_local, .src1 = hi_v, .slot = hi_slot });
+
+        const is_byte = base_ty == .ptr_byte or
+            (base_ty == .fixed_array and (base_ty.fixed_array.elem == .u8 or base_ty.fixed_array.elem == .i8));
+        const is_contiguous = base_ty == .fixed_array or base_ty == .ptr or base_ty == .ptr_struct or
+            base_ty == .ptr_float or base_ty == .ptr_byte;
+
+        const cond_blk = self.newBlock();
+        const body_blk = self.newBlock();
+        const step_blk = self.newBlock();
+        const done_blk = self.newBlock();
+        self.emit(.{ .op = .jump, .target_block = cond_blk });
+
+        self.cur_block_idx = cond_blk;
+        const cur_i = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = cur_i, .slot = i_slot });
+        const cur_hi = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = cur_hi, .slot = hi_slot });
+        const cmp_v = self.allocVreg();
+        self.emit(.{ .op = .cmp_lt, .dest = cmp_v, .src1 = cur_i, .src2 = cur_hi });
+        self.emit(.{ .op = .cond_jump, .src1 = cmp_v, .target_block = body_blk, .alt_block = done_blk });
+
+        self.cur_block_idx = body_blk;
+        const b_l = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = b_l, .slot = base_slot });
+        const i_l = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = i_l, .slot = i_slot });
+        const elem_v = self.allocVreg();
+        if (is_contiguous) {
+            if (is_byte) {
+                // Byte element at base+i: form the address first.
+                const ep = self.allocVreg();
+                self.emit(.{ .op = .add, .dest = ep, .src1 = b_l, .src2 = i_l });
+                var rargs: [8]u16 = @splat(0);
+                rargs[0] = ep;
+                self.emit(.{ .op = .call_read_byte, .dest = elem_v, .args = rargs, .arg_count = 1 });
+            } else {
+                const three = self.constVregOf(3);
+                const off = self.allocVreg();
+                self.emit(.{ .op = .shl, .dest = off, .src1 = i_l, .src2 = three });
+                const ep = self.allocVreg();
+                self.emit(.{ .op = .add, .dest = ep, .src1 = b_l, .src2 = off });
+                self.emit(.{ .op = .deref_load, .dest = elem_v, .src1 = ep });
+            }
+        } else {
+            var gargs: [8]u16 = @splat(0);
+            gargs[0] = b_l;
+            gargs[1] = i_l;
+            self.emit(.{ .op = .call_array_get, .dest = elem_v, .args = gargs, .arg_count = 2 });
+        }
+        const o_l = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = o_l, .slot = out_slot });
+        var pargs: [8]u16 = @splat(0);
+        pargs[0] = o_l;
+        pargs[1] = elem_v;
+        self.emit(.{ .op = .call_array_push, .dest = 0, .args = pargs, .arg_count = 2 });
+        self.emit(.{ .op = .jump, .target_block = step_blk });
+
+        self.cur_block_idx = step_blk;
+        const ci2 = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = ci2, .slot = i_slot });
+        const one_v = self.constVregOf(1);
+        const ni = self.allocVreg();
+        self.emit(.{ .op = .add, .dest = ni, .src1 = ci2, .src2 = one_v });
+        self.emit(.{ .op = .store_local, .src1 = ni, .slot = i_slot });
+        self.emit(.{ .op = .jump, .target_block = cond_blk });
+
+        self.cur_block_idx = done_blk;
+        const res_v = self.allocVreg();
+        self.emit(.{ .op = .load_local, .dest = res_v, .slot = out_slot });
+        return res_v;
     }
 
     fn resolveFieldOffset(self: *const IRGen, field_access_idx: u32) u32 {
@@ -1665,7 +2191,27 @@ pub const IRGen = struct {
         return 0;
     }
 
+    /// Generate an expression, converting compile-time integer constants
+    /// that sema adopted for float slots (`let f: f64 = 1`, `f + 1` with a
+    /// literal operand, `[1.5, 2]` elements). Sema flags such nodes with
+    /// is_float_op while their node type remains int; convert the integer
+    /// result to f64 bits here, at the one choke point every expression
+    /// generation flows through. Genuine float nodes (type .float) are
+    /// untouched.
     fn genExpr(self: *IRGen, idx: u32) u16 {
+        const v = self.genExprInner(idx);
+        if (v == 0) return v;
+        if (self.sema_info) |si| {
+            if (idx < si.is_float_op.len and idx < si.node_types.len and si.is_float_op[idx] and si.node_types[idx].isInt() and self.ast.nodes[idx].kind != .cast_expr) {
+                const dv = self.allocVreg();
+                self.emit(.{ .op = if (si.node_types[idx].isUnsigned()) .uitof else .itof, .dest = dv, .src1 = v });
+                return dv;
+            }
+        }
+        return v;
+    }
+
+    fn genExprInner(self: *IRGen, idx: u32) u16 {
         const res_v = self.genExprRaw(idx);
         if (idx != 0 and self.ast.nodes[idx].kind != .cast_expr) {
             return self.wrapDynTraitIfNeeded(idx, res_v);
@@ -2451,10 +2997,25 @@ pub const IRGen = struct {
                     const zv = self.allocVreg();
                     self.emit(.{ .op = .const_int, .dest = zv, .imm = 0 });
                     self.emit(.{ .op = .store_local, .src1 = zv, .slot = idx_slot });
-                    var largs: [8]u16 = @splat(0);
-                    largs[0] = src_arr;
+                    // A string source iterates bytes via the string ops, not
+                    // the dynamic-array ops (same routing as genFor).
+                    const comp_is_string = if (self.sema_info) |si| si.node_types[node.child1] == .string else false;
+                    const comp_fixed_ty = if (self.sema_info) |si| si.node_types[node.child1] else sema_mod.SemaType.unknown;
+                    const comp_is_fixed = comp_fixed_ty == .fixed_array;
+                    const comp_nested = comp_is_fixed and comp_fixed_ty.fixed_array.elem == .fixed_array;
+                    const comp_stride = comp_fixed_ty.fixedElemBytes();
+                    if (comp_is_fixed and comp_stride == 0) {
+                        self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "nested fixed array element size is unknown (inner length lost); bind the iterable to a typed local first", .{});
+                    }
                     const len_v = self.allocVreg();
-                    self.emit(.{ .op = .call_array_len, .dest = len_v, .args = largs, .arg_count = 1 });
+                    if (comp_is_fixed) {
+                        const fl = self.constVregOf(@intCast(comp_fixed_ty.fixed_array.len));
+                        self.emit(.{ .op = .copy, .dest = len_v, .src1 = fl });
+                    } else {
+                        var largs: [8]u16 = @splat(0);
+                        largs[0] = src_arr;
+                        self.emit(.{ .op = if (comp_is_string) .call_string_len else .call_array_len, .dest = len_v, .args = largs, .arg_count = 1 });
+                    }
                     const len_slot = self.allocHiddenSlot();
                     self.emit(.{ .op = .store_local, .src1 = len_v, .slot = len_slot });
                     const cond_blk = self.newBlock();
@@ -2480,7 +3041,29 @@ pub const IRGen = struct {
                     gargs[0] = sa_l;
                     gargs[1] = ix_l;
                     const item_v = self.allocVreg();
-                    self.emit(.{ .op = .call_array_get, .dest = item_v, .args = gargs, .arg_count = 2 });
+                    if (comp_is_fixed) {
+                        if (comp_nested) {
+                            const sv2 = self.constVregOf(@intCast(comp_stride));
+                            const off2 = self.allocVreg();
+                            self.emit(.{ .op = .mul, .dest = off2, .src1 = ix_l, .src2 = sv2 });
+                            self.emit(.{ .op = .add, .dest = item_v, .src1 = sa_l, .src2 = off2 });
+                        } else if (comp_stride == 1) {
+                            const ep2 = self.allocVreg();
+                            self.emit(.{ .op = .add, .dest = ep2, .src1 = sa_l, .src2 = ix_l });
+                            var rargs2: [8]u16 = @splat(0);
+                            rargs2[0] = ep2;
+                            self.emit(.{ .op = .call_read_byte, .dest = item_v, .args = rargs2, .arg_count = 1 });
+                        } else {
+                            const three2 = self.constVregOf(3);
+                            const off2 = self.allocVreg();
+                            self.emit(.{ .op = .shl, .dest = off2, .src1 = ix_l, .src2 = three2 });
+                            const ep2 = self.allocVreg();
+                            self.emit(.{ .op = .add, .dest = ep2, .src1 = sa_l, .src2 = off2 });
+                            self.emit(.{ .op = .deref_load, .dest = item_v, .src1 = ep2 });
+                        }
+                    } else {
+                        self.emit(.{ .op = if (comp_is_string) .call_string_char_at else .call_array_get, .dest = item_v, .args = gargs, .arg_count = 2 });
+                    }
                     self.emit(.{ .op = .store_local, .src1 = item_v, .slot = var_slot });
                     if (node.child2 != 0) {
                         const pv = self.genExpr(node.child2);
@@ -2625,6 +3208,12 @@ pub const IRGen = struct {
                 return z;
             },
             .array_lit => {
+                if (self.sema_info) |si| {
+                    const lty = si.node_types[idx];
+                    if (lty == .fixed_array and (lty.fixed_array.elem == .fixed_array or (node.flags & 1) == 0)) {
+                        return self.genFixedArrayLiteral(idx, lty);
+                    }
+                }
                 if ((node.flags & 1) != 0) {
                     const count: u32 = if (self.sema_info) |si|
                         @intCast(@max(si.const_vals[idx], 1))
@@ -2715,6 +3304,8 @@ pub const IRGen = struct {
                     var offset: u16 = 0;
                     var ftype: parser.TypeTag = .none;
                     var fextra: u32 = 0;
+                    var felem_extra: u32 = 0;
+                    var df_elem_is_nested = false;
                     const fname = self.nodeText(fi);
                     const fc = @min(sd.field_count, @as(u32, 32));
                     for (0..fc) |k| {
@@ -2723,6 +3314,8 @@ pub const IRGen = struct {
                             offset = @intCast(df.offset);
                             ftype = df.type_tag;
                             fextra = df.extra;
+                            felem_extra = df.elem_extra;
+                            df_elem_is_nested = df.elem_type == .fixed_array;
                             break;
                         }
                     }
@@ -2739,7 +3332,9 @@ pub const IRGen = struct {
                         const dst_v = self.allocVreg();
                         self.emit(.{ .op = .add, .dest = dst_v, .src1 = ptr_v, .src2 = off_v });
                         const len_v = self.allocVreg();
-                        self.emit(.{ .op = .const_int, .dest = len_v, .imm = @intCast(fextra * 8) });
+                        var total_elems: u64 = fextra;
+                        if (df_elem_is_nested) total_elems *= @max(felem_extra, 1);
+                        self.emit(.{ .op = .const_int, .dest = len_v, .imm = @intCast(total_elems * 8) });
                         var cargs: [8]u16 = @splat(0);
                         cargs[0] = dst_v;
                         cargs[1] = fval;
@@ -2820,6 +3415,26 @@ pub const IRGen = struct {
                         return v;
                     }
                 }
+                if (self.sema_info) |si| {
+                    if (si.node_types[idx] == .fixed_array) {
+                        // Nested row access `m[i]`: the result is an
+                        // aggregate address (base + i*stride), not a
+                        // loaded scalar — a further index or a row
+                        // assignment operates on it in place.
+                        self.emitFixedArrayBoundsCheck(idx, idx_v);
+                        const stride = si.node_types[node.child0].fixedElemBytes();
+                        if (stride == 0) {
+                            self.recordErrorAt(error.InvalidConstruct, node.source_id, node.line, node.col, "nested fixed array element size is unknown (inner length lost); bind the row to a typed local first", .{});
+                            return 0;
+                        }
+                        const sv = self.constVregOf(@intCast(stride));
+                        const off = self.allocVreg();
+                        self.emit(.{ .op = .mul, .dest = off, .src1 = idx_v, .src2 = sv });
+                        const ep = self.allocVreg();
+                        self.emit(.{ .op = .add, .dest = ep, .src1 = arr_v, .src2 = off });
+                        return ep;
+                    }
+                }
                 if (self.isContiguousIndexed(idx)) {
                     self.emitFixedArrayBoundsCheck(idx, idx_v);
                     self.emitPtrIndexGuard(idx_v, 1);
@@ -2851,6 +3466,7 @@ pub const IRGen = struct {
                     return v;
                 }
             },
+            .slice_expr => return self.genSlice(idx),
             .addr_of => {
                 const sub = self.ast.nodes[node.child0];
                 if (sub.kind == .identifier) {
@@ -2897,6 +3513,21 @@ pub const IRGen = struct {
                     const arr_v = self.genExpr(sub.child0);
                     const idx_v = self.genExpr(sub.child1);
                     self.emitFixedArrayBoundsCheck(node.child0, idx_v);
+                    if (self.sema_info) |si| {
+                        if (si.node_types[node.child0] == .fixed_array) {
+                            const stride = si.node_types[sub.child0].fixedElemBytes();
+                            if (stride == 0) {
+                                self.recordErrorAt(error.InvalidConstruct, sub.source_id, sub.line, sub.col, "nested fixed array element size is unknown (inner length lost); bind the row to a typed local first", .{});
+                                return 0;
+                            }
+                            const sv = self.constVregOf(@intCast(stride));
+                            const off = self.allocVreg();
+                            self.emit(.{ .op = .mul, .dest = off, .src1 = idx_v, .src2 = sv });
+                            const v = self.allocVreg();
+                            self.emit(.{ .op = .add, .dest = v, .src1 = arr_v, .src2 = off });
+                            return v;
+                        }
+                    }
                     const is_byte = self.isByteIndexed(node.child0);
                     if (is_byte) {
                         const v = self.allocVreg();
