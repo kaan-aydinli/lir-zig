@@ -13,8 +13,9 @@ const main_mod = @import("main.zig");
 
 pub fn cmdRepl() void {
     const alloc = std.heap.page_allocator;
-    const stdin = std.io.getStdIn().reader();
-    const is_tty = std.io.getStdIn().isTty();
+    const is_tty = std.Io.File.stdin().isTty(util.io()) catch false;
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_reader = std.Io.File.stdin().reader(util.io(), &stdin_buf);
 
     if (is_tty) {
         util.printStr(
@@ -25,28 +26,26 @@ pub fn cmdRepl() void {
         );
     }
 
-    var decls = std.ArrayListUnmanaged(u8){};
+    var decls = std.ArrayListUnmanaged(u8).empty;
     defer decls.deinit(alloc);
 
-    var stmts = std.ArrayListUnmanaged(u8){};
+    var stmts = std.ArrayListUnmanaged(u8).empty;
     defer stmts.deinit(alloc);
 
-    var defined_fns = std.ArrayListUnmanaged([]const u8){};
+    var defined_fns = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (defined_fns.items) |name| alloc.free(name);
         defined_fns.deinit(alloc);
     }
 
-    var defined_vars = std.ArrayListUnmanaged([]const u8){};
+    var defined_vars = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (defined_vars.items) |name| alloc.free(name);
         defined_vars.deinit(alloc);
     }
 
-    var multi_buf = std.ArrayListUnmanaged(u8){};
+    var multi_buf = std.ArrayListUnmanaged(u8).empty;
     defer multi_buf.deinit(alloc);
-
-    var line_buf: [4096]u8 = undefined;
 
     while (true) {
         if (multi_buf.items.len == 0) {
@@ -55,7 +54,7 @@ pub fn cmdRepl() void {
             if (is_tty) util.printStr("... ");
         }
 
-        const read_slice = stdin.readUntilDelimiterOrEof(&line_buf, '\n') catch |err| {
+        const read_slice = stdin_reader.interface.takeDelimiter('\n') catch |err| {
             if (err == error.StreamTooLong) {
                 util.printErr("Error: input line too long (max 4096 bytes)\n");
                 multi_buf.clearRetainingCapacity();
@@ -209,7 +208,7 @@ fn countBraceBalance(src: []const u8) i32 {
 }
 
 fn isDeclaration(input: []const u8) bool {
-    const trimmed = std.mem.trimLeft(u8, input, " \t\r\n");
+    const trimmed = std.mem.trimStart(u8, input, " \t\r\n");
     return std.mem.startsWith(u8, trimmed, "fn ") or
         std.mem.startsWith(u8, trimmed, "struct ") or
         std.mem.startsWith(u8, trimmed, "enum ") or
@@ -223,7 +222,7 @@ fn isDeclaration(input: []const u8) bool {
 }
 
 fn isLetOrVar(input: []const u8) bool {
-    const trimmed = std.mem.trimLeft(u8, input, " \t\r\n");
+    const trimmed = std.mem.trimStart(u8, input, " \t\r\n");
     return std.mem.startsWith(u8, trimmed, "let ") or
         std.mem.startsWith(u8, trimmed, "var ");
 }
@@ -244,7 +243,7 @@ fn evalReplInput(
 ) void {
     if (isDeclaration(input)) {
         // Test compile declaration alongside existing decls
-        var test_src = std.ArrayListUnmanaged(u8){};
+        var test_src = std.ArrayListUnmanaged(u8).empty;
         defer test_src.deinit(alloc);
 
         test_src.appendSlice(alloc, decls.items) catch return;
@@ -277,7 +276,7 @@ fn evalReplInput(
 
     if (isLetOrVar(input)) {
         // Test compile statement alongside existing decls & stmts
-        var test_src = std.ArrayListUnmanaged(u8){};
+        var test_src = std.ArrayListUnmanaged(u8).empty;
         defer test_src.deinit(alloc);
 
         test_src.appendSlice(alloc, decls.items) catch return;
@@ -311,7 +310,7 @@ fn evalReplInput(
 
     // Try evaluating as integer/bool expression
     {
-        var expr_src = std.ArrayListUnmanaged(u8){};
+        var expr_src = std.ArrayListUnmanaged(u8).empty;
         defer expr_src.deinit(alloc);
 
         expr_src.appendSlice(alloc, decls.items) catch return;
@@ -336,7 +335,7 @@ fn evalReplInput(
 
     // Try evaluating as string expression
     {
-        var expr_src = std.ArrayListUnmanaged(u8){};
+        var expr_src = std.ArrayListUnmanaged(u8).empty;
         defer expr_src.deinit(alloc);
 
         expr_src.appendSlice(alloc, decls.items) catch return;
@@ -361,7 +360,7 @@ fn evalReplInput(
 
     // Try evaluating as float expression
     {
-        var expr_src = std.ArrayListUnmanaged(u8){};
+        var expr_src = std.ArrayListUnmanaged(u8).empty;
         defer expr_src.deinit(alloc);
 
         expr_src.appendSlice(alloc, decls.items) catch return;
@@ -386,7 +385,7 @@ fn evalReplInput(
 
     // Try evaluating as arbitrary statement or void call (e.g. println("hi"), while loops, etc.)
     {
-        var stmt_src = std.ArrayListUnmanaged(u8){};
+        var stmt_src = std.ArrayListUnmanaged(u8).empty;
         defer stmt_src.deinit(alloc);
 
         stmt_src.appendSlice(alloc, decls.items) catch return;

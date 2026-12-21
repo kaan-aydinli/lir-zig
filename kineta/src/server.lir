@@ -1,0 +1,443 @@
+// Production serving engine pieces (PDF Ch. 17, src/server.zig):
+// 64-slot ARH S_t LRU pool, 16-token-block radix prefix cache, continuous
+// batching scheduler and the POST /v1/chat SSE frame contract.
+//
+// The byte contract is exact: one S_t slot is 24 ARH layers x 16 heads x
+// 64 x 64 x 2 bytes (BF16) = 3.0 MiB, and 64 slots = 192 MiB of DRAM.
+// The scheduler has no bubbles by construction: a finished sequence frees
+// its slot at the same iteration a waiting request is admitted.
+// The HTTP/SSE layer is a pure function from a token piece to the frame
+// bytes; a real listener would use @tcp_socket/@tcp_listen (stdlib net),
+// which the CLI example in main.lir does.
+
+// ---------------------------------------------------------------------------
+// 1. ARH S_t slot pool with LRU eviction
+// ---------------------------------------------------------------------------
+
+const SRV_MAX_SLOTS: i64 = 64
+
+fn srv_slot_bytes(n_layers: i64, n_heads: i64, dh: i64) -> i64 {
+    return n_layers * n_heads * dh * dh * 2
+}
+
+fn srv_pool_bytes(n_slots: i64, n_layers: i64, n_heads: i64, dh: i64) -> i64 {
+    return n_slots * srv_slot_bytes(n_layers, n_heads, dh)
+}
+
+struct SStatePool {
+    n_slots: i64
+    slot_hash: [64]i64
+    slot_len: [64]i64
+    slot_last_used: [64]i64
+    slot_valid: [64]i64
+    tick: i64
+    hits: i64
+    misses: i64
+    evictions: i64
+}
+
+fn srv_pool_init(n_slots: i64) -> SStatePool {
+    return SStatePool {
+        n_slots: n_slots,
+        slot_hash: [0; 64],
+        slot_len: [0; 64],
+        slot_last_used: [0; 64],
+        slot_valid: [0; 64],
+        tick: 1,
+        hits: 0,
+        misses: 0,
+        evictions: 0
+    }
+}
+
+fn srv_pool_touch(pool: *SStatePool, idx: i64) {
+    pool.slot_last_used[idx] = pool.tick
+    pool.tick = pool.tick + 1
+}
+
+// Hit: same (hash, len) -> refresh recency, return the slot.
+// Miss: use a free slot, else evict the least recently used one.
+fn srv_pool_lookup(pool: *SStatePool, hash: i64, len: i64) -> i64 {
+    var i: i64 = 0
+    while i < pool.n_slots {
+        if pool.slot_valid[i] == 1 and pool.slot_hash[i] == hash and pool.slot_len[i] == len {
+            pool.hits = pool.hits + 1
+            srv_pool_touch(pool, i)
+            return i
+        }
+        i = i + 1
+    }
+    pool.misses = pool.misses + 1
+    var target: i64 = -1
+    i = 0
+    while i < pool.n_slots {
+        if pool.slot_valid[i] == 0 {
+            target = i
+            break
+        }
+        i = i + 1
+    }
+    if target < 0 {
+        var oldest: i64 = 0
+        i = 1
+        while i < pool.n_slots {
+            if pool.slot_last_used[i] < pool.slot_last_used[oldest] { oldest = i }
+            i = i + 1
+        }
+        target = oldest
+        pool.evictions = pool.evictions + 1
+    }
+    pool.slot_valid[target] = 1
+    pool.slot_hash[target] = hash
+    pool.slot_len[target] = len
+    srv_pool_touch(pool, target)
+    return target
+}
+
+// ---------------------------------------------------------------------------
+// 2. Radix prefix cache over 16-token blocks
+// ---------------------------------------------------------------------------
+
+const SRV_BLOCK_TOKENS: i64 = 16
+const SRV_MAX_NODES: i64 = 128
+const SRV_CHILDREN_PER_NODE: i64 = 8
+
+struct RadixCache {
+    n_nodes: i64
+    node_hash: [128]i64
+    node_parent: [128]i64
+    node_depth: [128]i64 // in 16-token blocks
+    node_child_key: [1024]i64 // [node * 8 + slot]
+    node_child_node: [1024]i64
+    node_slot: [128]i64 // S_t pool slot owned by this prefix, -1 if none
+}
+
+fn srv_radix_init() -> RadixCache {
+    return RadixCache {
+        n_nodes: 1, // node 0 is the root
+        node_hash: [0; 128],
+        node_parent: [-1; 128],
+        node_depth: [0; 128],
+        node_child_key: [0; 1024],
+        node_child_node: [-1; 1024],
+        node_slot: [-1; 128]
+    }
+}
+
+// Chained FNV-1a over one 16-token block: position and content both matter.
+fn srv_block_hash(prev_hash: i64, tokens: *i64, off: i64, count: i64) -> i64 {
+    var h: i64 = prev_hash ^ (1469598103934665603)
+    var i: i64 = 0
+    while i < count {
+        h = (h ^ tokens[off + i]) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+fn srv_radix_find_child(rd: *RadixCache, node: i64, key: i64) -> i64 {
+    var s: i64 = 0
+    while s < SRV_CHILDREN_PER_NODE {
+        if rd.node_child_node[node * SRV_CHILDREN_PER_NODE + s] >= 0 and rd.node_child_key[node * SRV_CHILDREN_PER_NODE + s] == key {
+            return rd.node_child_node[node * SRV_CHILDREN_PER_NODE + s]
+        }
+        s = s + 1
+    }
+    return -1
+}
+
+// Adds a child under `node`; returns the new node index or -1 when full.
+fn srv_radix_add_child(rd: *RadixCache, node: i64, key: i64) -> i64 {
+    if rd.n_nodes >= SRV_MAX_NODES { return -1 }
+    var s: i64 = 0
+    while s < SRV_CHILDREN_PER_NODE {
+        let idx = node * SRV_CHILDREN_PER_NODE + s
+        if rd.node_child_node[idx] < 0 {
+            let new_node = rd.n_nodes
+            rd.n_nodes = rd.n_nodes + 1
+            rd.node_child_key[idx] = key
+            rd.node_child_node[idx] = new_node
+            rd.node_hash[new_node] = key
+            rd.node_parent[new_node] = node
+            rd.node_depth[new_node] = rd.node_depth[node] + 1
+            rd.node_slot[new_node] = -1
+            return new_node
+        }
+        s = s + 1
+    }
+    return -1
+}
+
+// Walks the token prefix; returns the matched block count. match_only = 0
+// inserts missing nodes and attaches an S_t slot to the deepest node.
+fn srv_radix_walk(rd: *RadixCache, pool: *SStatePool, tokens: *i64, n: i64, match_only: i64) -> i64 {
+    var node: i64 = 0
+    var prev: i64 = 0
+    var blk: i64 = 0
+    var off: i64 = 0
+    while off < n {
+        var count = n - off
+        if count > SRV_BLOCK_TOKENS { count = SRV_BLOCK_TOKENS }
+        let h = srv_block_hash(prev, tokens, off, count)
+        var child = srv_radix_find_child(rd, node, h)
+        if child < 0 {
+            if match_only != 0 { break }
+            child = srv_radix_add_child(rd, node, h)
+            if child < 0 { break }
+        }
+        node = child
+        prev = h
+        blk = blk + 1
+        off = off + count
+    }
+    if match_only == 0 {
+        // Re-resolve through the pool every time: a hit refreshes LRU
+        // recency, and if the slot was evicted the prefix gets a new one.
+        rd.node_slot[node] = srv_pool_lookup(pool, prev, n)
+    }
+    return blk
+}
+
+fn srv_blocks_for(n: i64) -> i64 {
+    return (n + SRV_BLOCK_TOKENS - 1) / SRV_BLOCK_TOKENS
+}
+
+// ---------------------------------------------------------------------------
+// 3. Continuous batching (iteration-level scheduling)
+// ---------------------------------------------------------------------------
+
+struct BatchScheduler {
+    max_batch: i64
+    n_waiting: i64
+    wait_ids: [32]i64
+    wait_left: [32]i64
+    active_ids: [16]i64
+    active_left: [16]i64
+    active: i64
+    step: i64
+    admit_req: [32]i64
+    admit_step: [32]i64
+    n_admits: i64
+    finished: i64
+    max_active: i64
+    bubble_steps: i64
+}
+
+fn srv_sched_init(max_batch: i64) -> BatchScheduler {
+    return BatchScheduler {
+        max_batch: max_batch,
+        n_waiting: 0,
+        wait_ids: [0; 32],
+        wait_left: [0; 32],
+        active_ids: [0; 16],
+        active_left: [0; 16],
+        active: 0,
+        step: 0,
+        admit_req: [0; 32],
+        admit_step: [0; 32],
+        n_admits: 0,
+        finished: 0,
+        max_active: 0,
+        bubble_steps: 0
+    }
+}
+
+fn srv_sched_add(s: *BatchScheduler, id: i64, tokens_left: i64) {
+    s.wait_ids[s.n_waiting] = id
+    s.wait_left[s.n_waiting] = tokens_left
+    s.n_waiting = s.n_waiting + 1
+}
+
+// One decode iteration: fill free slots from the waiting queue, emit one
+// token for every active sequence, and release finished ones immediately,
+// so a slot freed at the end of iteration k is reused at the start of
+// k+1 (zero bubbles).
+fn srv_sched_step(s: *BatchScheduler) -> i64 {
+    s.step = s.step + 1
+    // Admit waiting requests into the slots free at the start of the step.
+    while s.active < s.max_batch and s.n_waiting > 0 {
+        s.active_ids[s.active] = s.wait_ids[0]
+        s.active_left[s.active] = s.wait_left[0]
+        s.active = s.active + 1
+        s.admit_req[s.n_admits] = s.wait_ids[0]
+        s.admit_step[s.n_admits] = s.step
+        s.n_admits = s.n_admits + 1
+        var j: i64 = 0
+        while j + 1 < s.n_waiting {
+            s.wait_ids[j] = s.wait_ids[j + 1]
+            s.wait_left[j] = s.wait_left[j + 1]
+            j = j + 1
+        }
+        s.n_waiting = s.n_waiting - 1
+    }
+    if s.active > s.max_active { s.max_active = s.active }
+    if s.n_waiting > 0 and s.active < s.max_batch { s.bubble_steps = s.bubble_steps + 1 }
+    // Every active sequence decodes exactly one token, including the ones
+    // admitted this iteration.
+    var i: i64 = 0
+    while i < s.active {
+        s.active_left[i] = s.active_left[i] - 1
+        i = i + 1
+    }
+    // Release finished sequences right away.
+    var w: i64 = 0
+    i = 0
+    while i < s.active {
+        if s.active_left[i] > 0 {
+            s.active_ids[w] = s.active_ids[i]
+            s.active_left[w] = s.active_left[i]
+            w = w + 1
+        } else {
+            s.finished = s.finished + 1
+        }
+        i = i + 1
+    }
+    s.active = w
+    return s.active
+}
+
+fn srv_sched_run_to_idle(s: *BatchScheduler) -> i64 {
+    while s.active > 0 or s.n_waiting > 0 {
+        srv_sched_step(s)
+    }
+    return s.step
+}
+
+// ---------------------------------------------------------------------------
+// 4. SSE frame contract
+// ---------------------------------------------------------------------------
+
+fn srv_sse_escape(piece: string) -> string {
+    var out = ""
+    var i: i64 = 0
+    while i < piece.len {
+        let c = piece[i]
+        if c == 34 {
+            out = out + "\\\""
+        } elif c == 92 {
+            out = out + "\\\\"
+        } elif c == 10 {
+            out = out + "\\n"
+        } elif c == 9 {
+            out = out + "\\t"
+        } elif c == 13 {
+            out = out + "\\r"
+        } else {
+            out = out + @string_new(@ptr_add(piece as *u8, i), 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn srv_sse_delta(piece: string, finished: bool) -> string {
+    let esc = srv_sse_escape(piece)
+    if finished {
+        return "data: {\"delta\":\"" + esc + "\",\"finish_reason\":\"stop\"}\n\ndata: [DONE]\n\n"
+    }
+    return "data: {\"delta\":\"" + esc + "\",\"finish_reason\":null}\n\n"
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn srv_memory_contract_is_the_monograph_arithmetic() {
+    // 24 layers * 16 heads * 64 * 64 * 2 B (BF16) = 3.0 MiB per slot.
+    @assert_eq(srv_slot_bytes(24, 16, 64), 3145728)
+    // 64 slots = 192 MiB of DRAM.
+    @assert_eq(srv_pool_bytes(64, 24, 16, 64), 201326592)
+}
+
+#[test]
+fn srv_pool_is_lru_and_never_exceeds_64_slots() {
+    var pool = srv_pool_init(64)
+    var i: i64 = 0
+    while i < 64 {
+        let idx = srv_pool_lookup(&pool, i + 1000, 16)
+        @assert_eq(idx, i)
+        i = i + 1
+    }
+    @assert_eq(pool.misses, 64)
+    @assert_eq(pool.evictions, 0)
+    // Touch slot 0, so slot 1 becomes the least recently used.
+    @assert_eq(srv_pool_lookup(&pool, 1000, 16), 0)
+    @assert_eq(pool.hits, 1)
+    // The 65th distinct prefix evicts slot 1, never slot 0.
+    let evicted = srv_pool_lookup(&pool, 5000, 32)
+    @assert_eq(evicted, 1)
+    @assert_eq(pool.evictions, 1)
+    // The evicted prefix is now a miss (it gets a fresh slot), slot 0 hits.
+    @assert_eq(srv_pool_lookup(&pool, 1000, 16), 0)
+    @assert_eq(pool.hits, 2)
+}
+
+#[test]
+fn srv_radix_matches_prefixes_in_16_token_blocks() {
+    var rd = srv_radix_init()
+    var pool = srv_pool_init(64)
+    let a = @malloc(8 * 40) as *i64
+    let b = @malloc(8 * 60) as *i64
+    var i: i64 = 0
+    while i < 60 {
+        if i < 40 { a[i] = i + 1 }
+        b[i] = i + 1
+        i = i + 1
+    }
+    // 40 tokens = 16 + 16 + 8 -> 3 blocks.
+    @assert_eq(srv_blocks_for(40), 3)
+    @assert_eq(srv_radix_walk(&rd, &pool, a, 40, 0), 3)
+    @assert_eq(pool.misses, 1)
+    // Re-inserting the same prefix is a pool hit, not a new slot.
+    @assert_eq(srv_radix_walk(&rd, &pool, a, 40, 0), 3)
+    @assert_eq(pool.hits, 1)
+    // A longer sequence sharing the prefix extends it: 60 tokens = 4 blocks.
+    @assert_eq(srv_radix_walk(&rd, &pool, b, 60, 0), 4)
+    // Match-only never inserts: an unrelated prefix matches 0 blocks.
+    let z = @malloc(8 * 16) as *i64
+    i = 0
+    while i < 16 {
+        z[i] = 0 - (i + 500)
+        i = i + 1
+    }
+    let before = rd.n_nodes
+    @assert_eq(srv_radix_walk(&rd, &pool, z, 16, 1), 0)
+    @assert_eq(rd.n_nodes, before)
+    @free(a as *u8) @free(b as *u8) @free(z as *u8)
+}
+
+#[test]
+fn srv_continuous_batching_admits_immediately_when_a_slot_frees() {
+    var s = srv_sched_init(2)
+    srv_sched_add(&s, 0, 100) // long request
+    srv_sched_add(&s, 1, 5) // short request
+    srv_sched_add(&s, 2, 5) // waiting behind the batch limit
+    let total = srv_sched_run_to_idle(&s)
+    // The batch runs until the longest request ends...
+    @assert_eq(total, 100)
+    @assert_eq(s.finished, 3)
+    // ...but the short requests finish early: request 1 ran 5 steps from
+    // step 1, and request 2 was admitted the very step its slot freed.
+    @assert_eq(s.admit_req[0], 0)
+    @assert_eq(s.admit_step[0], 1)
+    @assert_eq(s.admit_req[1], 1)
+    @assert_eq(s.admit_step[1], 1)
+    @assert_eq(s.admit_req[2], 2)
+    @assert_eq(s.admit_step[2], 6)
+    // No bubbles: never a free slot while a request waited.
+    @assert_eq(s.bubble_steps, 0)
+    @assert(s.max_active <= 2)
+}
+
+#[test]
+fn srv_sse_frames_match_the_wire_contract() {
+    @assert(srv_sse_delta("hi", false) == "data: {\"delta\":\"hi\",\"finish_reason\":null}\n\n")
+    @assert(srv_sse_delta("", true) == "data: {\"delta\":\"\",\"finish_reason\":\"stop\"}\n\ndata: [DONE]\n\n")
+    // JSON escaping of the four characters that must never appear raw.
+    @assert(srv_sse_escape("a\"b") == "a\\\"b")
+    @assert(srv_sse_escape("a\\b") == "a\\\\b")
+    @assert(srv_sse_escape("a\nb") == "a\\nb")
+    @assert(srv_sse_escape("a\tb") == "a\\tb")
+    @assert(srv_sse_escape("plain") == "plain")
+}

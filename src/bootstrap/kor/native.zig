@@ -33,16 +33,21 @@ const builtin = @import("builtin");
 /// is paired with a fail-closed guard in emitStartStub.
 fn hostHasPopcnt() bool {
     if (builtin.target.cpu.arch != .x86_64) return false;
-    var leaf1: [4]u32 = .{ 0, 0, 0, 0 };
-    // CPUID leaf 1, subleaf 0. The results are written through a pointer
-    // because Zig 0.13 inline asm allows at most one output value.
-    asm volatile ("cpuid\n\tmov %%eax,(%[p])\n\tmov %%ebx,4(%[p])\n\tmov %%ecx,8(%[p])\n\tmov %%edx,12(%[p])"
-        :
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    // CPUID leaf 1, subleaf 0. Zig 0.17 supports multiple register outputs,
+    // so each CPUID result has its own constraint (no pointer dance).
+    asm volatile ("cpuid"
+        : [a] "={eax}" (eax),
+          [b] "={ebx}" (ebx),
+          [c] "={ecx}" (ecx),
+          [d] "={edx}" (edx),
         : [leaf] "{eax}" (@as(u32, 1)),
           [sub] "{ecx}" (@as(u32, 0)),
-          [p] "r" (@intFromPtr(&leaf1[0])),
-        : "eax", "ebx", "ecx", "edx", "memory"
     );
+    const leaf1 = [4]u32{ eax, ebx, ecx, edx };
     return (leaf1[2] >> 23) & 1 == 1; // CPUID.1:ECX.POPCNT[bit 23]
 }
 const util = @import("../util.zig");
@@ -53,6 +58,7 @@ const ce_head_blob = @import("../ce_head_blob.zig");
 const swiglu_blob = @import("../swiglu_blob.zig");
 const dwconv1d_blob = @import("../dwconv1d_blob.zig");
 const win_attn_blob = @import("../win_attn_blob.zig");
+const vnni_blob = @import("../vnni_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -140,7 +146,7 @@ const EXP_SUM_CONSTANTS = [_]u64{
 
 const MAX_CODE_BYTES = 2097152;
 const MAX_RODATA_BYTES = 262144;
-const MAX_VREGS = 8192;
+pub const MAX_VREGS = ir_mod.MAX_VREG_COUNT + 2; // exported for the backend's pre-codegen capacity gate
 const DATA_VADDR: u64 = 0x1000000; // 64 KiB RW zero-init page: [0x00]=argc, [0x08]=argv, [0x10..0x67]=slab, [0x68]=envp, [0x70]=heap_secret, [0x78]=stack_canary, [0x80]=slab_cur_base, [0x88]=heap_min, [0x90]=heap_max, [0x98]=region_count, [0xA0]=is_multithreaded, [0xB0]=free_ring_cursor, [0xB8]=AVX2 usable, [0xB9]=FMA usable, [0xBA]=AVX512F usable, [0x100..]=region_dir
 const REGION_DIR_CAP: u32 = 4080;
 
@@ -179,6 +185,7 @@ const TargetKind = enum(u8) {
     register_region_fn,
     unregister_region_fn,
     gemm_f64_fn,
+    vnni_dot_fn,
     ce_head_f64_fn,
     swiglu_fwd_fn,
     swiglu_bwd_fn,
@@ -304,7 +311,7 @@ pub const IRCodegen = struct {
     string_offsets: [2048]u32 = undefined,
     string_lens: [2048]u32 = undefined,
     string_hashes: [2048]u64 = undefined,
-    string_hash_slots: [4096]u16 = .{0} ** 4096,
+    string_hash_slots: [4096]u16 = @splat(0),
     string_count: u32 = 0,
 
     src: []const u8 = "",
@@ -323,6 +330,8 @@ pub const IRCodegen = struct {
     chk_ptr_n_offset: u32 = 0,
     gemm_f64_offset: u32 = 0,
     uses_gemm_f64: bool = false,
+    vnni_dot_offset: u32 = 0,
+    uses_vnni_dot: bool = false,
     ce_head_f64_offset: u32 = 0,
     uses_ce_head_f64: bool = false,
     swiglu_fwd_offset: u32 = 0,
@@ -339,7 +348,7 @@ pub const IRCodegen = struct {
     uses_win_attn_bwd: bool = false,
     chk_cfi_offset: u32 = 0,
     cfi_table_rodata_off: u32 = 0,
-    cfi_targets: [ir_mod.MAX_FNS]u32 = .{0} ** ir_mod.MAX_FNS,
+    cfi_targets: [ir_mod.MAX_FNS]u32 = @splat(0),
     cfi_target_count: u32 = 0,
     add_region_offset: u32 = 0,
     register_region_offset: u32 = 0,
@@ -393,22 +402,22 @@ pub const IRCodegen = struct {
     // Keyed by the address vreg consumed by a memory access: either the result
     // of `call_ptr_add` for a builtin access or `.add` for a dereference.
     // `vreg_fold_base[v] == 0` means v is not folded and the ordinary path runs.
-    vreg_fold_base: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
-    vreg_fold_idx: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
-    vreg_fold_scale: [MAX_VREGS]u8 = .{0} ** MAX_VREGS,
-    vreg_fold_disp: [MAX_VREGS]i32 = .{0} ** MAX_VREGS,
+    vreg_fold_base: [MAX_VREGS]u16 = @splat(0),
+    vreg_fold_idx: [MAX_VREGS]u16 = @splat(0),
+    vreg_fold_scale: [MAX_VREGS]u8 = @splat(0),
+    vreg_fold_disp: [MAX_VREGS]i32 = @splat(0),
     /// Set when the folded access is a byte access rather than a 64-bit one, so
     /// the emitter picks `movzbl`/`movb` instead of `mov`. Decided together with
     /// the rest of the fold in planAddrFolds and read only by
     /// emitFoldedMemAccess; the two can never disagree about the width because
     /// there is one table.
-    vreg_fold_byte: [MAX_VREGS]bool = .{false} ** MAX_VREGS,
+    vreg_fold_byte: [MAX_VREGS]bool = @splat(false),
     /// A vreg whose defining instruction is folded into a memory operand and
     /// therefore must not be emitted at all.
-    vreg_fold_away: [MAX_VREGS]bool = .{false} ** MAX_VREGS,
+    vreg_fold_away: [MAX_VREGS]bool = @splat(false),
     /// Registers this function's allocator handed to a vreg. Scratch picks
     /// stay away from them, which the unfolded paths cannot promise.
-    reg_is_allocated: [16]bool = .{false} ** 16,
+    reg_is_allocated: [16]bool = @splat(false),
     vreg_def_cnt: [MAX_VREGS]u16 = undefined,
     vreg_last_use: [MAX_VREGS]u32 = undefined,
     vreg_start: [MAX_VREGS]u32 = undefined,
@@ -575,9 +584,9 @@ pub const IRCodegen = struct {
     deferred_bounds_count: usize = 0,
 
     // Entry register-only parameter tracking for current function
-    param_reg_only: [8]bool = .{false} ** 8,
-    param_target_vreg: [8]u16 = .{0} ** 8,
-    param_load_skip: [8]bool = .{false} ** 8,
+    param_reg_only: [8]bool = @splat(false),
+    param_target_vreg: [8]u16 = @splat(0),
+    param_load_skip: [8]bool = @splat(false),
 
     pub fn init(self: *IRCodegen, source: []const u8, module: *const IRModule) void {
         // The instance is a pointer off the heap, so default field values are
@@ -607,9 +616,9 @@ pub const IRCodegen = struct {
         // turns the cache off without a rebuild, which is how the two spellings
         // of a numeric program get compared: same source, same compiler, one
         // environment variable apart.
-        self.fp_xmm_cache_on = std.posix.getenv("LIR_NO_FP_XMM") == null;
-        self.fp_pin_on = std.posix.getenv("LIR_NO_FP_PIN") == null;
-        self.fp_web_on = std.posix.getenv("LIR_NO_FP_WEB") == null;
+        self.fp_xmm_cache_on = util.getEnv("LIR_NO_FP_XMM") == null;
+        self.fp_pin_on = util.getEnv("LIR_NO_FP_PIN") == null;
+        self.fp_web_on = util.getEnv("LIR_NO_FP_WEB") == null;
         self.fp_web_count = 0;
         @memset(&self.fp_vreg_web, NO_WEB);
         self.fp_pin_lo = 0xFFFF;
@@ -656,6 +665,8 @@ pub const IRCodegen = struct {
         self.chk_ptr_n_offset = 0;
         self.gemm_f64_offset = 0;
         self.uses_gemm_f64 = false;
+        self.vnni_dot_offset = 0;
+        self.uses_vnni_dot = false;
         self.ce_head_f64_offset = 0;
         self.uses_ce_head_f64 = false;
         self.swiglu_fwd_offset = 0;
@@ -1152,6 +1163,14 @@ pub const IRCodegen = struct {
             // the caller-saved GPRs, the whole YMM/XMM file, and loads the
             // data-page pointer into r10 (ALL_ALLOC_REGS[0]).
             .gemm_f64,
+            // @vnni_dot_u8_i8 calls the dispatched VNNI/scalar blob: same
+            // clobber set as @gemm_f64 (caller-saved GPRs, the SSE file, r10).
+            .call_vnni_dot,
+            .call_wgmma_mma,
+            .call_cluster_sync,
+            .call_dsmem_map,
+            .call_dsmem_store_f32,
+            .call_dsmem_load_f32,
             .ce_head_f64,
             .swiglu_fwd_f64,
             .swiglu_bwd_f64,
@@ -1235,6 +1254,10 @@ pub const IRCodegen = struct {
             .call_mutex_unlock,
             .call_argv,
             .call_time_ns,
+            .call_work_item_id,
+            .call_local_id,
+            .call_group_id,
+            .call_barrier,
             .call_map_len,
             => true,
             else => false,
@@ -1659,7 +1682,8 @@ pub const IRCodegen = struct {
         // emitted a full idiv plus guards instead of the multiply. Follow those
         // copies so the cheaper lowering still applies.
         {
-            var copy_src: [4096]u16 = undefined;
+            // Indexed by vreg, so it must track MAX_VREGS, not a 4096 guess.
+            var copy_src: [MAX_VREGS]u16 = undefined;
             @memset(&copy_src, 0);
             for (0..ir_fn.block_count) |bi| {
                 const blk = &ir_fn.blocks[bi];
@@ -1971,7 +1995,7 @@ pub const IRCodegen = struct {
         // serve if it were not parked.
         var peak_no_consts: u32 = 0;
         {
-            var live_delta: [MAX_VREGS + 2]i32 = .{0} ** (MAX_VREGS + 2);
+            var live_delta: [MAX_VREGS + 2]i32 = @splat(0);
             const span = @min(@as(usize, peak_live) + 2, MAX_VREGS);
             _ = span;
             var max_pos: u32 = 0;
@@ -2112,14 +2136,14 @@ pub const IRCodegen = struct {
         }
         if (partial.op != .bit_xor or partial.dest == 0 or partial.dest >= MAX_VREGS or
             !((partial.src1 == shift.src1 and partial.src2 == shift.dest) or
-            (partial.src2 == shift.src1 and partial.src1 == shift.dest)))
+                (partial.src2 == shift.src1 and partial.src1 == shift.dest)))
         {
             return null;
         }
         if (index.op != .add or index.dest == 0 or index.dest >= MAX_VREGS or
             result.op != .bit_xor or result.dest == 0 or result.dest >= MAX_VREGS or
             !((result.src1 == partial.dest and result.src2 == index.dest) or
-            (result.src2 == partial.dest and result.src1 == index.dest)))
+                (result.src2 == partial.dest and result.src1 == index.dest)))
         {
             return null;
         }
@@ -2301,11 +2325,11 @@ pub const IRCodegen = struct {
         @memset(self.vreg_fold_disp[0..n], 0);
         @memset(self.vreg_fold_away[0..n], false);
         @memset(self.vreg_fold_byte[0..n], false);
-        var use_cnt: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var use_cnt: [MAX_VREGS]u16 = @splat(0);
         countVregUses(ir_fn, &use_cnt);
         // Uses of an offset expression that a fold consumed. When that reaches the
         // total, the shift or multiply itself is dead and goes too.
-        var folded_off_uses: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var folded_off_uses: [MAX_VREGS]u16 = @splat(0);
         @memset(folded_off_uses[0..n], 0);
 
         for (0..ir_fn.block_count) |bi| {
@@ -2569,7 +2593,8 @@ pub const IRCodegen = struct {
                 } else {
                     self.emitMemStoreXmmIdxScaleDisp(xc, mem_base, mem_idx, mem_scale, mem_disp);
                 }
-                self.fpCacheDropVregBare(val_v);
+                // Keep the mapping: a second store of the same value still
+                // needs the SSE register (its GPR home was never published).
             } else {
                 var val_reg: u8 = NO_REG;
                 if (val_v > 0 and val_v < MAX_VREGS) val_reg = self.vregPhys(val_v) orelse NO_REG;
@@ -2630,16 +2655,16 @@ pub const IRCodegen = struct {
         for (0..keep_n) |k| self.cur_keep_const_vregs[k] = self.pending_keep_const_vregs[k];
         self.cur_keep_const_count = keep_n;
 
-        var block_start_pos: [ir_mod.MAX_BLOCKS_PER_FN]u32 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
-        var block_end_pos: [ir_mod.MAX_BLOCKS_PER_FN]u32 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
+        var block_start_pos: [ir_mod.MAX_BLOCKS_PER_FN]u32 = @splat(0);
+        var block_end_pos: [ir_mod.MAX_BLOCKS_PER_FN]u32 = @splat(0);
         var call_positions: [1024]u32 = undefined;
         var call_pos_count: usize = 0;
         var overflow_call_min_pos: u32 = std.math.maxInt(u32);
 
         var max_vreg: u32 = 0;
         var pos: u32 = 0;
-        var vreg_weight: [MAX_VREGS]u32 = .{0} ** MAX_VREGS;
-        var vreg_fused_skip: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        var vreg_weight: [MAX_VREGS]u32 = @splat(0);
+        var vreg_fused_skip: [MAX_VREGS]bool = @splat(false);
         // Use counts for fusions that suppress an intermediate vreg's live
         // range. The emitter may only omit that value when the matched pattern
         // accounts for every use: otherwise the fallback emits the original
@@ -2657,7 +2682,7 @@ pub const IRCodegen = struct {
         // back-edge pass stretches its range over the whole loop and it
         // overlaps `t`'s. Recording the alias here and resolving it once every
         // register is handed out is what lets the copy disappear.
-        var in_place_alias: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var in_place_alias: [MAX_VREGS]u16 = @splat(0);
         var in_place_use_cnt: [MAX_VREGS]u16 = undefined;
         countVregUses(ir_fn, &in_place_use_cnt);
 
@@ -2665,8 +2690,8 @@ pub const IRCodegen = struct {
         // vreg holding `x` and the position of the `neg`. Whether the alias is
         // taken is decided after every live range is final, because it depends
         // on `x` dying exactly at the select.
-        var abs_cand_x: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
-        var abs_cand_pos: [MAX_VREGS]u32 = .{0} ** MAX_VREGS;
+        var abs_cand_x: [MAX_VREGS]u16 = @splat(0);
+        var abs_cand_pos: [MAX_VREGS]u32 = @splat(0);
 
         // Decided before any live range is measured: a folded pointer and its
         // scaled offset are not values any more, so they must not compete for
@@ -3081,7 +3106,7 @@ pub const IRCodegen = struct {
         // must die at the select - the fused form writes the result over it -
         // and its range then becomes the pair's range, so one register covers
         // both and nothing else can be handed it in between.
-        var abs_alias: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var abs_alias: [MAX_VREGS]u16 = @splat(0);
         for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |rv| {
             const xv = abs_cand_x[rv];
             if (xv == 0 or xv >= MAX_VREGS) continue;
@@ -3226,7 +3251,7 @@ pub const IRCodegen = struct {
         // pressure the program itself already has.
         var peak_live: u32 = 0;
         {
-            var live_delta: [MAX_VREGS + 2]i32 = .{0} ** (MAX_VREGS + 2);
+            var live_delta: [MAX_VREGS + 2]i32 = @splat(0);
             const span = @min(@as(usize, pos) + 2, MAX_VREGS);
             for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |lv| {
                 if (self.vreg_elided_const[lv] or vreg_fused_skip[lv]) continue;
@@ -3339,7 +3364,7 @@ pub const IRCodegen = struct {
             order[j] = key;
         }
 
-        var reg_owner: [16]u16 = .{0} ** 16;
+        var reg_owner: [16]u16 = @splat(0);
         var used_callee_mask: u16 = 0;
         var next_spill: u32 = 1;
 
@@ -4055,18 +4080,6 @@ pub const IRCodegen = struct {
         if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
     }
 
-    /// Drop a vreg's SSE mapping without writing its GPR home. Use only at a
-    /// direct-xmm store that has already read the value out of the register:
-    /// the home is stale by design (fpPublish skipped the write-through for
-    /// fp_store_last_use vregs), and the store never reads it again.
-    fn fpCacheDropVregBare(self: *IRCodegen, vreg: u16) void {
-        if (vreg == 0 or vreg >= MAX_VREGS) return;
-        const x = self.fp_xmm[vreg];
-        if (x == NO_XMM) return;
-        self.fp_xmm[vreg] = NO_XMM;
-        if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
-    }
-
     /// Write an SSE register's f64 into `vreg`'s home, whichever form the
     /// allocator gave it - a GPR that carries the bits, or a spill slot. Does
     /// nothing when the vreg has no home to write.
@@ -4442,7 +4455,7 @@ pub const IRCodegen = struct {
         // shrink-wrap path rewrites.
         // compileFn builds `block_base_pos` later than this runs, and the
         // numbering is the same cumulative sum of instruction counts.
-        var base: [ir_mod.MAX_BLOCKS_PER_FN]u32 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
+        var base: [ir_mod.MAX_BLOCKS_PER_FN]u32 = @splat(0);
         {
             var acc: u32 = 0;
             for (0..nb) |b| {
@@ -4663,7 +4676,7 @@ pub const IRCodegen = struct {
         // union-find over at most FP_WEB_MAX_EDGES pairs, and any shape that does
         // not fit the arrays gives the loop up instead of being truncated.
         var wmem: [FP_WEB_CAND_MAX][FP_WEB_MAX_MEMBERS]u16 = undefined;
-        var wcnt: [FP_WEB_CAND_MAX]usize = .{0} ** FP_WEB_CAND_MAX;
+        var wcnt: [FP_WEB_CAND_MAX]usize = @splat(0);
         var wn: usize = 0;
         for (0..ne) |e| {
             var ws: usize = FP_WEB_CAND_MAX;
@@ -5105,8 +5118,8 @@ pub const IRCodegen = struct {
         // register is evicted before the store, fpCacheWriteBack writes the
         // (escaped) vreg's home, so the store's GPR fallback reads a current
         // value either way.
-        var last_blk: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
-        var last_is_store: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        var last_blk: [MAX_VREGS]u16 = @splat(0);
+        var last_is_store: [MAX_VREGS]bool = @splat(false);
         for (0..ir_fn.block_count) |bi| {
             const blk = &ir_fn.blocks[bi];
             for (0..blk.inst_count) |ii| {
@@ -5231,6 +5244,9 @@ pub const IRCodegen = struct {
                     if (scan_b.insts[scan_ii].op == .gemm_f64) {
                         self.uses_gemm_f64 = true;
                     }
+                    if (scan_b.insts[scan_ii].op == .call_vnni_dot) {
+                        self.uses_vnni_dot = true;
+                    }
                     if (scan_b.insts[scan_ii].op == .ce_head_f64) {
                         self.uses_ce_head_f64 = true;
                     }
@@ -5264,7 +5280,7 @@ pub const IRCodegen = struct {
         self.emitStartStub();
         self.text_user_start = self.code_len;
 
-        var compiled: [ir_mod.MAX_FNS]bool = .{false} ** ir_mod.MAX_FNS;
+        var compiled: [ir_mod.MAX_FNS]bool = @splat(false);
         for (0..self.fn_count) |i| {
             if (eql(self.irFnName(@intCast(i)), "main")) {
                 self.compileFn(@intCast(i));
@@ -5290,6 +5306,7 @@ pub const IRCodegen = struct {
         self.emitChanRoutines();
         self.emitAssertFailRoutine();
         if (self.uses_gemm_f64) self.emitGemmBlobRoutine();
+        if (self.uses_vnni_dot) self.emitVnniDotBlobRoutine();
         if (self.uses_ce_head_f64) self.emitCeHeadBlobRoutine();
         if (self.uses_swiglu_fwd) self.emitSwigluFwdBlobRoutine();
         if (self.uses_swiglu_bwd) self.emitSwigluBwdBlobRoutine();
@@ -5732,9 +5749,9 @@ pub const IRCodegen = struct {
         @memset(&self.param_load_skip, false);
 
         // Track slot accesses across the whole function
-        var non_entry_load_cnt: [8]u32 = .{0} ** 8;
-        var entry_load_cnt: [8]u32 = .{0} ** 8;
-        var slot_written_or_addr: [8]bool = .{false} ** 8;
+        var non_entry_load_cnt: [8]u32 = @splat(0);
+        var entry_load_cnt: [8]u32 = @splat(0);
+        var slot_written_or_addr: [8]bool = @splat(false);
         var other_slot_used = false;
         var has_calls = false;
 
@@ -5954,7 +5971,7 @@ pub const IRCodegen = struct {
             }
         }
         if (can_shrink) {
-            var in_deg: [ir_mod.MAX_BLOCKS_PER_FN]u16 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
+            var in_deg: [ir_mod.MAX_BLOCKS_PER_FN]u16 = @splat(0);
             for (0..ir_fn.block_count) |bi| {
                 const blk = &ir_fn.blocks[bi];
                 if (blk.inst_count == 0) continue;
@@ -6088,7 +6105,7 @@ pub const IRCodegen = struct {
 
         f.code_offset = self.code_len;
 
-        var saved_param_regs: [6]u8 = .{NO_REG} ** 6;
+        var saved_param_regs: [6]u8 = @splat(NO_REG);
         const saved_callee_count: u32 = self.cur_callee_count;
         const saved_stack_adj: u32 = if (has_calls and (saved_callee_count % 2 == 0)) 8 else 0;
         var b0_reloc_start: u32 = self.reloc_count;
@@ -6187,7 +6204,7 @@ pub const IRCodegen = struct {
             }
         }
 
-        var block_base_pos: [ir_mod.MAX_BLOCKS_PER_FN]u32 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
+        var block_base_pos: [ir_mod.MAX_BLOCKS_PER_FN]u32 = @splat(0);
         {
             var p: u32 = 0;
             for (0..ir_fn.block_count) |bi| {
@@ -6206,7 +6223,7 @@ pub const IRCodegen = struct {
         // gone; each constant division loads its magic inline. Measured cost:
         // none (geomean 0.99x over the speed_compare suite).
 
-        var is_loop_header: [ir_mod.MAX_BLOCKS_PER_FN]bool = .{false} ** ir_mod.MAX_BLOCKS_PER_FN;
+        var is_loop_header: [ir_mod.MAX_BLOCKS_PER_FN]bool = @splat(false);
         for (0..ir_fn.block_count) |bi| {
             const blk = &ir_fn.blocks[bi];
             if (blk.inst_count == 0) continue;
@@ -7817,7 +7834,12 @@ pub const IRCodegen = struct {
                         self.fp_xmm[sv] != NO_XMM)
                     {
                         self.emitMemStoreXmmDisp(self.fp_xmm[sv], ptr_reg, 0);
-                        self.fpCacheDropVregBare(sv);
+                        // The mapping is deliberately kept: the same value may
+                        // be stored again (e.g. one f64 written to two arrays),
+                        // and dropping it here would leave the second store's
+                        // GPR fallback reading a home that fpPublish never
+                        // wrote. Eviction or the block boundary writes the
+                        // home back first (fpCacheWriteBack).
                     } else {
                         // Route through loadVregToReg so an elided const is
                         // re-materialised and a stale GPR (e.g. clobbered by a
@@ -7878,7 +7900,8 @@ pub const IRCodegen = struct {
                     self.fp_xmm[sv] != NO_XMM)
                 {
                     self.emitMemStoreXmmDisp(self.fp_xmm[sv], ptr_reg, @intCast(inst.field_offset));
-                    self.fpCacheDropVregBare(sv);
+                    // Keep the mapping (see deref_store): a repeated store of
+                    // the same value must still find the SSE register.
                 } else {
                     const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
                         const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
@@ -10049,6 +10072,13 @@ pub const IRCodegen = struct {
                 }
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
+            .call_work_item_id, .call_local_id, .call_group_id, .call_barrier => {
+                // Host backends have one work group with one work item.
+                if (inst.dest != 0) {
+                    self.mov64imm(0, 0);
+                    self.storeRegToVreg(0, inst.dest);
+                }
+            },
             .call_time_ns => {
                 // clock_gettime(CLOCK_MONOTONIC=1, &ts)
                 self.subRspImm(16);
@@ -11513,6 +11543,39 @@ pub const IRCodegen = struct {
             // Runtime region registration. The helper is a plain C-ABI routine;
             // arguments go through the normal two-register path and the result
             // is the helper's return value.
+            // @vnni_dot_u8_i8: exact i32-wrapping sum of (u8)x[i] * (i8)w[i].
+            // rdi=x rsi=w rdx=n for the dispatched blob (AVX-512_VNNI when
+            // the probe allows it, scalar otherwise). The IR contract traps on
+            // n < 0; the span check below proves both n-byte inputs are live
+            // memory before the kernel reads them unchecked. The blob returns
+            // i32 in eax; sign-extend into the i64 vreg the IR promises.
+            .call_vnni_dot => {
+                self.loadVregToReg(inst.args[2], 1); // rcx = n
+                self.emit8(0x48);
+                self.emit8(0x85);
+                self.emit8(0xC9); // test rcx, rcx
+                const nonneg = self.emitJccReloc(0x9, .code_offset, 0, self.cur_fn_idx); // jns
+                self.emit8(0x0F);
+                self.emit8(0x0B); // ud2: negative length
+                self.relocs[nonneg].target_id = self.code_len;
+                self.loadVregToReg(inst.args[0], 0); // rax = x
+                self.emitCheckPtrSpanCachedRegs(0, 1);
+                self.loadVregToReg(inst.args[1], 0); // rax = w
+                self.emitCheckPtrSpanCachedRegs(0, 1);
+                self.emitRegArgsLoad(&inst.args, 3);
+                self.emitCallReloc(.vnni_dot_fn, 0);
+                self.emit8(0x48);
+                self.emit8(0x63);
+                self.emit8(0xC0); // movsxd rax, eax
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            // @wgmma is NVPTX-only: backend.emitBinary rejects such a module
+            // before codegen. Keep a trap here so a future caller that forgets
+            // the gate fails loudly instead of executing garbage.
+            .call_wgmma_mma, .call_cluster_sync, .call_dsmem_map, .call_dsmem_store_f32, .call_dsmem_load_f32 => {
+                self.emit8(0x0F);
+                self.emit8(0x0B); // ud2
+            },
             .gemm_f64 => {
                 // Argument registers: rdi=a rsi=b rdx=c rcx=m r8=k r9=n, with
                 // `flags` as the one stack argument (plus its 8-byte pad).
@@ -17130,6 +17193,10 @@ pub const IRCodegen = struct {
     /// first chunk-cache verify overwrote the verdict with -1, silently
     /// forcing every call after the first onto the scalar blob.
     const GEMM_CPU_CACHE_SLOT: u64 = 0xB8;
+    /// Data-page slot caching the @vnni_dot_u8_i8 probe:
+    /// 0 = not probed yet, 1 = AVX-512_VNNI usable, 2 = use the scalar blob.
+    /// Separate from 0xB8: AVX2+FMA does not imply AVX-512_VNNI.
+    const VNNI_CPU_CACHE_SLOT: u64 = 0xBB;
 
     /// __lir_gemm_f64 — the AVX2/scalar dispatcher for `@gemm_f64`.
     ///
@@ -17163,6 +17230,145 @@ pub const IRCodegen = struct {
     /// because there are no relaxable relocations in the region.
     fn emitGemmBlobRoutine(self: *IRCodegen) void {
         self.emitAvx2DispatchRoutine(gemm_blob.gemm_avx2_text, gemm_blob.gemm_scalar_text, &self.gemm_f64_offset);
+    }
+
+    /// __lir_vnni_dot_u8_i8 — the AVX-512_VNNI/scalar dispatcher for
+    /// `@vnni_dot_u8_i8`.
+    ///
+    /// Same two-blob split as @gemm_f64 (see gemm_blob.zig): an AVX-512_VNNI
+    /// blob and an SSE2-baseline blob with zero VEX/EVEX instructions. The
+    /// probe is the AVX2 one plus the two AVX-512 bits it needs: XCR0 must
+    /// enable opmask/ZMM_Hi256/Hi16_ZMM (bits 5,6,7 in addition to 1,2),
+    /// leaf 7 EBX bit 16 must report AVX512F and leaf 7 EDX bit 11 must
+    /// report AVX512_VNNI. The verdict is cached in DATA_VADDR + 0xBB
+    /// (1 = AVX-512_VNNI usable, 2 = scalar), separate from the AVX2/FMA
+    /// cache at 0xB8 because the feature sets differ.
+    fn emitVnniDotBlobRoutine(self: *IRCodegen) void {
+        self.vnni_dot_offset = self.code_len;
+
+        var patch_pos: [8]u32 = undefined;
+        var patch_to: [8]u32 = undefined;
+        var patch_n: usize = 0;
+        const add_patch = struct {
+            fn add(p: *[8]u32, t: *[8]u32, n: *usize, pos: u32, target: u32) void {
+                p[n.*] = pos;
+                t[n.*] = target;
+                n.* += 1;
+            }
+        }.add;
+
+        // ── fast path: cached verdict ───────────────────────────────────
+        self.mov64imm(10, DATA_VADDR + VNNI_CPU_CACHE_SLOT);
+        self.emitMemLoadDisp(11, 10, 0); // r11 = cache slot
+        self.emitRex(11, 11);
+        self.emit8(0x85); // test r11, r11
+        self.emitModRM(3, 11, 11);
+        const jz_probe_pos = self.emitJcc32Fixed(0x4); // jz → probe
+        self.emit8(0x49); // cmp r11, 1
+        self.emit8(0x83);
+        self.emitModRM(3, 7, 11);
+        self.emit8(1);
+        const je_vnni_cached_pos = self.emitJcc32Fixed(0x4); // je → avx512 blob
+        const jmp_scalar_cached_pos = self.emitJmp32Fixed();
+
+        // ── cold path: probe once ───────────────────────────────────────
+        const probe = self.code_len;
+        add_patch(&patch_pos, &patch_to, &patch_n, jz_probe_pos, probe);
+
+        self.pushReg(7); // rdi
+        self.pushReg(6); // rsi
+        self.pushReg(2); // rdx
+        self.pushReg(1); // rcx
+        self.pushReg(8); // r8
+        self.pushReg(9); // r9
+        self.pushReg(3); // rbx — cpuid clobbers it
+
+        // Default verdict: scalar (2).
+        self.mov64imm(11, 2);
+
+        // CPUID leaf 0: does leaf 7 exist at all?
+        self.xorReg(0, 0);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0x83); // cmp eax, 7
+        self.emit8(0xF8);
+        self.emit8(7);
+        const fail0 = self.emitJcc32Fixed(0x2); // jb → done (scalar)
+
+        // CPUID leaf 1: OSXSAVE (27) | AVX (28) in ECX.
+        self.mov64imm(0, 1);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0x89); // mov eax, ecx
+        self.emit8(0xC8);
+        self.emit8(0x25); // and eax, 0x18000000
+        self.emit32(0x18000000);
+        self.emit8(0x3D); // cmp eax, 0x18000000
+        self.emit32(0x18000000);
+        const fail1 = self.emitJcc32Fixed(0x5); // jne → done
+
+        // XGETBV(0): XMM | YMM | opmask | ZMM_Hi256 | Hi16_ZMM = 0xE6.
+        self.xorReg(1, 1);
+        self.emitXgetbv();
+        self.emit8(0x25); // and eax, 0xE6
+        self.emit32(0xE6);
+        self.emit8(0x3D); // cmp eax, 0xE6
+        self.emit32(0xE6);
+        const fail2 = self.emitJcc32Fixed(0x5); // jne → done
+
+        // CPUID leaf 7 subleaf 0: EBX bit 16 = AVX512F, EDX bit 11 = AVX512_VNNI.
+        self.mov64imm(0, 7);
+        self.xorReg(1, 1);
+        self.emitCpuid();
+        self.emit8(0xF7); // test ebx, 1<<16
+        self.emit8(0xC3);
+        self.emit32(1 << 16);
+        const fail3 = self.emitJcc32Fixed(0x4); // jz → done
+        self.emit8(0xF7); // test edx, 1<<11
+        self.emit8(0xC2);
+        self.emit32(1 << 11);
+        const fail4 = self.emitJcc32Fixed(0x4); // jz → done
+
+        // All present: AVX-512_VNNI (1).
+        self.mov64imm(11, 1);
+
+        const probe_done = self.code_len;
+        add_patch(&patch_pos, &patch_to, &patch_n, fail0, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail1, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail2, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail3, probe_done);
+        add_patch(&patch_pos, &patch_to, &patch_n, fail4, probe_done);
+
+        // Store the verdict and restore the argument registers.
+        self.emitMemStoreDisp(10, 11, 0); // mov [r10], r11 (r10 still the slot)
+        self.popReg(3);
+        self.popReg(9);
+        self.popReg(8);
+        self.popReg(1);
+        self.popReg(2);
+        self.popReg(6);
+        self.popReg(7);
+
+        // Dispatch on the verdict.
+        self.emit8(0x49); // cmp r11, 1
+        self.emit8(0x83);
+        self.emitModRM(3, 7, 11);
+        self.emit8(1);
+        const je_vnni_probed_pos = self.emitJcc32Fixed(0x4); // je → avx512 blob
+        const jmp_scalar_probed_pos = self.emitJmp32Fixed();
+
+        // ── the two blobs ───────────────────────────────────────────────
+        const vnni_target = self.code_len;
+        for (vnni_blob.vnni_dot_avx512_text) |b| self.emit8(b);
+        const scalar_target = self.code_len;
+        for (vnni_blob.vnni_dot_scalar_text) |b| self.emit8(b);
+
+        // ── patch every relative jump ───────────────────────────────────
+        for (0..patch_n) |i| self.patchRel32(patch_pos[i], patch_to[i]);
+        self.patchRel32(je_vnni_cached_pos, vnni_target);
+        self.patchRel32(jmp_scalar_cached_pos, scalar_target);
+        self.patchRel32(je_vnni_probed_pos, vnni_target);
+        self.patchRel32(jmp_scalar_probed_pos, scalar_target);
     }
 
     /// __lir_ce_head_f64 — the AVX2/scalar dispatcher for `@ce_head_f64`.
@@ -17461,6 +17667,7 @@ pub const IRCodegen = struct {
             .register_region_fn => self.register_region_offset,
             .unregister_region_fn => self.unregister_region_offset,
             .gemm_f64_fn => self.gemm_f64_offset,
+            .vnni_dot_fn => self.vnni_dot_offset,
             .ce_head_f64_fn => self.ce_head_f64_offset,
             .swiglu_fwd_fn => self.swiglu_fwd_offset,
             .swiglu_bwd_fn => self.swiglu_bwd_offset,
@@ -17598,6 +17805,7 @@ pub const IRCodegen = struct {
             self.register_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.register_region_offset);
             self.unregister_region_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.unregister_region_offset);
             self.gemm_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.gemm_f64_offset);
+            self.vnni_dot_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.vnni_dot_offset);
             self.ce_head_f64_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.ce_head_f64_offset);
             self.swiglu_fwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.swiglu_fwd_offset);
             self.swiglu_bwd_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.swiglu_bwd_offset);
@@ -17822,14 +18030,14 @@ pub const IRCodegen = struct {
     }
 };
 
-var cg_us: [8]u64 = .{0} ** 8;
+var cg_us: [8]u64 = @splat(0);
 var cg_on: bool = false;
 fn cgInit() void {
     if (cg_on) return;
-    cg_on = std.posix.getenv("LIR_CG") != null;
+    cg_on = util.getEnv("LIR_CG") != null;
 }
 fn cgAdd(slot: usize, t0: i64) void {
-    if (slot < 8) cg_us[slot] += @intCast(@max(0, std.time.microTimestamp() - t0));
+    if (slot < 8) cg_us[slot] += @intCast(@max(0, std.Io.Clock.now(util.io(), .monotonic).toMicroseconds() - t0));
 }
 pub fn cgAddPub(slot: usize, t0: i64) void {
     cgAdd(slot, t0);

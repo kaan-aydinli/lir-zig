@@ -18,6 +18,7 @@ const ir_native_vectorizer = @import("ir_native_vectorizer.zig");
 const ir_verify_mod = @import("ir_verify.zig");
 const target_mod = @import("target.zig");
 const backend_mod = @import("backend.zig");
+const opencl_mod = @import("kor/opencl.zig");
 
 const AST = parser_mod.AST;
 const Sema = sema_mod.Sema;
@@ -32,7 +33,7 @@ const eql = util.eql;
 pub const LoadedSources = struct {
     paths: [parser_mod.MAX_SOURCES][]u8 = undefined,
     bufs: [parser_mod.MAX_SOURCES][]u8 = undefined,
-    is_static: [parser_mod.MAX_SOURCES]bool = .{false} ** parser_mod.MAX_SOURCES,
+    is_static: [parser_mod.MAX_SOURCES]bool = @splat(false),
     extra_count: u32 = 0,
 
     pub fn deinit(self: *LoadedSources, alloc: std.mem.Allocator) void {
@@ -70,6 +71,7 @@ pub const Compiler = struct {
     backend_kind: BackendKind = .auto,
     emit_ir: bool = false,
     emit_c: bool = false,
+    emit_cl: bool = false,
     quiet: bool = false,
     diag_format: diag_mod.Format = .human,
     /// `--cpu=baseline` asks for a portable artifact; the default samples the
@@ -491,7 +493,7 @@ pub const Compiler = struct {
         // ELF backend. VM, C, WASM, and IR-only compilation keep the portable
         // scalar form. Default AXPY/dot retain exact rounding; --fast-math opts
         // into FMA and reassociated dot reductions on eligible loops.
-        if (!self.emit_c and self.opt_level == .O2 and
+        if (!self.emit_c and !self.emit_cl and self.opt_level == .O2 and
             self.target.arch == .x86_64 and self.target.os == .linux and
             self.target.resolveBackend(self.backend_kind) == .native_elf)
         {
@@ -504,6 +506,9 @@ pub const Compiler = struct {
         }
         if (self.emit_c) {
             return try backend_mod.emitCSource(alloc, ir_module, self.source, self.target);
+        }
+        if (self.emit_cl) {
+            return try opencl_mod.emitOpenCL(alloc, ir_module, self.source);
         }
 
         return try backend_mod.emitBinary(alloc, ir_module, self.source, self.target, self.backend_kind, self.cpu_mode);

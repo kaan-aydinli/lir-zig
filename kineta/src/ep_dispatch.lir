@@ -1,0 +1,282 @@
+// D3: dual-microbatch FP8 expert-parallel dispatch/combine (PDF Ch. 13.3).
+//
+// On one device the All-to-All is the expert-major permutation: tokens are
+// scattered to the experts that routed them and gathered back with their
+// gate weights. The monograph's FP8-E4M3 payload halves the wire bytes
+// against BF16, and the A/B microbatches overlap one microbatch's
+// communication with the other's MoE compute.
+//
+// What is checked here is exactly the part that is arithmetic on one node:
+//   * the FP8 round trip saturates like E4M3 (max 448) and keeps the
+//     relative error below the 3-mantissa-bit bound,
+//   * dispatch + combine is the identity when gates sum to 1 and the
+//     experts apply the identity (permutation is a bijection),
+//   * the weighted expert sum matches a direct reference,
+//   * dual-microbatch overlap hides the communication exactly when the
+//     MoE compute is at least as long as the transfer.
+// The multi-GPU NCCL collective itself is a runtime concern, not modelled.
+
+struct EpShape {
+    n_tokens: i64
+    d_model: i64
+    n_experts: i64
+    top_k: i64
+}
+
+// E4M3 round trip through the language's fp8 value type.
+fn ep_fp8_round(x: f64) -> f64 {
+    let q: fp8 = x as fp8
+    return q as f64
+}
+
+// Expert-major permutation of T x K routes.
+// perm, pgate and pex are [T*K] in expert order (token, gate and expert id).
+fn ep_dispatch_plan(idx: *i64, gate: *f64, sh: *EpShape, perm: *i64, pgate: *f64, pex: *i64) {
+    let counts = @malloc(8 * sh.n_experts) as *i64
+    let cursor = @malloc(8 * sh.n_experts) as *i64
+    @memset(counts, 0, 8 * sh.n_experts)
+    var t: i64 = 0
+    while t < sh.n_tokens {
+        var s: i64 = 0
+        while s < sh.top_k {
+            counts[idx[t * sh.top_k + s]] = counts[idx[t * sh.top_k + s]] + 1
+            s = s + 1
+        }
+        t = t + 1
+    }
+    var e: i64 = 0
+    var off: i64 = 0
+    while e < sh.n_experts {
+        cursor[e] = off
+        off = off + counts[e]
+        e = e + 1
+    }
+    t = 0
+    while t < sh.n_tokens {
+        var s2: i64 = 0
+        while s2 < sh.top_k {
+            let ex = idx[t * sh.top_k + s2]
+            let pos = cursor[ex]
+            perm[pos] = t
+            pgate[pos] = gate[t * sh.top_k + s2]
+            pex[pos] = ex
+            cursor[ex] = pos + 1
+            s2 = s2 + 1
+        }
+        t = t + 1
+    }
+    @free(counts as *u8) @free(cursor as *u8)
+}
+
+// Sends x through the permutation (FP8-quantized payload) and applies a
+// per-expert gain. y is in expert order.
+fn ep_dispatch(x: *f64, perm: *i64, pex: *i64, gain: *f64, sh: *EpShape, y: *f64) {
+    var t: i64 = 0
+    while t < sh.n_tokens {
+        var i: i64 = 0
+        while i < sh.d_model {
+            y[t * sh.d_model + i] = 0.0
+            i = i + 1
+        }
+        t = t + 1
+    }
+    var pos: i64 = 0
+    while pos < sh.n_tokens * sh.top_k {
+        let src = perm[pos]
+        let ex = pex[pos]
+        var i: i64 = 0
+        while i < sh.d_model {
+            y[pos * sh.d_model + i] = ep_fp8_round(x[src * sh.d_model + i]) * gain[ex]
+            i = i + 1
+        }
+        pos = pos + 1
+    }
+}
+
+// Gathers the expert outputs back and weights them by the gate.
+fn ep_combine(y: *f64, perm: *i64, pgate: *f64, sh: *EpShape, out: *f64) {
+    var t: i64 = 0
+    while t < sh.n_tokens {
+        var i: i64 = 0
+        while i < sh.d_model {
+            out[t * sh.d_model + i] = 0.0
+            i = i + 1
+        }
+        t = t + 1
+    }
+    var pos: i64 = 0
+    while pos < sh.n_tokens * sh.top_k {
+        let dst = perm[pos]
+        var i: i64 = 0
+        while i < sh.d_model {
+            out[dst * sh.d_model + i] = out[dst * sh.d_model + i] + pgate[pos] * y[pos * sh.d_model + i]
+            i = i + 1
+        }
+        pos = pos + 1
+    }
+}
+
+// Wire bytes for one All-to-All of T tokens, D values, `bytes` per value.
+fn ep_comm_bytes(n_tokens: i64, d_model: i64, bytes: i64) -> i64 {
+    return n_tokens * d_model * bytes
+}
+
+// Fraction of the communication hidden by the other microbatch's compute.
+// One transfer exposes max(0, comm - compute) of its time.
+fn ep_overlap_hidden(compute_ticks: f64, comm_ticks: f64) -> f64 {
+    if (comm_ticks <= 0.0) { return 1.0 }
+    let exposed = if (comm_ticks > compute_ticks) { comm_ticks - compute_ticks } else { 0.0 }
+    return 1.0 - exposed / comm_ticks
+}
+
+// Serial (no overlap) vs dual-microbatch pipelined time for two equal
+// microbatches: 2(C + M) versus 2C + M when C >= M.
+fn ep_serial_ticks(compute_ticks: f64, comm_ticks: f64) -> f64 {
+    return 2.0 * (compute_ticks + comm_ticks)
+}
+
+fn ep_dual_ticks(compute_ticks: f64, comm_ticks: f64) -> f64 {
+    if (compute_ticks >= comm_ticks) { return 2.0 * compute_ticks + comm_ticks }
+    return 2.0 * (compute_ticks + comm_ticks)
+}
+
+#[test]
+fn ep_fp8_round_trip_is_e4m3() {
+    // Exactly representable values survive; the format saturates at 448.
+    @assert_eq(ep_fp8_round(0.0), 0.0)
+    @assert_eq(ep_fp8_round(1.0), 1.0)
+    @assert_eq(ep_fp8_round(0.5), 0.5)
+    @assert_eq(ep_fp8_round(448.0), 448.0)
+    @assert_eq(ep_fp8_round(1000.0), 448.0)
+    @assert_eq(ep_fp8_round(-1000.0), -448.0)
+    // Relative error is bounded by 2^-4 for a 3-bit mantissa with RNE in
+    // the normal range (E4M3 normals start at 2^-6).
+    var x: f64 = 0.02
+    while x < 400.0 {
+        let q = ep_fp8_round(x)
+        @assert(kineta_abs(q - x) <= 0.0625 * kineta_abs(x) + 1e-12)
+        x = x * 1.7
+    }
+}
+
+#[test]
+fn ep_dispatch_combine_is_a_bijection_and_matches_the_direct_sum() {
+    const T: i64 = 4
+    const D: i64 = 8
+    const E: i64 = 3
+    const K: i64 = 2
+    let sh = EpShape { n_tokens: T, d_model: D, n_experts: E, top_k: K }
+    let x = @malloc(8 * T * D) as *f64
+    let idx = @malloc(8 * T * K) as *i64
+    let gate = @malloc(8 * T * K) as *f64
+    let perm = @malloc(8 * T * K) as *i64
+    let pgate = @malloc(8 * T * K) as *f64
+    let pex = @malloc(8 * T * K) as *i64
+    let gain = @malloc(8 * E) as *f64
+    let y = @malloc(8 * T * K * D) as *f64
+    let out = @malloc(8 * T * D) as *f64
+    var rng: i64 = 77
+    var i: i64 = 0
+    while i < T * D {
+        x[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    i = 0
+    while i < T * K {
+        idx[i] = kineta_rng_below(&rng, E)
+        gate[i] = 0.2 + kineta_rng_unit(&rng)
+        i = i + 1
+    }
+    // Normalize the gates so they sum to 1 per token.
+    var t: i64 = 0
+    while t < T {
+        var s: f64 = 0.0
+        var j: i64 = 0
+        while j < K {
+            s = s + gate[t * K + j]
+            j = j + 1
+        }
+        j = 0
+        while j < K {
+            gate[t * K + j] = gate[t * K + j] / s
+            j = j + 1
+        }
+        t = t + 1
+    }
+    i = 0
+    while i < E {
+        gain[i] = 1.0
+        i = i + 1
+    }
+    ep_dispatch_plan(idx, gate, &sh, perm, pgate, pex)
+    // Every token appears exactly K times in the expert-major order.
+    let seen = @malloc(8 * T) as *i64
+    @memset(seen, 0, 8 * T)
+    i = 0
+    while i < T * K {
+        seen[perm[i]] = seen[perm[i]] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < T {
+        @assert_eq(seen[i], K)
+        i = i + 1
+    }
+    ep_dispatch(x, perm, pex, gain, &sh, y)
+    ep_combine(y, perm, pgate, &sh, out)
+    // Identity experts + normalized gates: the round trip returns x up to
+    // the FP8 payload error (the permutation itself is exact).
+    t = 0
+    while t < T {
+        i = 0
+        while i < D {
+            // 3-mantissa-bit relative bound plus one subnormal step.
+            @assert(kineta_abs(out[t * D + i] - x[t * D + i]) <= 0.0625 * kineta_abs(x[t * D + i]) + 0.002)
+            i = i + 1
+        }
+        t = t + 1
+    }
+    // With non-trivial expert gains the result is exactly the direct sum
+    // over the token's routes (same FP8 payload, same weights).
+    gain[0] = 0.5
+    gain[1] = 2.0
+    gain[2] = -1.0
+    ep_dispatch(x, perm, pex, gain, &sh, y)
+    ep_combine(y, perm, pgate, &sh, out)
+    t = 0
+    while t < T {
+        i = 0
+        while i < D {
+            var want: f64 = 0.0
+            var j: i64 = 0
+            while j < K {
+                want = want + gate[t * K + j] * ep_fp8_round(x[t * D + i]) * gain[idx[t * K + j]]
+                j = j + 1
+            }
+            @assert(kineta_abs(out[t * D + i] - want) < 1e-12)
+            i = i + 1
+        }
+        t = t + 1
+    }
+    @free(x as *u8) @free(idx as *u8) @free(gate as *u8) @free(perm as *u8)
+    @free(pgate as *u8) @free(gain as *u8) @free(y as *u8) @free(out as *u8) @free(seen as *u8)
+}
+
+#[test]
+fn ep_fp8_halves_the_wire_and_dual_microbatch_hides_the_transfer() {
+    // FP8-E4M3 (1 B/value) is half of BF16 (2 B/value).
+    @assert_eq(ep_comm_bytes(4096, 7168, 1) * 2, ep_comm_bytes(4096, 7168, 2))
+    // With MoE compute longer than the transfer, all of it is hidden and
+    // the pipeline saves exactly one transfer against the serial schedule.
+    let c: f64 = 12.0
+    let m: f64 = 1.0
+    @assert(ep_overlap_hidden(c, m) >= 0.92)
+    @assert(kineta_abs(ep_serial_ticks(c, m) - ep_dual_ticks(c, m) - m) < 1e-12)
+    // Exactly the same compute as transfer: still fully hidden.
+    @assert_eq(ep_overlap_hidden(4.0, 4.0), 1.0)
+    // Transfer longer than compute: only the compute part is hidden.
+    @assert(kineta_abs(ep_overlap_hidden(2.0, 8.0) - 0.25) < 1e-12)
+    // Zero transfer is trivially hidden; zero compute hides nothing.
+    @assert_eq(ep_overlap_hidden(1.0, 0.0), 1.0)
+    @assert_eq(ep_overlap_hidden(0.0, 3.0), 0.0)
+}

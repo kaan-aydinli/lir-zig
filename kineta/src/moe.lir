@@ -1,0 +1,469 @@
+// %22-active Sigmoid/L1 MoE router with auxiliary-loss-free dynamic bias
+// (PDF Ch. 9.1, Eq. 16-19).
+//
+// Contract kept from the monograph:
+//   * scores are plain sigmoid(logits);
+//   * the dynamic bias b_e influences ONLY the TopK selection
+//     (biased = score + b), never the gate weights;
+//   * gate weights are the selected scores renormalized by their sum
+//     (the L1 normalization), so they always sum to 1;
+//   * after each step b is nudged by sign(load_avg - count_e) with no
+//     derivative involved.
+
+fn moe_route(logits: *f64, bias: *f64, n: i64, k: i64, idx_out: *i64, w_out: *f64) -> i64 {
+    if (n <= 0 or k <= 0 or k > n or k > 8) { return -1 }
+    let scores = @malloc(8 * n) as *f64
+    defer @free(scores as *u8)
+    var e: i64 = 0
+    while e < n {
+        scores[e] = kineta_sigmoid(logits[e])
+        e = e + 1
+    }
+    let used = @malloc(8 * n) as *i64
+    defer @free(used as *u8)
+    @memset(used, 0, n * 8)
+
+    var slot: i64 = 0
+    while slot < k {
+        var best_e: i64 = 0
+        var best_v: f64 = -1e300
+        e = 0
+        while e < n {
+            if (used[e] == 0) {
+                let biased = scores[e] + bias[e]
+                if (biased > best_v) {
+                    best_v = biased
+                    best_e = e
+                }
+            }
+            e = e + 1
+        }
+        used[best_e] = 1
+        idx_out[slot] = best_e
+        slot = slot + 1
+    }
+    // L1 normalization over the selected *raw* scores (no bias).
+    var sum: f64 = 1e-6
+    slot = 0
+    while slot < k {
+        sum = sum + scores[idx_out[slot]]
+        slot = slot + 1
+    }
+    slot = 0
+    while slot < k {
+        w_out[slot] = scores[idx_out[slot]] / sum
+        slot = slot + 1
+    }
+    return 0
+}
+
+// b_e += lr * sign(avg - count_e); avg = total_assignments / n_experts.
+fn moe_update_bias(bias: *f64, counts: *i64, n: i64, total_assignments: i64, lr: f64) {
+    let avg = (total_assignments as f64) / (n as f64)
+    var e: i64 = 0
+    while e < n {
+        let diff = avg - (counts[e] as f64)
+        if (diff > 0.0) {
+            bias[e] = bias[e] + lr
+        } else if (diff < 0.0) {
+            bias[e] = bias[e] - lr
+        }
+        e = e + 1
+    }
+}
+
+#[test]
+fn moe_bias_changes_selection_but_not_weights() {
+    const n: i64 = 6
+    const k: i64 = 2
+    let logits = @malloc(8 * n) as *f64
+    let bias = @malloc(8 * n) as *f64
+    let idx = @malloc(8 * k) as *i64
+    let w = @malloc(8 * k) as *f64
+    var e: i64 = 0
+    while e < n {
+        logits[e] = 0.0 // all scores equal 0.5
+        bias[e] = 0.0
+        e = e + 1
+    }
+    @assert_eq(moe_route(logits, bias, n, k, idx, w), 0)
+    // Equal scores: uniform weights 1/k.
+    @assert(kineta_abs(w[0] - 0.5) < 1e-6)
+    @assert(kineta_abs(w[1] - 0.5) < 1e-6)
+    // A bias on expert 4 selects it, but the raw scores are unchanged, so
+    // the weights stay uniform between the two selected experts.
+    bias[4] = 5.0
+    @assert_eq(moe_route(logits, bias, n, k, idx, w), 0)
+    @assert(idx[0] == 4)
+    @assert(kineta_abs(w[0] - 0.5) < 1e-6)
+    @assert(kineta_abs(w[1] - 0.5) < 1e-6)
+    // Invalid k is rejected, not clamped silently.
+    @assert(moe_route(logits, bias, n, n + 1, idx, w) == -1)
+    @free(logits as *u8) @free(bias as *u8) @free(idx as *u8) @free(w as *u8)
+}
+
+#[test]
+fn moe_bias_update_moves_toward_the_average_load() {
+    const n: i64 = 2
+    let bias = @malloc(8 * n) as *f64
+    let counts = @malloc(8 * n) as *i64
+    bias[0] = 0.0
+    bias[1] = 0.0
+    counts[0] = 8 // overloaded
+    counts[1] = 0 // starved
+    moe_update_bias(bias, counts, n, 8, 0.001)
+    @assert(bias[0] < 0.0) // decremented
+    @assert(bias[1] > 0.0) // incremented
+    @free(bias as *u8) @free(counts as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// ABI primitive 16 (PDF Ch. 9.2, Eq. 20-21): optional PK-VEM soft lookup.
+// The query splits into two halves scored against K1/K2, each side keeps its
+// top-k, and the Cartesian product is re-ranked softly. Gumbel noise and EMA
+// dead-slot resurrection belong to the training path; this is the inference
+// contract (the one the ABI exposes as lir_pkvem_soft_lookup).
+// ---------------------------------------------------------------------------
+
+struct PkvemShape {
+    dq: i64
+    dv: i64
+    M: i64
+    k1: i64
+    k2: i64
+    k: i64
+}
+
+// Inserts (score, token) into a descending top-k list, dropping the last.
+fn pkvem_topk_insert(idx: *i64, score: *f64, k: i64, new_score: f64, new_token: i64) {
+    var pos: i64 = k
+    var i: i64 = 0
+    while i < k {
+        if new_score > score[i] {
+            pos = i
+            break
+        }
+        i = i + 1
+    }
+    if pos >= k { return }
+    i = k - 1
+    while i > pos {
+        score[i] = score[i - 1]
+        idx[i] = idx[i - 1]
+        i = i - 1
+    }
+    score[pos] = new_score
+    idx[pos] = new_token
+}
+
+fn pkvem_soft_lookup(q: *f64, K1: *f64, K2: *f64, V: *f64, sh: *PkvemShape, out: *f64) -> i64 {
+    if sh.k1 > sh.M or sh.k2 > sh.M or sh.k > sh.k1 * sh.k2 or sh.k < 1 { return -1 }
+    let half = sh.dq / 2
+    let a1 = @malloc(8 * sh.M) as *f64
+    let a2 = @malloc(8 * sh.M) as *f64
+    let used1 = @malloc(8 * sh.M) as *i64
+    let used2 = @malloc(8 * sh.M) as *i64
+    let i1 = @malloc(8 * sh.k1) as *i64
+    let i2 = @malloc(8 * sh.k2) as *i64
+    let cand_idx = @malloc(8 * sh.k) as *i64
+    let cand_score = @malloc(8 * sh.k) as *f64
+    defer {
+        @free(a1 as *u8)
+        @free(a2 as *u8)
+        @free(used1 as *u8)
+        @free(used2 as *u8)
+        @free(i1 as *u8)
+        @free(i2 as *u8)
+        @free(cand_idx as *u8)
+        @free(cand_score as *u8)
+    }
+    mv(K1, sh.M, half, q, a1)
+    mv(K2, sh.M, half, @ptr_add(q, half * 8), a2)
+    @memset(used1, 0, 8 * sh.M)
+    @memset(used2, 0, 8 * sh.M)
+    var s: i64 = 0
+    while s < sh.k1 {
+        var best: i64 = 0
+        var bv: f64 = -1e300
+        var j: i64 = 0
+        while j < sh.M {
+            if used1[j] == 0 and a1[j] > bv {
+                bv = a1[j]
+                best = j
+            }
+            j = j + 1
+        }
+        used1[best] = 1
+        i1[s] = best
+        s = s + 1
+    }
+    s = 0
+    while s < sh.k2 {
+        var best: i64 = 0
+        var bv: f64 = -1e300
+        var j: i64 = 0
+        while j < sh.M {
+            if used2[j] == 0 and a2[j] > bv {
+                bv = a2[j]
+                best = j
+            }
+            j = j + 1
+        }
+        used2[best] = 1
+        i2[s] = best
+        s = s + 1
+    }
+    var e: i64 = 0
+    while e < sh.k {
+        cand_score[e] = -1e300
+        cand_idx[e] = 0
+        e = e + 1
+    }
+    var ci: i64 = 0
+    while ci < sh.k1 {
+        var cj: i64 = 0
+        while cj < sh.k2 {
+            let sc = a1[i1[ci]] + a2[i2[cj]]
+            pkvem_topk_insert(cand_idx, cand_score, sh.k, sc, i1[ci] * sh.M + i2[cj])
+            cj = cj + 1
+        }
+        ci = ci + 1
+    }
+    // Softmax over the selected Cartesian scores, scaled by 1/sqrt(dq).
+    let inv_sqrt = 1.0 / @sqrt(sh.dq as f64)
+    let mx = cand_score[0] * inv_sqrt
+    var sum: f64 = 0.0
+    e = 0
+    while e < sh.k {
+        sum = sum + kineta_exp(cand_score[e] * inv_sqrt - mx)
+        e = e + 1
+    }
+    @memset(out, 0, 8 * sh.dv)
+    e = 0
+    while e < sh.k {
+        let wgt = kineta_exp(cand_score[e] * inv_sqrt - mx) / sum
+        var d: i64 = 0
+        while d < sh.dv {
+            out[d] = out[d] + wgt * V[cand_idx[e] * sh.dv + d]
+            d = d + 1
+        }
+        e = e + 1
+    }
+    return 0
+}
+
+#[test]
+fn pkvem_full_soft_lookup_matches_the_product_distribution() {
+    const M: i64 = 4
+    const DQ: i64 = 4
+    const DV: i64 = 2
+    let q = @malloc(8 * DQ) as *f64
+    let K1 = @malloc(8 * M * (DQ / 2)) as *f64
+    let K2 = @malloc(8 * M * (DQ / 2)) as *f64
+    let V = @malloc(8 * M * M * DV) as *f64
+    let out = @malloc(8 * DV) as *f64
+    let want = @malloc(8 * DV) as *f64
+    var rng: i64 = 123
+    var i: i64 = 0
+    while i < DQ {
+        q[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    i = 0
+    while i < M * (DQ / 2) {
+        K1[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        K2[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    i = 0
+    while i < M * M * DV {
+        V[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    var sh = PkvemShape { dq: DQ, dv: DV, M: M, k1: M, k2: M, k: M * M }
+    @assert_eq(pkvem_soft_lookup(q, K1, K2, V, &sh, out), 0)
+    // Brute force over all M*M product keys.
+    let half = DQ / 2
+    let mx = @malloc(8 * M * M) as *f64
+    var r: i64 = 0
+    while r < M * M {
+        let a = r / M
+        let b = r % M
+        var s1: f64 = 0.0
+        var s2: f64 = 0.0
+        i = 0
+        while i < half {
+            s1 = s1 + K1[a * half + i] * q[i]
+            s2 = s2 + K2[b * half + i] * q[half + i]
+            i = i + 1
+        }
+        mx[r] = (s1 + s2) / @sqrt(DQ as f64)
+        r = r + 1
+    }
+    var m_max: f64 = mx[0]
+    r = 1
+    while r < M * M {
+        if mx[r] > m_max { m_max = mx[r] }
+        r = r + 1
+    }
+    var z: f64 = 0.0
+    r = 0
+    while r < M * M {
+        z = z + kineta_exp(mx[r] - m_max)
+        r = r + 1
+    }
+    i = 0
+    while i < DV {
+        want[i] = 0.0
+        i = i + 1
+    }
+    r = 0
+    while r < M * M {
+        let wgt = kineta_exp(mx[r] - m_max) / z
+        var d: i64 = 0
+        while d < DV {
+            want[d] = want[d] + wgt * V[r * DV + d]
+            d = d + 1
+        }
+        r = r + 1
+    }
+    i = 0
+    while i < DV {
+        @assert(kineta_abs(want[i] - out[i]) < 1e-12)
+        i = i + 1
+    }
+    @free(q as *u8) @free(K1 as *u8) @free(K2 as *u8) @free(V as *u8)
+    @free(out as *u8) @free(want as *u8) @free(mx as *u8)
+}
+
+#[test]
+fn pkvem_rejects_impossible_shapes() {
+    let q = @malloc(8 * 4) as *f64
+    let K1 = @malloc(8 * 4 * 2) as *f64
+    let K2 = @malloc(8 * 4 * 2) as *f64
+    let V = @malloc(8 * 16 * 2) as *f64
+    let out = @malloc(8 * 2) as *f64
+    var sh = PkvemShape { dq: 4, dv: 2, M: 4, k1: 5, k2: 2, k: 3 }
+    @assert_eq(pkvem_soft_lookup(q, K1, K2, V, &sh, out), -1) // k1 > M
+    sh = PkvemShape { dq: 4, dv: 2, M: 4, k1: 2, k2: 2, k: 5 }
+    @assert_eq(pkvem_soft_lookup(q, K1, K2, V, &sh, out), -1) // k > k1*k2
+    @free(q as *u8) @free(K1 as *u8) @free(K2 as *u8) @free(V as *u8) @free(out as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// ABI primitive 15 (PDF Ch. 9/13, agent note): Q4_K expert FFN dot product on
+// the real u8 x i8 VNNI builtin with per-group S_W compensation. Experts are
+// block-quantized (g values share one f64 scale); only the routed experts are
+// touched, which is the decode-time DRAM saving the monograph describes.
+// ---------------------------------------------------------------------------
+
+struct MoeQ4 {
+    wq: *i8 // n_experts * n signed 4-bit values stored in i8 slots
+    scales: *f64 // n_experts * (n/g)
+    n_experts: i64
+    n: i64
+    g: i64
+}
+
+fn moe_q4_expert_dot(x: *i8, m: *MoeQ4, e: i64) -> f64 {
+    let n = m.n
+    let g = m.g
+    let xu = @malloc(8 * n) as *u8
+    defer @free(xu as *u8)
+    var i: i64 = 0
+    while i < n {
+        xu[i] = (x[i] as u8) ^ 0x80 // x + 128, bit-level
+        i = i + 1
+    }
+    var total: f64 = 0.0
+    var grp: i64 = 0
+    while grp < n / g {
+        let woff = e * n + grp * g
+        // Raw-pointer element access is byte-based (u8/i8 elements are one
+        // byte), so the group offset is grp*g bytes, not slots.
+        let acc = @vnni_dot_u8_i8(@ptr_add(xu, grp * g), @ptr_add(m.wq, woff), g) as i64
+        var wsum: i64 = 0
+        var j: i64 = 0
+        while j < g {
+            wsum = wsum + vnni_i8_signed(m.wq[woff + j])
+            j = j + 1
+        }
+        total = total + m.scales[e * (n / g) + grp] * ((acc - 128 * wsum) as f64)
+        grp = grp + 1
+    }
+    return total
+}
+
+// Weighted sum of the k routed experts (the PDF's grouped FFN epilogue).
+fn moe_ffn_q4(x: *i8, m: *MoeQ4, idx: *i64, gates: *f64, k: i64, out: *f64) {
+    var acc: f64 = 0.0
+    var s: i64 = 0
+    while s < k {
+        acc = acc + gates[s] * moe_q4_expert_dot(x, m, idx[s])
+        s = s + 1
+    }
+    out[0] = acc
+}
+
+// Decode-time bytes read for k of E experts (4-bit weights + f64 group
+// scales). The ratio E/k is what the routing saves; the monograph's 11x
+// figure additionally counts the dense FFN's unselected work.
+fn moe_q4_read_bytes(n: i64, g: i64, k: i64) -> i64 {
+    return k * (n / 2 + 8 * (n / g))
+}
+
+#[test]
+fn moe_q4_expert_dot_matches_dequantized_reference() {
+    const N: i64 = 64
+    const G: i64 = 16
+    const E: i64 = 4
+    let x = @malloc(8 * N) as *i8
+    let wq = @malloc(8 * E * N) as *i8
+    let scales = @malloc(8 * E * (N / G)) as *f64
+    let idx = @malloc(8 * 2) as *i64
+    let gates = @malloc(8 * 2) as *f64
+    let out = @malloc(8) as *f64
+    var rng: i64 = 606
+    var i: i64 = 0
+    while i < N {
+        x[i] = (kineta_rng_below(&rng, 255) - 127) as i8
+        i = i + 1
+    }
+    i = 0
+    while i < E * N {
+        wq[i] = (kineta_rng_below(&rng, 15) - 7) as i8 // signed 4-bit range
+        i = i + 1
+    }
+    i = 0
+    while i < E * (N / G) {
+        scales[i] = 0.01 + kineta_rng_unit(&rng) * 0.05
+        i = i + 1
+    }
+    idx[0] = 3
+    idx[1] = 1
+    gates[0] = 0.6
+    gates[1] = 0.4
+    var q4 = MoeQ4 { wq: wq, scales: scales, n_experts: E, n: N, g: G }
+    moe_ffn_q4(x, &q4, idx, gates, 2, out)
+    // Reference: exact dequantized weighted sum.
+    var want: f64 = 0.0
+    var s: i64 = 0
+    while s < 2 {
+        let e = idx[s]
+        var dot: f64 = 0.0
+        var j: i64 = 0
+        while j < N {
+            dot = dot + (vnni_i8_signed(x[j]) as f64) * (vnni_i8_signed(wq[e * N + j]) as f64) * scales[e * (N / G) + j / G]
+            j = j + 1
+        }
+        want = want + gates[s] * dot
+        s = s + 1
+    }
+    @assert(kineta_abs(want - out[0]) < 1e-9 * (kineta_abs(want) + 1.0))
+    // Only k of E experts are read: E/k = 2 here (32/5 = 6.4x for a-lite).
+    let read_k = moe_q4_read_bytes(N, G, 2)
+    let read_all = moe_q4_read_bytes(N, G, E)
+    @assert_eq(read_all, 2 * read_k)
+    @free(x as *u8) @free(wq as *u8) @free(scales as *u8)
+    @free(idx as *u8) @free(gates as *u8) @free(out as *u8)
+}

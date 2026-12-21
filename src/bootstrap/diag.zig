@@ -121,7 +121,7 @@ pub const Code = enum(u16) {
     internal = 9000,
 
     pub fn number(self: Code) u16 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -383,8 +383,12 @@ pub const DiagList = struct {
     /// when it is non-empty.
     fn emitJson(self: *const DiagList, filenames: []const []const u8, sources: []const []const u8) void {
         _ = sources;
-        var out = std.io.getStdErr();
-        const w = out.writer();
+        var err_buf: [1024]u8 = undefined;
+        var out = std.Io.File.stderr().writerStreaming(util.io(), &err_buf);
+        // Streaming writers buffer: every path out of this function must
+        // flush or the JSON envelope never reaches stderr.
+        defer out.interface.flush() catch {};
+        const w = &out.interface;
         w.print("{{\"schema\":\"lir.diagnostics.v1\",\"status\":\"{s}\",\"errors\":{d},\"warnings\":{d},\"truncated\":{s},\"diagnostics\":[", .{
             if (self.error_count > 0) "error" else if (self.warning_count > 0) "warning" else "ok",
             self.error_count,

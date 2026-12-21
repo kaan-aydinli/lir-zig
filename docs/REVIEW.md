@@ -27,7 +27,7 @@ backend parity. Features in the roadmap still require end-to-end evidence.
 
 ## Run the checks
 
-Use Zig 0.13.0 and Python 3:
+Use Zig 0.17.1 and Python 3:
 
 ```sh
 zig build

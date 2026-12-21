@@ -1,0 +1,49 @@
+// Warmup-Stable-Decay learning-rate schedule (PDF Ch. 16.1).
+//
+//   [0, warmup)           lr_max * t / warmup              (linear warmup)
+//   [warmup, decay_start) lr_max                           (stable plateau)
+//   [decay_start, total]  lr_min + (lr_max - lr_min)/2 *
+//                         (1 + cos(pi * (t - decay_start) /
+//                                 (total - decay_start)))     (cosine decay)
+//
+// Checkpoints taken on the plateau can resume with no AdamW shock; the
+// final cooldown applies the cosine branch only.
+
+fn wsd_lr(step: i64, total: i64, warmup: i64, decay_start: i64, lr_max: f64, lr_min: f64) -> f64 {
+    if (step <= 0) { return 0.0 }
+    if (warmup > 0 and step < warmup) {
+        return lr_max * (step as f64) / (warmup as f64)
+    }
+    if (step < decay_start or decay_start >= total) { return lr_max }
+    if (step >= total) { return lr_min }
+    let span = (total - decay_start) as f64
+    let progress = ((step - decay_start) as f64) / span
+    // cos(pi * p) = 1 - 2 sin^2(pi p / 2); use the half-angle sine series
+    // already used elsewhere in the repo to stay within plain arithmetic.
+    let theta = progress * 3.141592653589793238462643383279502884
+    let half = theta * 0.5
+    let s = kineta_sin(half)
+    let cos_theta = 1.0 - 2.0 * s * s
+    return lr_min + (lr_max - lr_min) * 0.5 * (1.0 + cos_theta)
+}
+
+// sin via range reduction to [-pi/2, pi/2] and a Taylor series; accurate
+// enough for a scheduling curve (the repo's noema_v3_cos_unit is the same
+// technique for cosine).
+fn kineta_sin(x: f64) -> f64 {
+    const PI: f64 = 3.141592653589793238462643383279502884
+    var y = x
+    while y > PI { y = y - 2.0 * PI }
+    while y < 0.0 - PI { y = y + 2.0 * PI }
+    var term = y
+    var sum = y
+    var k: i64 = 1
+    let y2 = y * y
+    while k <= 12 {
+        let denom = ((2 * k) * (2 * k + 1)) as f64
+        term = (0.0 - term) * y2 / denom
+        sum = sum + term
+        k = k + 1
+    }
+    return sum
+}

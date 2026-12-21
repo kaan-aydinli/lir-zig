@@ -57,6 +57,11 @@ pub const SemaType = union(enum) {
             .u64, .usize => .{ .int = .{ .bits = 64, .unsigned = true } },
             .f32 => .{ .float = 32 },
             .f64 => .{ .float = 64 },
+            // Storage formats share the .float variant; the payload is a
+            // precision code: bf16 = 8 significant bits (7 stored + 1).
+            .bf16 => .{ .float = 8 },
+            .f16 => .{ .float = 16 },
+            .fp8 => .{ .float = 4 },
             .bool => .bool,
             .string => .string,
             .void => .void,
@@ -100,7 +105,7 @@ pub const SemaType = union(enum) {
     pub fn toTypeTag(self: SemaType) parser_mod.TypeTag {
         return switch (self) {
             .int => |iv| if (iv.unsigned) (if (iv.bits == 8) .u8 else if (iv.bits == 16) .u16 else if (iv.bits == 32) .u32 else .u64) else (if (iv.bits == 8) .i8 else if (iv.bits == 16) .i16 else if (iv.bits == 32) .i32 else .i64),
-            .float => |fb| if (fb == 32) .f32 else .f64,
+            .float => |fb| if (fb == 32) .f32 else if (fb == 8) .bf16 else if (fb == 16) .f16 else if (fb == 4) .fp8 else .f64,
             .bool => .bool,
             .string => .string,
             .ptr, .ptr_struct, .ptr_float, .ptr_byte, .null_t => .ptr,
@@ -250,8 +255,8 @@ const FnSig = struct {
     line: u32,
     param_count: u32,
     param_types: [MAX_PARAMS]SemaType,
-    param_is_mut: [MAX_PARAMS]bool = .{false} ** MAX_PARAMS,
-    param_nodes: [MAX_PARAMS]u32 = .{0} ** MAX_PARAMS,
+    param_is_mut: [MAX_PARAMS]bool = @splat(false),
+    param_nodes: [MAX_PARAMS]u32 = @splat(0),
     self_is_mut: bool = false,
     self_is_ref: bool = false,
     ret_type: SemaType,
@@ -395,6 +400,10 @@ pub const builtins = [_]BuiltinSpec{
     .{ .name = "@argc", .min_args = 0, .max_args = 0, .ret = SemaType.i64_t },
     .{ .name = "@argv", .min_args = 1, .max_args = 1, .ret = .string },
     .{ .name = "@time_ns", .min_args = 0, .max_args = 0, .ret = .{ .int = .{ .bits = 64, .unsigned = true } } },
+    .{ .name = "@work_item_id", .min_args = 0, .max_args = 0, .ret = SemaType.i64_t },
+    .{ .name = "@local_id", .min_args = 0, .max_args = 0, .ret = SemaType.i64_t },
+    .{ .name = "@group_id", .min_args = 0, .max_args = 0, .ret = SemaType.i64_t },
+    .{ .name = "@barrier", .min_args = 0, .max_args = 0, .ret = .void },
     .{ .name = "printFloat", .min_args = 1, .max_args = 1, .ret = .void },
     .{ .name = "printlnFloat", .min_args = 1, .max_args = 1, .ret = .void },
     .{ .name = "@float_to_string", .min_args = 1, .max_args = 1, .ret = .string },
@@ -404,6 +413,11 @@ pub const builtins = [_]BuiltinSpec{
     .{ .name = "@fmax", .min_args = 2, .max_args = 2, .ret = SemaType.f64_t },
     .{ .name = "@vec_axpy", .min_args = 4, .max_args = 4, .ret = SemaType.i64_t },
     .{ .name = "@vec_dot", .min_args = 3, .max_args = 3, .ret = SemaType.f64_t },
+    .{ .name = "@mulAdd", .min_args = 3, .max_args = 3, .ret = .unknown },
+    .{ .name = "@floatFromInt", .min_args = 1, .max_args = 1, .ret = SemaType.f64_t },
+    .{ .name = "@intFromFloat", .min_args = 1, .max_args = 1, .ret = SemaType.i64_t },
+    .{ .name = "@intCast", .min_args = 1, .max_args = 1, .ret = SemaType.i64_t },
+    .{ .name = "@bitCast", .min_args = 1, .max_args = 1, .ret = .unknown },
     .{ .name = "@fabs", .min_args = 1, .max_args = 1, .ret = SemaType.f64_t },
     .{ .name = "@floor", .min_args = 1, .max_args = 1, .ret = SemaType.f64_t },
     .{ .name = "@ceil", .min_args = 1, .max_args = 1, .ret = SemaType.f64_t },
@@ -448,6 +462,12 @@ pub const builtins = [_]BuiltinSpec{
     .{ .name = "@register_region", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@unregister_region", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
     .{ .name = "@gemm_f64", .min_args = 7, .max_args = 7, .ret = SemaType.i64_t },
+    .{ .name = "@vnni_dot_u8_i8", .min_args = 3, .max_args = 3, .ret = .{ .int = .{ .bits = 32, .unsigned = false } } },
+    .{ .name = "@wgmma_m64n32k16_f32_f16", .min_args = 4, .max_args = 4, .ret = SemaType.i64_t },
+    .{ .name = "@cluster_sync", .min_args = 0, .max_args = 0, .ret = SemaType.i64_t },
+    .{ .name = "@dsmem_map", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
+    .{ .name = "@dsmem_store_f32", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
+    .{ .name = "@dsmem_load_f32", .min_args = 1, .max_args = 1, .ret = SemaType.f64_t },
     .{ .name = "@ce_head_f64", .min_args = 7, .max_args = 7, .ret = SemaType.f64_t },
     .{ .name = "@swiglu_fwd_f64", .min_args = 4, .max_args = 4, .ret = SemaType.i64_t },
     .{ .name = "@swiglu_bwd_f64", .min_args = 6, .max_args = 6, .ret = SemaType.i64_t },
@@ -488,10 +508,10 @@ pub const ClosureInfo = struct {
     capture_count: u8 = 0,
     cap_names: [16][]const u8 = undefined,
     cap_types: [16]SemaType = undefined,
-    cap_var_indices: [16]u32 = .{0} ** 16,
+    cap_var_indices: [16]u32 = @splat(0),
     captures_local_ref: bool = false,
     param_count: u8 = 0,
-    param_types: [MAX_PARAMS]SemaType = .{SemaType.i64_t} ** MAX_PARAMS,
+    param_types: [MAX_PARAMS]SemaType = @splat(SemaType.i64_t),
     ret_type: SemaType = SemaType.i64_t,
 };
 
@@ -512,6 +532,7 @@ pub const SemaInfo = struct {
     call_arg_targets: [MAX_AST_NODES]u8,
     is_method_auto_ref: [MAX_AST_NODES]bool,
     is_unsigned_op: [MAX_AST_NODES]bool,
+    is_vec_op: [MAX_AST_NODES]bool,
     enum_def_idx: [MAX_AST_NODES]u16,
     enum_variant_idx: [MAX_AST_NODES]u16,
     closure_ids: [MAX_AST_NODES]u16,
@@ -527,6 +548,7 @@ pub const SemaInfo = struct {
         @memset(&self.struct_indices, 0);
         @memset(&self.is_string_op, false);
         @memset(&self.is_float_op, false);
+        @memset(&self.is_vec_op, false);
         @memset(&self.is_tail_expr, false);
         @memset(&self.is_len_prop, false);
         @memset(&self.is_ptr_prop, false);
@@ -547,10 +569,18 @@ pub const SemaInfo = struct {
     }
 };
 
+const ModuleEntry = struct {
+    node_idx: u32,
+    source_id: u32,
+};
+
 pub const Sema = struct {
     ast: *const AST,
     diag: *DiagList,
     info: *SemaInfo,
+
+    modules: [64]ModuleEntry = undefined,
+    module_count: u32 = 0,
 
     fns: [512]FnSig = undefined,
     fn_count: u32 = 0,
@@ -567,6 +597,13 @@ pub const Sema = struct {
     cur_closure_id: u16 = 0,
     in_spawn: bool = false,
     spawn_mutex_depth: u32 = 0,
+    // Structured lock discipline (deadlock prevention): at most one mutex may
+    // be held at a time (so no lock-order inversion is possible), and a held
+    // mutex may not be carried across a spawn/join, a blocking channel op, a
+    // return/break/continue or a loop iteration. held_mutex is the AST index
+    // of the locked mutex expression, 0 when none is held.
+    held_mutex: u32 = 0,
+    held_by_defer: bool = false,
     cur_fn_stack_bytes: u64 = 0,
     skip_res_check_node: u32 = 0,
     expr_depth: u32 = 0,
@@ -615,7 +652,7 @@ pub const Sema = struct {
                 32 => "i32",
                 else => "i64",
             },
-            .float => |bits| if (bits == 32) "f32" else "f64",
+            .float => |bits| if (bits == 32) "f32" else if (bits == 8) "bf16" else if (bits == 16) "f16" else if (bits == 4) "fp8" else "f64",
             .bool => "bool",
             .string => "string",
             .ptr => "*T",
@@ -956,7 +993,7 @@ pub const Sema = struct {
 
         const common_names = [_][]const u8{
             "print", "println", "print_int", "assert", "panic", "len",
-            "alloc", "free", "abs", "min", "max",
+            "alloc", "free",    "abs",       "min",    "max",
         };
         for (common_names) |b| {
             if (cand_count < cands.len) {
@@ -1116,7 +1153,7 @@ pub const Sema = struct {
     fn toTypeSpec(ty: SemaType) struct { tag: TypeTag, extra: u32, elem: TypeTag } {
         return switch (ty) {
             .int => .{ .tag = ty.toTypeTag(), .extra = 0, .elem = .none },
-            .float => |fb| .{ .tag = if (fb == 32) .f32 else .f64, .extra = 0, .elem = .none },
+            .float => |fb| .{ .tag = if (fb == 32) .f32 else if (fb == 8) .bf16 else if (fb == 16) .f16 else if (fb == 4) .fp8 else .f64, .extra = 0, .elem = .none },
             .bool => .{ .tag = .bool, .extra = 0, .elem = .none },
             .string => .{ .tag = .string, .extra = 0, .elem = .none },
             .void => .{ .tag = .void, .extra = 0, .elem = .none },
@@ -1181,10 +1218,10 @@ pub const Sema = struct {
         }
         if (expected == .fn_t and actual == .fn_t and expected.fn_t != actual.fn_t) {
             var epc: u8 = 0;
-            var eparams: [MAX_PARAMS]SemaType = .{SemaType.i64_t} ** MAX_PARAMS;
+            var eparams: [MAX_PARAMS]SemaType = @splat(SemaType.i64_t);
             var eret: SemaType = .unknown;
             var apc: u8 = 0;
-            var aparams: [MAX_PARAMS]SemaType = .{SemaType.i64_t} ** MAX_PARAMS;
+            var aparams: [MAX_PARAMS]SemaType = @splat(SemaType.i64_t);
             var aret: SemaType = .unknown;
             if (self.fnSigFromType(expected.fn_t, &epc, &eparams, &eret) and
                 self.fnSigFromType(actual.fn_t, &apc, &aparams, &aret))
@@ -1275,7 +1312,7 @@ pub const Sema = struct {
             },
             .unary_expr => blk: {
                 const sub = self.evalConstFloat(n.child0) orelse return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 break :blk switch (op) {
                     .plus => sub,
                     .minus => -sub,
@@ -1289,7 +1326,7 @@ pub const Sema = struct {
                     if (self.evalConstExpr(n.child1)) |iv| @as(f64, @floatFromInt(iv)) else return null;
                 // Only treat binary_expr as float if at least one operand was float
                 if (self.evalConstFloat(n.child0) == null and self.evalConstFloat(n.child1) == null) return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 break :blk switch (op) {
                     .plus => lhs + rhs,
                     .minus => lhs - rhs,
@@ -1322,7 +1359,7 @@ pub const Sema = struct {
             },
             .unary_expr => blk: {
                 const sub = self.evalConstExpr(n.child0) orelse return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 break :blk switch (op) {
                     .plus => sub,
                     .minus => std.math.negate(sub) catch null,
@@ -1334,7 +1371,7 @@ pub const Sema = struct {
             .binary_expr => blk: {
                 const lhs = self.evalConstExpr(n.child0) orelse return null;
                 const rhs = self.evalConstExpr(n.child1) orelse return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 break :blk switch (op) {
                     .plus => std.math.add(i64, lhs, rhs) catch null,
                     .minus => std.math.sub(i64, lhs, rhs) catch null,
@@ -1412,7 +1449,7 @@ pub const Sema = struct {
             },
             .unary_expr => blk: {
                 const sub = self.evalContractExpr(n.child0, param_nodes, param_count, arg_vals) orelse return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 break :blk switch (op) {
                     .plus => sub,
                     .minus => std.math.negate(sub) catch null,
@@ -1424,7 +1461,7 @@ pub const Sema = struct {
             .binary_expr => blk: {
                 const lhs = self.evalContractExpr(n.child0, param_nodes, param_count, arg_vals) orelse return null;
                 const rhs = self.evalContractExpr(n.child1, param_nodes, param_count, arg_vals) orelse return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 break :blk switch (op) {
                     .plus => std.math.add(i64, lhs, rhs) catch null,
                     .minus => std.math.sub(i64, lhs, rhs) catch null,
@@ -1448,6 +1485,7 @@ pub const Sema = struct {
     }
 
     pub fn analyze(self: *Sema) SemaError!void {
+        self.collectModules();
         self.collectStructs();
         self.collectEnums();
         self.collectTypeAliases();
@@ -1463,6 +1501,70 @@ pub const Sema = struct {
         }
 
         if (self.first_error) |err| return err;
+    }
+
+    // `module a::b;` names the namespace of a source file. A file may
+    // declare at most one module and module paths are unique.
+    fn collectModules(self: *Sema) void {
+        var i: u32 = 1;
+        while (i < self.ast.count) : (i += 1) {
+            const n = self.ast.nodes[i];
+            if (n.kind != .module_decl) continue;
+            const path = self.srcText(n.text_start, n.text_len, n.source_id);
+            var j: u32 = 0;
+            var duplicate = false;
+            while (j < self.module_count) : (j += 1) {
+                const prev = self.ast.nodes[self.modules[j].node_idx];
+                const ppath = self.srcText(prev.text_start, prev.text_len, prev.source_id);
+                if (std.mem.eql(u8, ppath, path)) duplicate = true;
+            }
+            if (duplicate) {
+                self.failAt(error.DuplicateDeclaration, n.source_id, n.line, n.col, n.text_len, "duplicate module '{s}'", .{path});
+            } else if (self.module_count < self.modules.len) {
+                self.modules[self.module_count] = .{ .node_idx = i, .source_id = n.source_id };
+                self.module_count += 1;
+            }
+        }
+    }
+
+    // Flattens `a::b::c` into the segment node indices [a, b, c].
+    fn flattenPathNodes(self: *const Sema, node_idx: u32, segs: *[8]u32, count: *u32) void {
+        if (count.* >= 8 or node_idx == 0) return;
+        const n = self.ast.nodes[node_idx];
+        if (n.kind == .scoped_access) {
+            // scoped_access stores its member name on the node itself
+            // (text_start/text_len), not in a child.
+            self.flattenPathNodes(n.child0, segs, count);
+            segs[count.*] = node_idx;
+            count.* += 1;
+        } else {
+            segs[count.*] = node_idx;
+            count.* += 1;
+        }
+    }
+
+    fn findModuleByPath(self: *const Sema, base_idx: u32) ?u32 {
+        var segs: [8]u32 = @splat(0);
+        var count: u32 = 0;
+        self.flattenPathNodes(base_idx, &segs, &count);
+        if (count == 0) return null;
+        var mi: u32 = 0;
+        while (mi < self.module_count) : (mi += 1) {
+            const n = self.ast.nodes[self.modules[mi].node_idx];
+            const path = self.srcText(n.text_start, n.text_len, n.source_id);
+            var it = std.mem.splitSequence(u8, path, "::");
+            var k: u32 = 0;
+            var ok = true;
+            while (it.next()) |seg| {
+                if (k >= count or !std.mem.eql(u8, seg, self.text(segs[k]))) {
+                    ok = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (ok and k == count) return mi;
+        }
+        return null;
     }
 
     fn collectTypeAliases(self: *Sema) void {
@@ -1583,8 +1685,8 @@ pub const Sema = struct {
         // Fixed-point evaluation across imported modules so order-independent
         // global constants (e.g. const B = A + 1 before const A = 10) resolve,
         // while cycles/non-const initializers are caught cleanly.
-        var inside_block: [MAX_AST_NODES]bool = .{false} ** MAX_AST_NODES;
-        var resolved: [MAX_AST_NODES]bool = .{false} ** MAX_AST_NODES;
+        var inside_block: [MAX_AST_NODES]bool = @splat(false);
+        var resolved: [MAX_AST_NODES]bool = @splat(false);
         var i: u32 = 1;
         while (i < self.ast.count) : (i += 1) {
             if (self.ast.nodes[i].kind == .block) {
@@ -1681,7 +1783,7 @@ pub const Sema = struct {
                 .node_idx = i,
                 .line = n.line,
                 .param_count = 0,
-                .param_types = .{SemaType.i64_t} ** MAX_PARAMS,
+                .param_types = @splat(SemaType.i64_t),
                 .ret_type = if (n.type_tag == .none) .unknown else SemaType.fromTypeTag(n.type_tag, n.child1, n.elem_type),
                 .has_explicit_ret = (n.type_tag != .none),
             };
@@ -1721,7 +1823,6 @@ pub const Sema = struct {
                 if (sig.param_count == 0 and owner > 0 and std.mem.eql(u8, self.text(p), "self")) {
                     if ((pn.flags & 1) != 0) sig.self_is_mut = true;
                     if ((pn.flags & 2) != 0) sig.self_is_ref = true;
-
                 }
                 sig.param_count += 1;
             }
@@ -1994,7 +2095,7 @@ pub const Sema = struct {
                     }
                 }
             },
-            .cast_expr, .try_expr, .comptime_expr => self.markExprEscaped(n.child0),
+            .cast_expr, .try_expr, .comptime_expr, .simd_expr => self.markExprEscaped(n.child0),
             .call_expr => {
                 if (n.child0 != 0 and self.ast.nodes[n.child0].kind == .identifier and
                     std.mem.eql(u8, self.text(n.child0), "@ptr_add") and n.child2 != 0)
@@ -2043,7 +2144,7 @@ pub const Sema = struct {
         const n = self.ast.nodes[idx];
         return switch (n.kind) {
             .identifier => std.mem.eql(u8, self.text(idx), target),
-            .unary_expr, .cast_expr, .deref, .addr_of, .try_expr, .comptime_expr => self.exprUsesVar(n.child0, target),
+            .unary_expr, .cast_expr, .deref, .addr_of, .try_expr, .comptime_expr, .simd_expr => self.exprUsesVar(n.child0, target),
             .binary_expr, .index_expr, .coalesce_expr => self.exprUsesVar(n.child0, target) or self.exprUsesVar(n.child1, target),
             .ternary_expr => self.exprUsesVar(n.child0, target) or self.exprUsesVar(n.child1, target) or self.exprUsesVar(n.child2, target),
             .field_access => self.exprUsesVar(n.child0, target),
@@ -2176,6 +2277,32 @@ pub const Sema = struct {
         }
     }
 
+    // Report a blocking or concurrent operation that happens while a mutex is
+    // held. It is always a potential deadlock: another thread that needs the
+    // same mutex can never make progress while this one waits.
+    // Whether two mutex argument nodes denote the same mutex: the same node,
+    // the same resolved variable, or (as a conservative fallback) the same
+    // identifier text.
+    fn sameMutex(self: *Sema, a: u32, b: u32) bool {
+        if (a == b) return true;
+        if (a == 0 or b == 0) return false;
+        const an = self.ast.nodes[a];
+        const bn = self.ast.nodes[b];
+        if (an.kind == .identifier and bn.kind == .identifier) {
+            const ai = self.lookupVarIdx(self.text(a));
+            const bi = self.lookupVarIdx(self.text(b));
+            if (ai != null and bi != null) return ai.? == bi.?;
+            return std.mem.eql(u8, self.text(a), self.text(b));
+        }
+        return false;
+    }
+
+    fn rejectWhileLocked(self: *Sema, node_idx: u32, what: []const u8) void {
+        if (self.held_mutex == 0) return;
+        const n = self.ast.nodes[node_idx];
+        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, @max(n.text_len, 1), "deadlock risk: {s} while holding a mutex; release it with @mutex_unlock first", .{what});
+    }
+
     fn checkWhileSpinSafety(self: *Sema, while_idx: u32) void {
         const n = self.ast.nodes[while_idx];
         if (self.evalConstExpr(n.child0)) |cv| {
@@ -2224,6 +2351,8 @@ pub const Sema = struct {
         self.cur_closure_id = 0;
         self.cur_fn_stack_bytes = 0;
         self.skip_res_check_node = 0;
+        self.held_mutex = 0;
+        self.held_by_defer = false;
 
         self.pushScope();
         var p = fn_node.child0;
@@ -2269,6 +2398,9 @@ pub const Sema = struct {
                     );
                 }
             }
+        }
+        if (self.held_mutex != 0 and !self.held_by_defer) {
+            self.failAt(error.TypeMismatch, fn_node.source_id, fn_node.line, fn_node.col, @max(fn_node.text_len, 1), "deadlock risk: function '{s}' may return while holding a mutex; call @mutex_unlock on every path", .{sig.name});
         }
         self.popScope();
     }
@@ -2452,7 +2584,25 @@ pub const Sema = struct {
                 }
                 var ty: SemaType = SemaType.i64_t;
                 if (n.child0 != 0) {
-                    ty = self.analyzeExpr(n.child0);
+                    const init0 = self.ast.nodes[n.child0];
+                    const is_splat = n.type_tag == .fixed_array and init0.kind == .call_expr and
+                        std.mem.eql(u8, self.text(init0.child0), "@splat");
+                    if (is_splat) {
+                        // @splat(v) takes length and element type from the
+                        // annotation; validate v against the element type.
+                        ty = SemaType.fromTypeTag(n.type_tag, n.extra, n.elem_type);
+                        self.info.node_types[n.child0] = ty;
+                        if (init0.child2 != 0) {
+                            const vnode = self.ast.nodes[init0.child2].child0;
+                            const vty = self.analyzeExpr(vnode);
+                            const elem_ty = SemaType.fromTypeTag(n.elem_type, 0, .none);
+                            if (!self.isExprCompatible(elem_ty, vty, vnode)) {
+                                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, @max(n.text_len, 1), "@splat value type does not match the vector element type", .{});
+                            }
+                        }
+                    } else {
+                        ty = self.analyzeExpr(n.child0);
+                    }
                 }
                 if (n.type_tag != .none) {
                     const ann = SemaType.fromTypeTag(n.type_tag, n.extra, n.elem_type);
@@ -2612,7 +2762,12 @@ pub const Sema = struct {
             },
             .defer_stmt => {
                 self.defer_depth += 1;
+                const saved_held = self.held_mutex;
                 self.analyzeStmt(n.child0);
+                if (saved_held != 0 and self.held_mutex == 0) self.held_by_defer = true;
+                // The deferred body runs at scope exit, not here: the lock is
+                // still held for every later statement.
+                self.held_mutex = saved_held;
                 self.defer_depth -= 1;
             },
             .assign_stmt => {
@@ -2638,7 +2793,7 @@ pub const Sema = struct {
                                 }
                             }
                         }
-                        if (n.op == @intFromEnum(TokenKind.slash_eq) or n.op == @intFromEnum(TokenKind.percent_eq)) {
+                        if (n.op == @backingInt(TokenKind.slash_eq) or n.op == @backingInt(TokenKind.percent_eq)) {
                             if (self.evalConstExpr(n.child0)) |rhs_val| {
                                 if (rhs_val == 0) {
                                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "compound division or modulo by constant zero", .{});
@@ -2649,7 +2804,7 @@ pub const Sema = struct {
                                 }
                             }
                         }
-                        if (n.op == @intFromEnum(TokenKind.lshift_eq) or n.op == @intFromEnum(TokenKind.rshift_eq)) {
+                        if (n.op == @backingInt(TokenKind.lshift_eq) or n.op == @backingInt(TokenKind.rshift_eq)) {
                             if (self.evalConstExpr(n.child0)) |sv| {
                                 if (sv < 0 or sv >= 64) {
                                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "compile-time invalid shift amount {d} in compound shift (must be 0..63)", .{sv});
@@ -2666,8 +2821,8 @@ pub const Sema = struct {
                             self.failAt(error.InvalidAssignmentTarget, n.source_id, n.line, n.col, n.text_len, "cannot assign to '{s}' while it is borrowed", .{vname});
                         } else if (self.in_spawn and vi < self.closure_var_base) {
                             self.failAt(error.InvalidAssignmentTarget, n.source_id, n.line, n.col, n.text_len, "cannot mutate captured outer variable '{s}' inside spawn", .{vname});
-                        } else if (n.op != @intFromEnum(TokenKind.assign)) {
-                            if (n.op == @intFromEnum(TokenKind.star_star_eq)) {
+                        } else if (n.op != @backingInt(TokenKind.assign)) {
+                            if (n.op == @backingInt(TokenKind.star_star_eq)) {
                                 if (!ve.ty.eql(SemaType.i64_t) or !rhs_ty.eql(SemaType.i64_t)) {
                                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "integer power assignment requires an i64 target and exponent", .{});
                                 }
@@ -2709,7 +2864,7 @@ pub const Sema = struct {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "dangling reference: cannot assign pointer/reference to inner local '{s}' into outer variable '{s}'", .{ self.vars[orig - 1].name, vname });
                             }
                             self.vars[vi].local_ref_origin = orig;
-                            if (n.op == @intFromEnum(TokenKind.assign)) {
+                            if (n.op == @backingInt(TokenKind.assign)) {
                                 if (self.evalConstExpr(n.child0)) |cval| {
                                     self.vars[vi].const_val = cval;
                                     self.vars[vi].has_const_val = true;
@@ -2837,7 +2992,7 @@ pub const Sema = struct {
                             }
                         }
                     }
-                    if (n.op == @intFromEnum(TokenKind.slash_eq) or n.op == @intFromEnum(TokenKind.percent_eq)) {
+                    if (n.op == @backingInt(TokenKind.slash_eq) or n.op == @backingInt(TokenKind.percent_eq)) {
                         if (self.evalConstExpr(n.child1)) |rhs_val| {
                             if (rhs_val == 0) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "compound division or modulo by constant zero", .{});
@@ -2850,7 +3005,7 @@ pub const Sema = struct {
                             }
                         }
                     }
-                    if (n.op == @intFromEnum(TokenKind.lshift_eq) or n.op == @intFromEnum(TokenKind.rshift_eq)) {
+                    if (n.op == @backingInt(TokenKind.lshift_eq) or n.op == @backingInt(TokenKind.rshift_eq)) {
                         if (self.evalConstExpr(n.child1)) |sv| {
                             if (sv < 0 or sv >= 64) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "compile-time invalid shift amount {d} in compound shift (must be 0..63)", .{sv});
@@ -2863,7 +3018,7 @@ pub const Sema = struct {
                         break :blk_idx (base_ty == .array or base_ty == .map_t);
                     });
                     if (!is_untyped_container_idx and lhs_ty != .unknown and rhs_ty != .unknown) {
-                        if (n.op != @intFromEnum(TokenKind.assign)) {
+                        if (n.op != @backingInt(TokenKind.assign)) {
                             if (!lhs_ty.isScalar() or !rhs_ty.isScalar()) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "compound assignment requires scalar operands", .{});
                             }
@@ -2878,6 +3033,9 @@ pub const Sema = struct {
             .return_stmt => {
                 if (self.defer_depth > 0) {
                     self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, 6, "'return' is not allowed inside defer", .{});
+                }
+                if (self.held_mutex != 0 and !self.held_by_defer) {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 6, "deadlock risk: returning while holding a mutex leaks the lock; call @mutex_unlock first", .{});
                 }
                 if (n.child0 != 0) {
                     const rty = self.analyzeExpr(n.child0);
@@ -2926,8 +3084,14 @@ pub const Sema = struct {
                     pre_states[vi] = self.vars[vi].res_state;
                     pre_defers[vi] = self.vars[vi].has_deferred_free;
                 }
+                const lock_before = self.held_mutex;
+                const lock_defer_before = self.held_by_defer;
                 if (n.child1 != 0) self.analyzeStmt(n.child1);
                 const then_exits = (n.child1 != 0 and self.stmtDefinitelyExitsBlock(n.child1));
+                const lock_then = self.held_mutex;
+                const lock_defer_then = self.held_by_defer;
+                self.held_mutex = lock_before;
+                self.held_by_defer = lock_defer_before;
                 var then_states: [512]ResState = undefined;
                 var then_defers: [512]bool = undefined;
                 for (0..saved_vc) |vi| {
@@ -2938,9 +3102,14 @@ pub const Sema = struct {
                 }
                 if (n.child2 != 0) self.analyzeStmt(n.child2);
                 const else_exits = (n.child2 != 0 and self.stmtDefinitelyExitsBlock(n.child2));
+                if (!then_exits and !else_exits and lock_then != self.held_mutex) {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "deadlock risk: mutex lock state differs between if branches; every path must unlock what it locked", .{});
+                }
                 if (then_exits and !else_exits) {
                     // Keep else states as current
                 } else if (!then_exits and else_exits) {
+                    self.held_mutex = lock_then;
+                    self.held_by_defer = lock_defer_then;
                     for (0..saved_vc) |vi| {
                         self.vars[vi].res_state = then_states[vi];
                         self.vars[vi].has_deferred_free = then_defers[vi];
@@ -2963,8 +3132,15 @@ pub const Sema = struct {
                 var pre_states: [512]ResState = undefined;
                 for (0..pre_vc) |vi| pre_states[vi] = self.vars[vi].res_state;
                 self.loop_depth += 1;
+                const lock_pre = self.held_mutex;
+                const lock_defer_pre = self.held_by_defer;
                 if (n.child1 != 0) self.analyzeStmt(n.child1);
                 self.loop_depth -= 1;
+                if (self.held_mutex != lock_pre) {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 5, "deadlock risk: mutex lock state must not change inside a loop; iterations would double-lock or unlock twice", .{});
+                }
+                self.held_mutex = lock_pre;
+                self.held_by_defer = lock_defer_pre;
                 if (n.child1 != 0 and !self.stmtDefinitelyExitsBlock(n.child1)) {
                     for (0..pre_vc) |vi| {
                         const before = pre_states[vi];
@@ -3033,10 +3209,16 @@ pub const Sema = struct {
                 if (self.loop_depth == 0 or self.defer_depth > 0) {
                     self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, 5, "'break' used outside of a loop", .{});
                 }
+                if (self.held_mutex != 0 and !self.held_by_defer) {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 5, "deadlock risk: 'break' while holding a mutex leaks the lock", .{});
+                }
             },
             .continue_stmt => {
                 if (self.loop_depth == 0 or self.defer_depth > 0) {
                     self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, 8, "'continue' used outside of a loop", .{});
+                }
+                if (self.held_mutex != 0 and !self.held_by_defer) {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 8, "deadlock risk: 'continue' while holding a mutex leaks the lock", .{});
                 }
             },
             .unreachable_stmt => {
@@ -3184,7 +3366,7 @@ pub const Sema = struct {
             return if (irrefutable) .catch_all else .specific;
         }
         if (pn.kind == .binary_expr) {
-            const op: TokenKind = @enumFromInt(pn.op);
+            const op: TokenKind = @fromBackingInt(@intCast(pn.op));
             if (op == .dot_dot or op == .dot_dot_eq) {
                 const lo = self.analyzeExpr(pn.child0);
                 const hi = self.analyzeExpr(pn.child1);
@@ -3289,7 +3471,7 @@ pub const Sema = struct {
         const n = self.ast.nodes[idx];
         return switch (n.kind) {
             .int_literal => (n.flags & 3) == 0,
-            .unary_expr => (n.op == @intFromEnum(TokenKind.minus) or n.op == @intFromEnum(TokenKind.plus) or n.op == @intFromEnum(TokenKind.tilde)) and self.isUntypedIntExpr(n.child0),
+            .unary_expr => (n.op == @backingInt(TokenKind.minus) or n.op == @backingInt(TokenKind.plus) or n.op == @backingInt(TokenKind.tilde)) and self.isUntypedIntExpr(n.child0),
             .binary_expr => self.isUntypedIntExpr(n.child0) and self.isUntypedIntExpr(n.child1),
             else => false,
         };
@@ -3419,7 +3601,7 @@ pub const Sema = struct {
                 break :blk .unknown;
             },
             .unary_expr => blk: {
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 const sub = self.analyzeExpr(n.child0);
                 if (op == .bang) {
                     if (sub != .bool and sub != .unknown and sub != .never) {
@@ -3495,7 +3677,7 @@ pub const Sema = struct {
                 break :blk dst_ty;
             },
             .binary_expr => blk: {
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 const lhs = self.analyzeExpr(n.child0);
                 const rhs = self.analyzeExpr(n.child1);
                 if (op == .and_and or op == .pipe_pipe) {
@@ -3552,7 +3734,10 @@ pub const Sema = struct {
                     }
                     break :blk switch (op) {
                         .eq, .ne, .lt, .gt, .le, .ge => SemaType.bool,
-                        else => if (lhs == .float) lhs else rhs,
+                        // Storage formats (bf16, precision code < 32)
+                        // accumulate in f64; round back with `as bf16` at
+                        // the storage boundary.
+                        else => if ((lhs == .float and lhs.float < 32) or (rhs == .float and rhs.float < 32)) SemaType.f64_t else if (lhs == .float) lhs else rhs,
                     };
                 }
                 if (op == .lt or op == .gt or op == .le or op == .ge) {
@@ -3564,6 +3749,29 @@ pub const Sema = struct {
                     }
                     if (lhs.isUnsigned() or rhs.isUnsigned()) self.info.is_unsigned_op[idx] = true;
                     break :blk SemaType.bool;
+                }
+                // Elementwise vector arithmetic: fixed arrays (including
+                // @Vector(N, T)) of equal length and element type support
+                // + - * /; ir_gen unrolls the operation element by element.
+                if ((lhs == .fixed_array or rhs == .fixed_array) and
+                    (op == .plus or op == .minus or op == .star or op == .slash))
+                {
+                    if (lhs != .fixed_array or rhs != .fixed_array) {
+                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "vector arithmetic requires both operands to be fixed arrays", .{});
+                        break :blk .unknown;
+                    }
+                    const va = lhs.fixed_array;
+                    const vb = rhs.fixed_array;
+                    if (va.len != vb.len) {
+                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "vector operands must have the same length", .{});
+                    }
+                    if (va.elem != vb.elem) {
+                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "vector operands must have the same element type", .{});
+                    }
+                    self.info.is_vec_op[idx] = true;
+                    if (va.elem.isFloat()) self.info.is_float_op[idx] = true;
+                    if (va.elem.isUnsigned()) self.info.is_unsigned_op[idx] = true;
+                    break :blk lhs;
                 }
                 if (lhs == .void or lhs == .struct_t or lhs == .bool or lhs.isPointer() or
                     rhs == .void or rhs == .struct_t or rhs == .bool or rhs.isPointer() or
@@ -3627,7 +3835,7 @@ pub const Sema = struct {
                 const scrut_ty = self.analyzeExpr(n.child0);
                 var result_ty: SemaType = .unknown;
                 var has_catch_all = (n.child2 != 0);
-                var covered: [64]bool = .{false} ** 64;
+                var covered: [64]bool = @splat(false);
                 var seen_false = false;
                 var seen_true = false;
                 const saved_vc = self.var_count;
@@ -4037,6 +4245,7 @@ pub const Sema = struct {
                 break :blk .string;
             },
             .spawn_expr => blk: {
+                self.rejectWhileLocked(idx, "spawning a thread");
                 if (n.child0 != 0) {
                     const saved_in_spawn = self.in_spawn;
                     const saved_mtx_depth = self.spawn_mutex_depth;
@@ -4056,6 +4265,11 @@ pub const Sema = struct {
                     }
                 }
                 break :blk SemaType.i64_t;
+            },
+            .simd_expr => self.analyzeExpr(n.child0),
+            .async_stream_expr => blk: {
+                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "@async_stream is only valid as the initializer of a let statement", .{});
+                break :blk .unknown;
             },
             .comptime_expr => blk: {
                 if (n.child0 != 0) {
@@ -4210,7 +4424,7 @@ pub const Sema = struct {
                 self.info.struct_indices[idx] = si;
                 const sd = self.ast.struct_defs[si];
                 const fc = @min(sd.field_count, @as(u32, @intCast(sd.fields.len)));
-                var seen: [32]bool = .{false} ** 32;
+                var seen: [32]bool = @splat(false);
                 var init_field_count: u32 = 0;
                 var fi = n.child2;
                 while (fi != 0) : (fi = self.ast.nodes[fi].child1) {
@@ -4274,7 +4488,7 @@ pub const Sema = struct {
                     // Type::fn(args) or Enum::Variant(payload_args)
                     var argc: u32 = 0;
                     var arg_types: [MAX_PARAMS]SemaType = undefined;
-                    var arg_nodes: [MAX_PARAMS]u32 = .{0} ** MAX_PARAMS;
+                    var arg_nodes: [MAX_PARAMS]u32 = @splat(0);
                     var ai = n.child2;
                     while (ai != 0) : (ai = self.ast.nodes[ai].child1) {
                         const ae = self.ast.nodes[ai].child0;
@@ -4285,6 +4499,17 @@ pub const Sema = struct {
                             arg_nodes[argc] = ae;
                         }
                         argc += 1;
+                    }
+                    if (self.findModuleByPath(n.child0)) |_| {
+                        if (self.findFn(mname, 0)) |sig| {
+                            if (argc != sig.param_count) {
+                                self.failAt(error.InvalidArgumentCount, n.source_id, n.line, n.col, n.text_len, "module function '{s}' expects {d} arguments, got {d}", .{ mname, sig.param_count, argc });
+                            }
+                            self.info.method_fn_nodes[idx] = sig.node_idx;
+                            break :blk sig.ret_type;
+                        }
+                        self.failAt(error.UndefinedFunctionCall, n.source_id, n.line, n.col, n.text_len, "module has no function '{s}'", .{mname});
+                        break :blk .unknown;
                     }
                     if (base.kind == .identifier) {
                         if (self.ast.findStructBySlice(self.ast.sources[0], bname)) |si| {
@@ -4355,9 +4580,10 @@ pub const Sema = struct {
             },
             .method_call => blk: {
                 const mname = self.text(idx);
+                if (std.mem.eql(u8, mname, "wait")) self.rejectWhileLocked(idx, "waiting for a thread");
                 var argc: u32 = 0;
                 var arg_types: [MAX_PARAMS]SemaType = undefined;
-                var arg_nodes: [MAX_PARAMS]u32 = .{0} ** MAX_PARAMS;
+                var arg_nodes: [MAX_PARAMS]u32 = @splat(0);
                 var ai = n.child2;
                 while (ai != 0) : (ai = self.ast.nodes[ai].child1) {
                     const ae = self.ast.nodes[ai].child0;
@@ -4425,6 +4651,20 @@ pub const Sema = struct {
                             }
                         }
                         self.failAt(error.UndefinedFunctionCall, n.source_id, n.line, n.col, n.text_len, "trait has no method '{s}'", .{mname});
+                        break :blk .unknown;
+                    },
+                    .tuple_t => {
+                        // (channel, thread).wait(): receive the stream value,
+                        // then join the thread (recv first: the channel may
+                        // be unbuffered, so joining first could deadlock).
+                        if (std.mem.eql(u8, mname, "wait")) break :blk SemaType.i64_t;
+                        self.failAt(error.UndefinedFunctionCall, n.source_id, n.line, n.col, n.text_len, "cannot call method '{s}' on a tuple", .{mname});
+                        break :blk .unknown;
+                    },
+                    .chan_t => {
+                        if (std.mem.eql(u8, mname, "wait")) break :blk SemaType.i64_t;
+                        if (std.mem.eql(u8, mname, "send")) break :blk .void;
+                        self.failAt(error.UndefinedFunctionCall, n.source_id, n.line, n.col, n.text_len, "cannot call method '{s}' on a channel", .{mname});
                         break :blk .unknown;
                     },
                     .array => {
@@ -4600,6 +4840,12 @@ pub const Sema = struct {
                 }
 
                 if (fn_node.kind == .identifier) {
+                    if (std.mem.eql(u8, cname, "@splat")) {
+                        // The typed-let initializer form is intercepted by the
+                        // let handler; anywhere else there is no shape context.
+                        self.failAt(error.TypeMismatch, fn_node.source_id, fn_node.line, fn_node.col, fn_node.text_len, "@splat requires a typed context: let v: @Vector(N, T) = @splat(x)", .{});
+                        break :blk .unknown;
+                    }
                     if (lookupBuiltin(cname)) |b| {
                         if (self.cur_fn_is_pure) {
                             const is_pure_builtin = std.mem.eql(u8, cname, "@min") or
@@ -4627,7 +4873,8 @@ pub const Sema = struct {
                                 std.mem.eql(u8, cname, "@sin") or
                                 std.mem.eql(u8, cname, "@cos") or
                                 std.mem.eql(u8, cname, "@size_of") or
-                                std.mem.eql(u8, cname, "@align_of");
+                                std.mem.eql(u8, cname, "@align_of") or
+                                std.mem.eql(u8, cname, "@mulAdd");
                             if (!is_pure_builtin) {
                                 self.failAt(error.TypeMismatch, fn_node.source_id, fn_node.line, fn_node.col, fn_node.text_len, "purity violation: pure function '{s}' cannot invoke side-effecting builtin '{s}'", .{ self.text(self.cur_fn_node_idx), cname });
                             }
@@ -4994,8 +5241,28 @@ pub const Sema = struct {
                             std.mem.eql(u8, cname, "@chan_recv") or std.mem.eql(u8, cname, "@chan_close")) and argc >= 1)
                         {
                             self.checkConstPtrValid(arg_nodes[0], false, cname);
-                            if (std.mem.eql(u8, cname, "@mutex_lock") and self.in_spawn) self.spawn_mutex_depth += 1;
-                            if (std.mem.eql(u8, cname, "@mutex_unlock") and self.in_spawn and self.spawn_mutex_depth > 0) self.spawn_mutex_depth -= 1;
+                            if (std.mem.eql(u8, cname, "@mutex_lock")) {
+                                if (self.held_mutex != 0) {
+                                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "deadlock risk: acquiring a second mutex while holding one; nested locks can invert their order. Call @mutex_unlock first", .{});
+                                } else {
+                                    self.held_mutex = arg_nodes[0];
+                                    self.held_by_defer = false;
+                                }
+                                if (self.in_spawn) self.spawn_mutex_depth += 1;
+                            }
+                            if (std.mem.eql(u8, cname, "@mutex_unlock")) {
+                                if (self.held_mutex == 0) {
+                                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "deadlock risk: @mutex_unlock without a matching @mutex_lock on this path", .{});
+                                } else if (!self.sameMutex(self.held_mutex, arg_nodes[0])) {
+                                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "deadlock risk: unlocking a different mutex than the one held", .{});
+                                } else {
+                                    self.held_mutex = 0;
+                                    self.held_by_defer = false;
+                                }
+                                if (self.in_spawn and self.spawn_mutex_depth > 0) self.spawn_mutex_depth -= 1;
+                            }
+                            if (std.mem.eql(u8, cname, "@chan_send")) self.rejectWhileLocked(idx, "blocking @chan_send");
+                            if (std.mem.eql(u8, cname, "@chan_recv")) self.rejectWhileLocked(idx, "blocking @chan_recv");
                             if (std.mem.eql(u8, cname, "@array_push") and argc >= 2) self.markExprEscaped(arg_nodes[1]);
                             if (std.mem.eql(u8, cname, "@map_set") and argc >= 3) self.markExprEscaped(arg_nodes[2]);
                             if (std.mem.eql(u8, cname, "@chan_send") and argc >= 2) self.markExprEscaped(arg_nodes[1]);
@@ -5015,6 +5282,7 @@ pub const Sema = struct {
                             }
                             self.markExprEscaped(arg_nodes[1]);
                         } else if (std.mem.eql(u8, cname, "@thread_join") and argc >= 1) {
+                            self.rejectWhileLocked(idx, "joining a thread");
                             if (self.ast.nodes[arg_nodes[0]].kind == .identifier) {
                                 if (self.lookupVarIdx(self.text(arg_nodes[0]))) |jvi| {
                                     for (0..self.var_count) |k| {
@@ -5045,10 +5313,42 @@ pub const Sema = struct {
                             if (elem_r == .float) self.info.is_float_op[idx] = true;
                             break :blk elem_r;
                         }
+                        if (std.mem.eql(u8, cname, "@bitCast") and argc >= 1) {
+                            // Slot-level reinterpretation: float <-> i64 bits.
+                            if (arg_types[0] == .float) break :blk SemaType.i64_t;
+                            if (arg_types[0].isInt()) break :blk SemaType.f64_t;
+                            self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "@bitCast expects a float or integer argument", .{});
+                            break :blk .unknown;
+                        }
+                        if (std.mem.eql(u8, cname, "@mulAdd") and argc >= 3) {
+                            // Elementwise a*b+c on fixed arrays (@Vector): the
+                            // result has the shape of the first argument.
+                            if (arg_types[0] != .fixed_array or
+                                !arg_types[1].eql(arg_types[0]) or !arg_types[2].eql(arg_types[0]))
+                            {
+                                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "@mulAdd arguments must be fixed arrays of the same shape", .{});
+                            }
+                            break :blk arg_types[0];
+                        }
+                        if ((std.mem.eql(u8, cname, "@floatFromInt") or std.mem.eql(u8, cname, "@intCast")) and argc >= 1) {
+                            if (arg_types[0] != .int and arg_types[0] != .unknown and arg_types[0] != .never) {
+                                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "{s} expects an integer argument", .{cname});
+                            }
+                        }
+                        if (std.mem.eql(u8, cname, "@intFromFloat") and argc >= 1) {
+                            if (arg_types[0] != .float and arg_types[0] != .unknown and arg_types[0] != .never) {
+                                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, fn_node.text_len, "@intFromFloat expects a float argument", .{});
+                            }
+                        }
                         if (b.ret == .unknown and argc > 0) {
                             const r = if (std.mem.eql(u8, cname, "@array_reduce") and argc >= 2) arg_types[1] else arg_types[0];
                             if (r == .float) self.info.is_float_op[idx] = true;
                             break :blk r;
+                        }
+                        // @ptr_add preserves the pointee type: indexing the result
+                        // must see the element type (*f64 -> f64), not a generic i64.
+                        if (std.mem.eql(u8, cname, "@ptr_add") and argc >= 1 and arg_types[0].isPointer()) {
+                            break :blk arg_types[0];
                         }
                         break :blk b.ret;
                     }
@@ -5058,7 +5358,7 @@ pub const Sema = struct {
                         for (0..@min(argc, MAX_PARAMS)) |k| self.markExprEscaped(arg_nodes[k]);
                         if (ve.ty == .fn_t) {
                             var fpc: u8 = 0;
-                            var fpt: [MAX_PARAMS]SemaType = .{SemaType.i64_t} ** MAX_PARAMS;
+                            var fpt: [MAX_PARAMS]SemaType = @splat(SemaType.i64_t);
                             var fret: SemaType = SemaType.i64_t;
                             if (self.fnSigFromType(ve.ty.fn_t, &fpc, &fpt, &fret)) {
                                 if (argc != fpc) {
@@ -5093,7 +5393,7 @@ pub const Sema = struct {
                         }
                         if (self.ast.findContract(sig.node_idx)) |contract| {
                             if (contract.pre_expr != 0) {
-                                var arg_consts: [MAX_PARAMS]?i64 = .{null} ** MAX_PARAMS;
+                                var arg_consts: [MAX_PARAMS]?i64 = @splat(null);
                                 for (0..@min(sig.param_count, argc)) |pi| {
                                     arg_consts[pi] = self.evalConstExpr(arg_nodes[pi]);
                                 }
@@ -5104,7 +5404,7 @@ pub const Sema = struct {
                                 }
                             }
                         }
-                        var provided: [MAX_PARAMS]bool = .{false} ** MAX_PARAMS;
+                        var provided: [MAX_PARAMS]bool = @splat(false);
                         var named_seen = false;
                         var wrapper = n.child2;
                         var k: u32 = 0;
@@ -5163,7 +5463,7 @@ pub const Sema = struct {
                     for (0..@min(argc, MAX_PARAMS)) |k| self.markExprEscaped(arg_nodes[k]);
                     if (callee_ty == .fn_t) {
                         var fpc: u8 = 0;
-                        var fpt: [MAX_PARAMS]SemaType = .{SemaType.i64_t} ** MAX_PARAMS;
+                        var fpt: [MAX_PARAMS]SemaType = @splat(SemaType.i64_t);
                         var fret: SemaType = SemaType.i64_t;
                         if (self.fnSigFromType(callee_ty.fn_t, &fpc, &fpt, &fret)) {
                             if (argc != fpc) {

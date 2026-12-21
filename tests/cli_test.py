@@ -40,8 +40,15 @@ class CliTests(unittest.TestCase):
             out = pathlib.Path(temp) / "out.c"
             for triple in triples:
                 with self.subTest(triple=triple):
-                    result = self.run_cli("build", str(src), "--emit-c",
-                                          "-o", str(out), f"--target={triple}")
+                    if triple.startswith("nvptx"):
+                        # PTX is build-only output: it has no C11 lowering,
+                        # so the nvptx backend itself must accept the triple.
+                        result = self.run_cli("build", str(src),
+                                              "-o", str(pathlib.Path(temp) / "out.ptx"),
+                                              f"--target={triple}")
+                    else:
+                        result = self.run_cli("build", str(src), "--emit-c",
+                                              "-o", str(out), f"--target={triple}")
                     self.assertEqual(result.returncode, 0, result.stderr)
             # Well-known GNU spellings resolve to the same targets.
             for alias in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",

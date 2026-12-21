@@ -1,0 +1,497 @@
+// Host file I/O for the KINETA pretraining CLI (raw corpus <-> token slots,
+// KTS v1 files, .kfw v2 + .kfwo checkpoint files).
+//
+// The plain-Lir compiler exposes @open/@read/@write/@close/@stat on the
+// native backend, so unlike the earlier in-memory-only demo the training
+// entry point can load the corpus from disk and persist checkpoints across
+// process boundaries. All binary layouts stay in pretrain_data.lir /
+// pretrain_driver.lir; this module only moves exact byte buffers.
+//
+// Limits: this reference reader accepts files up to 8 MiB. The supplied
+// Turkish corpus is ~173 KiB (176,534 bytes -> 176,534 byte-fallback tokens,
+// 353,164-byte KTS v1 file). The compiler has no 128-bit index arithmetic,
+// and the tiny reference model trains on a few thousand tokens per run, so a
+// larger cap would only hide memory pressure rather than add capability.
+
+import "lib.lir"
+import "blake3.lir"
+import "checkpoint.lir"
+import "data.lir"
+import "pretrain_data.lir"
+import "e2e.lir"
+import "pretrain_driver.lir"
+
+const PRETRAIN_IO_MAX_BYTES: i64 = 8 * 1024 * 1024
+
+// Returns the byte size from the host stat structure (st_size at byte
+// offset 48 on x86-64 Linux, matching the compiler's own file_size helper),
+// or a negative error when stat fails.
+fn pio_file_size(path: string) -> i64 {
+    let st = @malloc(144) as *u8
+    defer @free(st)
+    let rc = @stat(path, st)
+    if rc < 0 { return rc }
+    return @read_u64(@ptr_add(st, 48))
+}
+
+// Read an entire file up to max_bytes. out_len[0] receives the byte count
+// (0 for an empty file) or a negative error. Returns null on failure.
+fn pio_read_all(path: string, max_bytes: i64, out_len: *i64) -> *u8 {
+    out_len[0] = -1
+    let sz = pio_file_size(path)
+    if sz < 0 {
+        out_len[0] = -1
+        return 0 as *u8
+    }
+    if sz > max_bytes {
+        out_len[0] = -2
+        return 0 as *u8
+    }
+    let fd = @open(path, 0, 0)
+    if fd < 0 {
+        out_len[0] = -3
+        return 0 as *u8
+    }
+    let alloc_sz = if sz > 0 { sz } else { 1 }
+    let buf = @malloc(alloc_sz) as *u8
+    if buf == (0 as *u8) {
+        let _c = @close(fd)
+        out_len[0] = -4
+        return 0 as *u8
+    }
+    var total: i64 = 0
+    while total < sz {
+        let n = @read(fd, @ptr_add(buf, total), sz - total)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        total = total + n
+    }
+    let _c = @close(fd)
+    if total != sz {
+        @free(buf)
+        out_len[0] = -5
+        return 0 as *u8
+    }
+    out_len[0] = total
+    return buf
+}
+
+// Write exactly len bytes to path (create/truncate, mode 0644). Returns the
+// written byte count, or a negative error code / raw syscall error.
+fn pio_write_all(path: string, buf: *u8, len: i64) -> i64 {
+    if len < 0 { return -1 }
+    let fd = @open(path, 577, 420)
+    if fd < 0 { return fd }
+    var off: i64 = 0
+    while off < len {
+        let n = @write(fd, @ptr_add(buf, off), len - off)
+        if n == -4 { continue }
+        if n <= 0 {
+            let _c = @close(fd)
+            return if n < 0 { n } else { -2 }
+        }
+        off = off + n
+    }
+    let _c = @close(fd)
+    return off
+}
+
+// Load a corpus file as driver token slots.
+//
+// Accepted inputs:
+//   * any raw byte file (the supplied UTF-8 text with BOM + CRLF included):
+//     every byte b becomes token 9 + b through the KFT byte fallback;
+//   * a KTS v1 token stream (magic KTSv01): structural validation and the
+//     trailing BLAKE3 digest are checked, then tokens are decoded.
+//
+// info[0] = token count (or negative error code)
+// info[1] = file byte count (0 on failure)
+// info[2] = 0 raw byte corpus, 1 KTS v1 token stream (-1 on failure)
+//
+// Error codes: -1 stat/open failure, -2 file empty/too small or too large,
+// -3 read failure, -4 KTS verification failure, -5 KTS decode/count failure,
+// -6 allocation failure. The caller frees the returned token buffer; null
+// is returned on failure.
+fn pretrain_load_corpus_tokens(path: string, info: *i64) -> *i64 {
+    info[0] = -1
+    info[1] = 0
+    info[2] = -1
+    let len_box = @malloc(8) as *i64
+    let raw = pio_read_all(path, PRETRAIN_IO_MAX_BYTES, len_box)
+    let flen = len_box[0]
+    @free(len_box as *u8)
+    if raw == (0 as *u8) {
+        info[0] = -1
+        return 0 as *i64
+    }
+    if flen < 2 {
+        @free(raw)
+        info[0] = -2
+        return 0 as *i64
+    }
+    if flen >= 8 and kts_magic_ok(raw) {
+        let vrc = kts_verify(raw, flen)
+        if vrc != 0 {
+            @free(raw)
+            info[0] = -4
+            return 0 as *i64
+        }
+        let n = kts_header_count(raw)
+        if n < 2 or n > PRETRAIN_IO_MAX_BYTES {
+            @free(raw)
+            info[0] = -5
+            return 0 as *i64
+        }
+        let toks = @malloc(8 * n) as *i64
+        if toks == (0 as *i64) {
+            @free(raw)
+            info[0] = -6
+            return 0 as *i64
+        }
+        if kts_decode(raw, flen, toks, n) != n {
+            @free(toks as *u8)
+            @free(raw)
+            info[0] = -5
+            return 0 as *i64
+        }
+        info[0] = n
+        info[1] = flen
+        info[2] = 1
+        @free(raw)
+        return toks
+    }
+    let n = flen
+    let toks = @malloc(8 * n) as *i64
+    if toks == (0 as *i64) {
+        @free(raw)
+        info[0] = -6
+        return 0 as *i64
+    }
+    kft_encode_bytes(raw, n, toks)
+    info[0] = n
+    info[1] = flen
+    info[2] = 0
+    @free(raw)
+    return toks
+}
+
+// Encode token slots to a canonical KTS v1 file on disk. Returns the file
+// byte count (96 + 2n) or a negative error code.
+fn pretrain_write_kts_file(tokens: *i64, n: i64, path: string) -> i64 {
+    let total = kts_total_bytes(n)
+    if total < 0 { return -1 }
+    let buf = @malloc(total) as *u8
+    if buf == (0 as *u8) { return -2 }
+    if kts_encode(tokens, n, buf, total) != total {
+        @free(buf)
+        return -3
+    }
+    if kts_verify(buf, total) != 0 {
+        @free(buf)
+        return -4
+    }
+    let w = pio_write_all(path, buf, total)
+    @free(buf)
+    if w != total { return -5 }
+    return total
+}
+
+// Save a live training state to <path>.kfw + <path>.kfwo? No: callers pass
+// explicit paths so the CLI can build prefix + extension itself.
+fn pretrain_save_ckpt_files(st: *PretrainState, kfw_path: string, kfwo_path: string) -> i64 {
+    let kfw_len = pretrain_kfw_bytes()
+    let kfwo_len = pretrain_kfwo_bytes(st.cfg)
+    let kfw = @malloc(kfw_len) as *u8
+    let kfwo = @malloc(kfwo_len) as *u8
+    if pretrain_ckpt_save_kfw(st, kfw, kfw_len) != kfw_len {
+        @free(kfw)
+        @free(kfwo)
+        return -1
+    }
+    if pretrain_ckpt_save_kfwo(st, kfwo, kfwo_len) != kfwo_len {
+        @free(kfw)
+        @free(kfwo)
+        return -2
+    }
+    let w1 = pio_write_all(kfw_path, kfw, kfw_len)
+    @free(kfw)
+    if w1 != kfw_len {
+        @free(kfwo)
+        return -3
+    }
+    let w2 = pio_write_all(kfwo_path, kfwo, kfwo_len)
+    @free(kfwo)
+    if w2 != kfwo_len { return -4 }
+    return 0
+}
+
+// Read and validate a .kfw file's header/config digest, then decode the
+// PretrainConfig it carries so a fresh process can rebuild the exact model
+// and stream before the full checkpoint restore. Returns 0 or negative.
+fn pretrain_peek_ckpt_cfg(kfw_path: string, out_cfg: *PretrainConfig) -> i64 {
+    let len_box = @malloc(8) as *i64
+    let buf = pio_read_all(kfw_path, PRETRAIN_KFW_BYTES + 1, len_box)
+    let len = len_box[0]
+    @free(len_box as *u8)
+    if buf == (0 as *u8) { return -100 }
+    if len != PRETRAIN_KFW_BYTES {
+        @free(buf)
+        return -1
+    }
+    if !kfw_magic_ok(buf) { @free(buf); return -2 }
+    if kfw_header_config_len(buf) != PRETRAIN_KFW_CFG_LEN { @free(buf); return -3 }
+    if kfw_header_flags(buf) != PRETRAIN_KFW_FLAGS { @free(buf); return -4 }
+    if kfw_header_n_tensors(buf) != PRETRAIN_KFW_TENSORS { @free(buf); return -5 }
+    if !pretrain_header_digest_ok(buf, PRETRAIN_KFW_CFG_OFF, PRETRAIN_KFW_CFG_LEN) {
+        @free(buf)
+        return -6
+    }
+    if !pretrain_file_digest_ok(buf, len) { @free(buf); return -7 }
+    pretrain_cfg_decode(@ptr_add(buf, PRETRAIN_KFW_CFG_OFF), out_cfg)
+    @free(buf)
+    if out_cfg.total_steps <= 0 or out_cfg.batch < 1 { return -8 }
+    if out_cfg.reservoir <= 0 or out_cfg.reservoir > 1048576 { return -9 }
+    if out_cfg.seq_short < 2 or out_cfg.seq_long < 2 { return -10 }
+    return 0
+}
+
+// Load both checkpoint files for `st` (whose cfg must match the checkpoint)
+// and restore all weights, optimizer moments, RNG and stream state. Returns 0
+// on success, a negative I/O code (-1 kfw, -2 kfwo) or the restore code.
+fn pretrain_restore_ckpt_files(st: *PretrainState, kfw_path: string, kfwo_path: string) -> i64 {
+    let len_box = @malloc(8) as *i64
+    let kfw = pio_read_all(kfw_path, PRETRAIN_KFW_BYTES + 1, len_box)
+    let kfw_len = len_box[0]
+    if kfw == (0 as *u8) or kfw_len != PRETRAIN_KFW_BYTES {
+        if kfw != (0 as *u8) { @free(kfw) }
+        @free(len_box as *u8)
+        return -1
+    }
+    let kfwo_len_expected = pretrain_kfwo_bytes(st.cfg)
+    let kfwo = pio_read_all(kfwo_path, kfwo_len_expected + 1, len_box)
+    let kfwo_len = len_box[0]
+    @free(len_box as *u8)
+    if kfwo == (0 as *u8) or kfwo_len != kfwo_len_expected {
+        if kfwo != (0 as *u8) { @free(kfwo) }
+        @free(kfw)
+        return -2
+    }
+    let rc = pretrain_ckpt_restore(st, kfw, kfw_len, kfwo, kfwo_len)
+    @free(kfw)
+    @free(kfwo)
+    return rc
+}
+
+// Path helpers for the two-file checkpoint layout: <prefix>.kfw and
+// <prefix>.kfwo. @string_concat returns a heap string owned by the runtime.
+fn pio_kfw_path(prefix: string) -> string {
+    return @string_concat(prefix, ".kfw")
+}
+
+fn pio_kfwo_path(prefix: string) -> string {
+    return @string_concat(prefix, ".kfwo")
+}
+
+// Hex of the trailing 32-byte BLAKE3 file digest of a saved .kfw file (the
+// digest covers every preceding byte of the file). out receives 64 ASCII
+// hex characters. Returns 0 on success, negative on I/O or size error.
+fn pretrain_kfw_file_digest_hex(kfw_path: string, out: *u8) -> i64 {
+    let len_box = @malloc(8) as *i64
+    let buf = pio_read_all(kfw_path, PRETRAIN_KFW_BYTES + 1, len_box)
+    let len = len_box[0]
+    @free(len_box as *u8)
+    if buf == (0 as *u8) { return -1 }
+    if len != PRETRAIN_KFW_BYTES {
+        @free(buf)
+        return -2
+    }
+    b3_hex(@ptr_add(buf, len - 32), out)
+    @free(buf)
+    return 0
+}
+
+// Hex of the trailing 32-byte BLAKE3 digest of a KTS v1 file.
+fn pretrain_kts_file_digest_hex(kts_path: string, out: *u8) -> i64 {
+    let len_box = @malloc(8) as *i64
+    let buf = pio_read_all(kts_path, PRETRAIN_IO_MAX_BYTES, len_box)
+    let len = len_box[0]
+    @free(len_box as *u8)
+    if buf == (0 as *u8) { return -1 }
+    if len < KTS_HEADER_SIZE + KTS_FOOTER_SIZE or kts_verify(buf, len) != 0 {
+        @free(buf)
+        return -2
+    }
+    b3_hex(@ptr_add(buf, len - 32), out)
+    @free(buf)
+    return 0
+}
+
+// Deterministically initialize the tiny e2e model for a training run. The
+// checkpoint stores the trainable tensors, MoE bias, optimizer moments and
+// stream state; the frozen router/embedding/backbone are rebuilt from the
+// config seed, so every caller must use this single constructor.
+fn pretrain_make_model(cfg: *PretrainConfig) -> E2EModel {
+    return e2e_make(cfg.seed)
+}
+
+#[test]
+fn pretrain_io_loads_raw_bom_crlf_and_kts_identically() {
+    let p_raw = "/tmp/opencode/kineta_pio_corpus.txt"
+    let p_kts = "/tmp/opencode/kineta_pio_corpus.kts"
+    // UTF-8 BOM + Turkish text + CRLF + a non-UTF-8 byte (0xFF) in a raw file.
+    let text = "\xEF\xBB\xBFKINETA Türkçe veri\r\nsatir iki\r\n\xFF"
+    let raw = @malloc(text.len) as *u8
+    var i: i64 = 0
+    while i < text.len {
+        @write_u8(@ptr_add(raw, i), text[i] as u8)
+        i = i + 1
+    }
+    @assert_eq(pio_write_all(p_raw, raw, text.len), text.len)
+    let info = @malloc(8 * 3) as *i64
+    let toks = pretrain_load_corpus_tokens(p_raw, info)
+    @assert(toks != (0 as *i64))
+    @assert_eq(info[0], text.len)
+    @assert_eq(info[1], text.len)
+    @assert_eq(info[2], 0)
+    i = 0
+    while i < text.len {
+        @assert_eq(toks[i], 9 + (text[i] as i64))
+        i = i + 1
+    }
+    // Canonical KTS v1 file re-loads to the exact same token slots.
+    @assert_eq(pretrain_write_kts_file(toks, text.len, p_kts), 96 + 2 * text.len)
+    let info2 = @malloc(8 * 3) as *i64
+    let toks2 = pretrain_load_corpus_tokens(p_kts, info2)
+    @assert(toks2 != (0 as *i64))
+    @assert_eq(info2[0], text.len)
+    @assert_eq(info2[1], 96 + 2 * text.len)
+    @assert_eq(info2[2], 1)
+    i = 0
+    while i < text.len {
+        @assert_eq(toks2[i], toks[i])
+        i = i + 1
+    }
+    // A corrupted KTS file (digest mismatch) is rejected.
+    let len_box = @malloc(8) as *i64
+    let kbuf = pio_read_all(p_kts, PRETRAIN_IO_MAX_BYTES, len_box)
+    let klen = len_box[0]
+    @write_u8(@ptr_add(kbuf, 100), @read_u8(@ptr_add(kbuf, 100)) ^ 1)
+    @assert_eq(pio_write_all(p_kts, kbuf, klen), klen)
+    let info3 = @malloc(8 * 3) as *i64
+    let bad = pretrain_load_corpus_tokens(p_kts, info3)
+    @assert(bad == (0 as *i64))
+    @assert_eq(info3[0], -4)
+    @assert_eq(pio_file_size(p_kts), klen)
+    @free(len_box as *u8)
+    @free(kbuf)
+    @free(info as *u8) @free(info2 as *u8) @free(info3 as *u8)
+    @free(toks as *u8) @free(toks2 as *u8) @free(raw as *u8)
+    @unlink(p_raw)
+    @unlink(p_kts)
+}
+
+#[test]
+fn pretrain_file_checkpoint_round_trips_and_rejects_corruption() {
+    let p_raw = "/tmp/opencode/kineta_pio_ckpt_test.txt"
+    let prefix = "/tmp/opencode/kineta_pio_ckpt_test"
+    let text = "kineta pretraining file checkpoint roundtrip corpus 0123456789"
+    let raw = @malloc(text.len) as *u8
+    var i: i64 = 0
+    while i < text.len {
+        @write_u8(@ptr_add(raw, i), text[i] as u8)
+        i = i + 1
+    }
+    @assert_eq(pio_write_all(p_raw, raw, text.len), text.len)
+    @free(raw)
+    let info = @malloc(8 * 3) as *i64
+    let toks = pretrain_load_corpus_tokens(p_raw, info)
+    @assert(toks != (0 as *i64))
+    let ntoks = info[0]
+    @assert_eq(ntoks, text.len)
+    var cfg1 = PretrainConfig {
+        total_steps: 20, warmup: 2, decay_start: 15,
+        lr_max: 0.000003, lr_min: 0.0000003, wd: 0.0,
+        batch: 1, seq_short: 4, seq_long: 8,
+        reservoir: 16, seed: 7, ckpt_every: 0
+    }
+    var m1 = pretrain_make_model(&cfg1)
+    var s1 = stream_open(toks, ntoks, cfg1.reservoir, cfg1.seed)
+    pretrain_warm_stream(&s1, cfg1.reservoir)
+    var st1 = pretrain_state_init(&m1, &s1, &cfg1, cfg1.seed)
+    var k: i64 = 0
+    while k < 5 {
+        @assert(pretrain_step(&st1) > 0.0)
+        k = k + 1
+    }
+    let kfw_path = pio_kfw_path(prefix)
+    let kfwo_path = pio_kfwo_path(prefix)
+    @assert_eq(pretrain_save_ckpt_files(&st1, kfw_path, kfwo_path), 0)
+    let hx = @malloc(64) as *u8
+    @assert_eq(pretrain_kfw_file_digest_hex(kfw_path, hx), 0)
+    @assert(@string_len(@string_new(hx, 64)) == 64)
+    @free(hx as *u8)
+    var peeked = PretrainConfig {
+        total_steps: 1, warmup: 1, decay_start: 1,
+        lr_max: 0.001, lr_min: 0.0001, wd: 0.0,
+        batch: 1, seq_short: 8, seq_long: 24,
+        reservoir: 32, seed: 2026, ckpt_every: 0
+    }
+    @assert_eq(pretrain_peek_ckpt_cfg(kfw_path, &peeked), 0)
+    @assert_eq(peeked.total_steps, 20)
+    @assert_eq(peeked.seed, 7)
+    @assert_eq(peeked.reservoir, 16)
+    var cfg2 = PretrainConfig {
+        total_steps: 20, warmup: 2, decay_start: 15,
+        lr_max: 0.000003, lr_min: 0.0000003, wd: 0.0,
+        batch: 1, seq_short: 4, seq_long: 8,
+        reservoir: 16, seed: 7, ckpt_every: 0
+    }
+    var m2 = pretrain_make_model(&cfg2)
+    var s2 = stream_open(toks, ntoks, cfg2.reservoir, cfg2.seed)
+    var st2 = pretrain_state_init(&m2, &s2, &cfg2, cfg2.seed)
+    @assert_eq(pretrain_restore_ckpt_files(&st2, kfw_path, kfwo_path), 0)
+    @assert_eq(st2.step, 5)
+    @assert_eq(st2.tokens, st1.tokens)
+    @assert(st2.loss == st1.loss)
+    // Both the original and the restored state must produce the exact same
+    // next five step losses and final 10944 trainable weights.
+    k = 0
+    while k < 5 {
+        let la = pretrain_step(&st1)
+        let lb = pretrain_step(&st2)
+        @assert(la > 0.0 and la == lb)
+        k = k + 1
+    }
+    var j: i64 = 0
+    while j < PRETRAIN_N_PARAMS {
+        @assert(st1.p_flat[j] == st2.p_flat[j])
+        j = j + 1
+    }
+    // Corrupt one payload byte on disk: restore must fail and not touch st2.
+    let len_box = @malloc(8) as *i64
+    let kbuf = pio_read_all(kfw_path, PRETRAIN_KFW_BYTES + 1, len_box)
+    let klen = len_box[0]
+    @free(len_box as *u8)
+    @assert(kbuf != (0 as *u8) and klen == PRETRAIN_KFW_BYTES)
+    @write_u8(@ptr_add(kbuf, PRETRAIN_KFW_P_OFF), @read_u8(@ptr_add(kbuf, PRETRAIN_KFW_P_OFF)) ^ 1)
+    @assert_eq(pio_write_all(kfw_path, kbuf, klen), klen)
+    @free(kbuf)
+    var cfg3 = PretrainConfig {
+        total_steps: 20, warmup: 2, decay_start: 15,
+        lr_max: 0.000003, lr_min: 0.0000003, wd: 0.0,
+        batch: 1, seq_short: 4, seq_long: 8,
+        reservoir: 16, seed: 7, ckpt_every: 0
+    }
+    var m3 = pretrain_make_model(&cfg3)
+    var s3 = stream_open(toks, ntoks, cfg3.reservoir, cfg3.seed)
+    var st3 = pretrain_state_init(&m3, &s3, &cfg3, cfg3.seed)
+    @assert(pretrain_restore_ckpt_files(&st3, kfw_path, kfwo_path) < 0)
+    pretrain_state_free(&st3) stream_close(&s3) e2e_free(&m3)
+    pretrain_state_free(&st2) stream_close(&s2) e2e_free(&m2)
+    pretrain_state_free(&st1) stream_close(&s1) e2e_free(&m1)
+    @free(info as *u8)
+    @free(toks as *u8)
+    @unlink(p_raw)
+    @unlink(kfw_path)
+    @unlink(kfwo_path)
+}

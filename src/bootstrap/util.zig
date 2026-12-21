@@ -19,24 +19,112 @@ pub fn sysGetPid() u64 {
 }
 
 pub fn sysGetRandom(buf: []u8) bool {
-    std.crypto.random.bytes(buf);
+    std.Io.random(io(), buf);
     return true;
 }
 
 pub fn randomU64() u64 {
-    return std.crypto.random.int(u64);
+    var bytes: [8]u8 = undefined;
+    std.Io.random(io(), &bytes);
+    return std.mem.readInt(u64, &bytes, .little);
+}
+
+/// Process-wide synchronous Io for the compiler's console and file I/O.
+/// `main` installs the entry point's Io; library and test code that never
+/// runs main falls back to the statically initialized single-threaded
+/// implementation (no allocator, no worker threads, no concurrency).
+var g_io: ?std.Io = null;
+
+pub fn setIo(io_in: std.Io) void {
+    g_io = io_in;
+}
+
+pub fn io() std.Io {
+    if (g_io) |installed| return installed;
+    if (builtin.is_test) return testIo();
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+var g_test_threaded: std.Io.Threaded = undefined;
+var g_test_io: ?std.Io = null;
+
+/// Unit tests never run main(), so nothing installs the entry point's Io.
+/// They still spawn the C compiler and run compiled ELFs, which needs an Io
+/// with a working allocator: the static `global_single_threaded` instance
+/// deliberately has a failing allocator. Lazily initialize a real
+/// Threaded implementation backed by the page allocator (untracked by the
+/// testing allocator, so a never-deinitialized instance cannot fail a test
+/// with a leak report).
+fn testIo() std.Io {
+    if (g_test_io) |cached| return cached;
+    g_test_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    g_test_io = g_test_threaded.io();
+    installTestEnviron(g_test_io.?);
+    return g_test_io.?;
+}
+
+var g_test_environ_map: std.process.Environ.Map = undefined;
+
+/// Tests never run main(), so no environment map is installed; child
+/// processes (the C compiler, compiled test binaries) would then be spawned
+/// with an empty environment and gcc could not locate its own cc1. On Linux
+/// the real environment is readable from /proc/self/environ, so parse it
+/// into a map once and install it. Other OSes fall back to no map.
+fn installTestEnviron(io_inst: std.Io) void {
+    if (g_environ != null) return;
+    g_test_environ_map = std.process.Environ.Map.init(std.heap.page_allocator);
+    if (builtin.os.tag == .linux) {
+        // The Map copies keys and values, so the backing buffer is
+        // intentionally leaked (page allocator, not tracked by the testing
+        // allocator). The zig test runner may hand the test binary an empty
+        // environment; that is not an error, it just leaves the map empty.
+        if (std.Io.Dir.cwd().readFileAlloc(io_inst, "/proc/self/environ", std.heap.page_allocator, .limited(1 << 20))) |data| {
+            var it = std.mem.splitScalar(u8, data, 0);
+            while (it.next()) |entry| {
+                if (entry.len == 0) continue;
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                if (eq == 0) continue;
+                g_test_environ_map.put(entry[0..eq], entry[eq + 1 ..]) catch {};
+            }
+        } else |_| {}
+    }
+    // Child toolchains (cc, ld, objdump) are located through PATH; when the
+    // parent has no environment at all, install the conventional default so
+    // tests that shell out to the host C compiler behave like a normal shell.
+    if (g_test_environ_map.get("PATH") == null) {
+        g_test_environ_map.put("PATH", "/usr/local/bin:/usr/bin:/bin") catch {};
+    }
+    g_environ = &g_test_environ_map;
+}
+
+/// Environment map installed by `main` from the process entry point. Code
+/// that never runs main (unit tests) sees no environment variables, which
+/// is the same behaviour as an empty environment.
+var g_environ: ?*const std.process.Environ.Map = null;
+
+pub fn setEnviron(environ: ?*const std.process.Environ.Map) void {
+    g_environ = environ;
+}
+
+pub fn environRef() ?*const std.process.Environ.Map {
+    return g_environ;
+}
+
+pub fn getEnv(name: []const u8) ?[]const u8 {
+    if (g_environ) |m| return m.get(name);
+    return null;
 }
 
 pub fn sysUnlink(path: [*:0]const u8) i64 {
     const slice = std.mem.span(path);
-    std.fs.cwd().deleteFile(slice) catch return -1;
+    std.Io.Dir.cwd().deleteFile(io(), slice) catch return -1;
     return 0;
 }
 
 pub fn sysMkdir(path: [*:0]const u8, mode: u64) i64 {
     _ = mode;
     const slice = std.mem.span(path);
-    std.fs.cwd().makePath(slice) catch return -1;
+    std.Io.Dir.cwd().createDirPath(io(), slice) catch return -1;
     return 0;
 }
 
@@ -61,48 +149,47 @@ pub fn getTempDir(buf: []u8) []const u8 {
 }
 
 pub fn getEnvVar(name: []const u8, buf: []u8) ?[]const u8 {
-    const val = std.process.getEnvVarOwned(std.heap.page_allocator, name) catch return null;
-    defer std.heap.page_allocator.free(val);
+    const val = getEnv(name) orelse return null;
     if (val.len > buf.len) return null;
     @memcpy(buf[0..val.len], val);
     return buf[0..val.len];
 }
 
 pub fn printStr(s: []const u8) void {
-    std.io.getStdOut().writeAll(s) catch {};
+    std.Io.File.stdout().writeStreamingAll(io(), s) catch {};
 }
 
 pub fn printErr(s: []const u8) void {
-    std.io.getStdErr().writeAll(s) catch {};
+    std.Io.File.stderr().writeStreamingAll(io(), s) catch {};
 }
 
 pub fn readFile(path: []const u8, buf: []u8) ?usize {
-    const file = std.fs.cwd().openFile(path, .{}) catch return null;
-    defer file.close();
-    const stat = file.stat() catch return null;
+    const file = std.Io.Dir.cwd().openFile(io(), path, .{}) catch return null;
+    defer file.close(io());
+    const stat = file.stat(io()) catch return null;
     if (stat.size > buf.len) {
         printErr("Error: file too large for buffer (");
         printErrUsize(@intCast(stat.size));
         printErr(" bytes)\n");
         return null;
     }
-    const n = file.readAll(buf[0..@intCast(stat.size)]) catch return null;
+    const n = file.readStreaming(io(), &.{buf[0..@intCast(stat.size)]}) catch return null;
     return n;
 }
 
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    return std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024 * 1024);
+    return std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(64 * 1024 * 1024));
 }
 
 pub fn writeFile(path: []const u8, data: []const u8) bool {
-    const file = std.fs.cwd().createFile(path, .{ .truncate = true }) catch return false;
-    defer file.close();
-    file.writeAll(data) catch return false;
+    const file = std.Io.Dir.cwd().createFile(io(), path, .{ .truncate = true }) catch return false;
+    defer file.close(io());
+    file.writeStreamingAll(io(), data) catch return false;
     return true;
 }
 
 pub fn fileExists(path: []const u8) bool {
-    std.fs.cwd().access(path, .{}) catch return false;
+    std.Io.Dir.cwd().access(io(), path, .{}) catch return false;
     return true;
 }
 
@@ -115,30 +202,24 @@ pub fn writeFileAtomic(path: []const u8, data: []const u8, mode: u64) bool {
     var tmp_buf: [1024]u8 = undefined;
     const tmp_slice = std.fmt.bufPrint(&tmp_buf, "{s}.lir_tmp_{d}_{x}", .{ path, sysGetPid(), randomU64() }) catch return false;
 
-    const create_flags: std.fs.File.CreateFlags = if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi)
+    const create_flags: std.Io.Dir.CreateFileOptions = if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi)
         .{ .exclusive = true }
     else
-        .{ .exclusive = true, .mode = @intCast(mode & 0o777) };
+        .{ .exclusive = true, .permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, @intCast(mode & 0o777)))) };
 
-    const file = std.fs.cwd().createFile(tmp_slice, create_flags) catch return false;
+    const file = std.Io.Dir.cwd().createFile(io(), tmp_slice, create_flags) catch return false;
     var ok = false;
     defer if (!ok) {
-        std.fs.cwd().deleteFile(tmp_slice) catch {};
+        std.Io.Dir.cwd().deleteFile(io(), tmp_slice) catch {};
     };
 
-    file.writeAll(data) catch {
-        file.close();
+    file.writeStreamingAll(io(), data) catch {
+        file.close(io());
         return false;
     };
-    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
-        file.chmod(@intCast(mode & 0o777)) catch {
-            file.close();
-            return false;
-        };
-    }
-    file.close();
+    file.close(io());
 
-    std.fs.cwd().rename(tmp_slice, path) catch return false;
+    std.Io.Dir.cwd().rename(tmp_slice, std.Io.Dir.cwd(), path, io()) catch return false;
     ok = true;
     return true;
 }
@@ -242,4 +323,3 @@ pub fn findSimilarName(name: []const u8, candidates: []const []const u8, max_dis
     }
     return best_name;
 }
-

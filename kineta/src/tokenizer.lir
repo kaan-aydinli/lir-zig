@@ -1,0 +1,340 @@
+// KFT-BPE-64K vocabulary layout (PDF Ch. 4.1, Table 6) and a working
+// byte-level BPE at reference scale (src/tokenizer.zig contract).
+//
+// The 65.536-id layout is exact:
+//   0 .. 8        9 control ids (never produced from text)
+//   9 .. 264      256 raw-byte ids  (zero <unk>, zero UTF-8 overlap)
+//   265 .. 8191   Top-8K shortlist (frequent Turkish/English/code pieces)
+//   8192 .. 65535 tail BPE
+//
+// Encoding is byte-fallback first (every byte maps to 9 + b, so any
+// emoji/invalid UTF-8 round-trips), then greedy lowest-rank merge
+// application. The merge table is learned by kft_train (count the most
+// frequent adjacent pair, merge, repeat), which is the classic BPE
+// algorithm the monograph names.
+
+const KFT_N_CONTROL: i64 = 9
+const KFT_BYTE_BASE: i64 = 9
+const KFT_BYTE_COUNT: i64 = 256
+const KFT_SHORTLIST_START: i64 = 265
+const KFT_SHORTLIST_END: i64 = 8192
+const KFT_TAIL_START: i64 = 8192
+const KFT_VOCAB_SIZE: i64 = 65536
+const KFT_FIRST_MERGE: i64 = 265
+
+// 0 = control, 1 = byte fallback, 2 = shortlist, 3 = tail, -1 = out of range.
+fn kft_region(id: i64) -> i64 {
+    if id < 0 or id >= KFT_VOCAB_SIZE { return -1 }
+    if id < KFT_N_CONTROL { return 0 }
+    if id < KFT_BYTE_BASE + KFT_BYTE_COUNT { return 1 }
+    if id < KFT_SHORTLIST_END { return 2 }
+    return 3
+}
+
+// The nine control ids, in the monograph's order.
+fn kft_control_name(id: i64) -> string {
+    return match id {
+        0 => "<|sys|>",
+        1 => "<|user|>",
+        2 => "<|asst|>",
+        3 => "<|think|>",
+        4 => "<|/think|>",
+        5 => "<|tool_call|>",
+        6 => "<|tool_out|>",
+        7 => "<|src|>",
+        8 => "<|eot|>",
+        _ => "",
+    }
+}
+
+// Byte fallback: id = 9 + byte. Total by construction, so no input is
+// unrepresentable (the <unk>-free property of Table 6).
+fn kft_encode_bytes(src: *u8, n: i64, out: *i64) {
+    var i: i64 = 0
+    while i < n {
+        out[i] = KFT_BYTE_BASE + (@read_u8(@ptr_add(src, i)) as i64)
+        i = i + 1
+    }
+}
+
+// Inverse of kft_encode_bytes; returns the count or -1 on a non-byte id.
+fn kft_decode_bytes(ids: *i64, n: i64, out: *u8) -> i64 {
+    var i: i64 = 0
+    while i < n {
+        let id = ids[i]
+        if id < KFT_BYTE_BASE or id >= KFT_BYTE_BASE + KFT_BYTE_COUNT { return -1 }
+        @write_u8(@ptr_add(out, i), (id - KFT_BYTE_BASE) as u8)
+        i = i + 1
+    }
+    return n
+}
+
+fn kft_pair_count(tokens: *i64, n: i64, left: i64, right: i64) -> i64 {
+    var c: i64 = 0
+    var i: i64 = 0
+    while i + 1 < n {
+        if tokens[i] == left and tokens[i + 1] == right { c = c + 1 }
+        i = i + 1
+    }
+    return c
+}
+
+// Learns up to n_merges merges from the corpus, writing left[r], right[r]
+// for rank r (new id = KFT_FIRST_MERGE + r). Returns the number learned.
+// Ties are broken by the smallest (left, right) id pair, so training is
+// deterministic.
+fn kft_train(corpus: *u8, n: i64, n_merges: i64, left: *i64, right: *i64) -> i64 {
+    let tokens = @malloc(8 * n) as *i64
+    defer @free(tokens as *u8)
+    kft_encode_bytes(corpus, n, tokens)
+    var len = n
+    var rank: i64 = 0
+    while rank < n_merges {
+        var best_l: i64 = 0
+        var best_r: i64 = 0
+        var best_c: i64 = 0
+        var i: i64 = 0
+        while i + 1 < len {
+            let l = tokens[i]
+            let r = tokens[i + 1]
+            let c = kft_pair_count(tokens, len, l, r)
+            let better = if best_c == 0 {
+                c > 0
+            } else {
+                c > best_c or (c == best_c and (l < best_l or (l == best_l and r < best_r)))
+            }
+            if better {
+                best_c = c
+                best_l = l
+                best_r = r
+            }
+            i = i + 1
+        }
+        if best_c == 0 { break }
+        left[rank] = best_l
+        right[rank] = best_r
+        // In-place merge of every non-overlapping occurrence.
+        var w: i64 = 0
+        var rd: i64 = 0
+        while rd < len {
+            if rd + 1 < len and tokens[rd] == best_l and tokens[rd + 1] == best_r {
+                tokens[w] = KFT_FIRST_MERGE + rank
+                rd = rd + 2
+                w = w + 1
+            } else {
+                tokens[w] = tokens[rd]
+                rd = rd + 1
+                w = w + 1
+            }
+        }
+        len = w
+        rank = rank + 1
+    }
+    return rank
+}
+
+fn kft_merge_rank(left: *i64, right: *i64, n_merges: i64, l: i64, r: i64) -> i64 {
+    var i: i64 = 0
+    while i < n_merges {
+        if left[i] == l and right[i] == r { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// Encodes with a learned merge table; returns the token count.
+fn kft_encode(corpus: *u8, n: i64, n_merges: i64, left: *i64, right: *i64, out: *i64) -> i64 {
+    kft_encode_bytes(corpus, n, out)
+    var len = n
+    while true {
+        var best_rank: i64 = n_merges
+        var best_i: i64 = -1
+        var i: i64 = 0
+        while i + 1 < len {
+            let r = kft_merge_rank(left, right, n_merges, out[i], out[i + 1])
+            if r >= 0 and r < best_rank {
+                best_rank = r
+                best_i = i
+            }
+            i = i + 1
+        }
+        if best_i < 0 { break }
+        out[best_i] = KFT_FIRST_MERGE + best_rank
+        i = best_i + 1
+        while i + 1 < len {
+            out[i] = out[i + 1]
+            i = i + 1
+        }
+        len = len - 1
+    }
+    return len
+}
+
+// Expands one id into bytes at data[w..]; merge r only references ranks
+// < r, whose expansions were written earlier in the buffer.
+fn kft_expand_into(id: i64, rank_limit: i64, start: *i64, len: *i64, data: *u8, w: i64, cap: i64) -> i64 {
+    if id >= KFT_BYTE_BASE and id < KFT_BYTE_BASE + KFT_BYTE_COUNT {
+        if w >= cap { return -1 }
+        @write_u8(@ptr_add(data, w), (id - KFT_BYTE_BASE) as u8)
+        return w + 1
+    }
+    let r = id - KFT_FIRST_MERGE
+    if r < 0 or r >= rank_limit { return -1 }
+    var pos = w
+    var i: i64 = 0
+    while i < len[r] {
+        if pos >= cap { return -1 }
+        @write_u8(@ptr_add(data, pos), @read_u8(@ptr_add(data, start[r] + i)))
+        pos = pos + 1
+        i = i + 1
+    }
+    return pos
+}
+
+// Materializes every merge id's byte expansion (rank order, so children
+// are ready before parents). Returns total expansion bytes or -1.
+fn kft_build_expansions(n_merges: i64, left: *i64, right: *i64, start: *i64, len: *i64, data: *u8, cap: i64) -> i64 {
+    var w: i64 = 0
+    var r: i64 = 0
+    while r < n_merges {
+        start[r] = w
+        w = kft_expand_into(left[r], r, start, len, data, w, cap)
+        if w < 0 { return -1 }
+        w = kft_expand_into(right[r], r, start, len, data, w, cap)
+        if w < 0 { return -1 }
+        len[r] = w - start[r]
+        r = r + 1
+    }
+    return w
+}
+
+// Decodes byte ids and merge ids back to bytes; control ids are refused
+// (-2) because they are not text. Returns the byte count or -1/-2.
+fn kft_decode(ids: *i64, n: i64, n_merges: i64, start: *i64, len: *i64, exp: *u8, out: *u8, cap: i64) -> i64 {
+    var w: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let id = ids[i]
+        if id >= KFT_BYTE_BASE and id < KFT_BYTE_BASE + KFT_BYTE_COUNT {
+            if w >= cap { return -1 }
+            @write_u8(@ptr_add(out, w), (id - KFT_BYTE_BASE) as u8)
+            w = w + 1
+        } elif id >= KFT_FIRST_MERGE and id < KFT_FIRST_MERGE + n_merges {
+            let r = id - KFT_FIRST_MERGE
+            var j: i64 = 0
+            while j < len[r] {
+                if w >= cap { return -1 }
+                @write_u8(@ptr_add(out, w), @read_u8(@ptr_add(exp, start[r] + j)))
+                w = w + 1
+                j = j + 1
+            }
+        } else {
+            return -2
+        }
+        i = i + 1
+    }
+    return w
+}
+
+#[test]
+fn kft_vocab_regions_match_table_6_exactly() {
+    @assert_eq(kft_region(-1), -1)
+    @assert_eq(kft_region(0), 0)
+    @assert_eq(kft_region(8), 0)
+    @assert_eq(kft_region(9), 1)
+    @assert_eq(kft_region(264), 1)
+    @assert_eq(kft_region(265), 2)
+    @assert_eq(kft_region(8191), 2)
+    @assert_eq(kft_region(8192), 3)
+    @assert_eq(kft_region(65535), 3)
+    @assert_eq(kft_region(65536), -1)
+    // The nine control names are distinct and non-empty.
+    var i: i64 = 0
+    while i < 9 {
+        @assert(kft_control_name(i) != "")
+        var j: i64 = i + 1
+        while j < 9 {
+            @assert(!(kft_control_name(i) == kft_control_name(j)))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    @assert(kft_control_name(9) == "")
+}
+
+#[test]
+fn kft_byte_fallback_round_trips_all_256_values() {
+    let src = @malloc(256) as *u8
+    let ids = @malloc(8 * 256) as *i64
+    let back = @malloc(256) as *u8
+    var i: i64 = 0
+    while i < 256 {
+        @write_u8(@ptr_add(src, i), i as u8)
+        i = i + 1
+    }
+    kft_encode_bytes(src, 256, ids)
+    i = 0
+    while i < 256 {
+        // Every id is in the byte region and keeps the byte's order.
+        @assert_eq(kft_region(ids[i]), 1)
+        @assert_eq(ids[i], 9 + i)
+        i = i + 1
+    }
+    @assert_eq(kft_decode_bytes(ids, 256, back), 256)
+    i = 0
+    while i < 256 {
+        @assert_eq(@read_u8(@ptr_add(back, i)), i as u8)
+        i = i + 1
+    }
+    @free(src as *u8) @free(ids as *u8) @free(back as *u8)
+}
+
+#[test]
+fn kft_bpe_training_shortens_and_round_trips() {
+    // A corpus with strongly skewed pairs so merges are unambiguous.
+    let text = "abababab abab ababab"
+    let n = text.len
+    let corpus = @malloc(n) as *u8
+    var i: i64 = 0
+    while i < n {
+        @write_u8(@ptr_add(corpus, i), (text[i] as u8))
+        i = i + 1
+    }
+    let left = @malloc(8 * 16) as *i64
+    let right = @malloc(8 * 16) as *i64
+    let ids = @malloc(8 * n) as *i64
+    let start = @malloc(8 * 16) as *i64
+    let len = @malloc(8 * 16) as *i64
+    let exp = @malloc(4 * n) as *u8
+    let back = @malloc(n) as *u8
+
+    let n_merges = kft_train(corpus, n, 8, left, right)
+    @assert(n_merges > 0)
+    // The most frequent pair is the byte ids of "ab" (9+97, 9+98).
+    @assert_eq(left[0], 9 + 97)
+    @assert_eq(right[0], 9 + 98)
+
+    let enc_len = kft_encode(corpus, n, n_merges, left, right, ids)
+    @assert(enc_len < n) // merges shorten the sequence
+    // Merge ids live above the byte region, never in the control region.
+    i = 0
+    while i < enc_len {
+        @assert(ids[i] >= KFT_BYTE_BASE)
+        @assert(kft_region(ids[i]) != 0)
+        i = i + 1
+    }
+
+    let total = kft_build_expansions(n_merges, left, right, start, len, exp, 4 * n)
+    @assert(total > 0)
+    @assert_eq(kft_decode(ids, enc_len, n_merges, start, len, exp, back, n), n)
+    i = 0
+    while i < n {
+        @assert_eq(@read_u8(@ptr_add(back, i)), @read_u8(@ptr_add(corpus, i)))
+        i = i + 1
+    }
+    // Control ids are not text and are refused by the decoder.
+    ids[0] = 3
+    @assert_eq(kft_decode(ids, 1, n_merges, start, len, exp, back, n), -2)
+    @free(corpus as *u8) @free(left as *u8) @free(right as *u8) @free(ids as *u8)
+    @free(start as *u8) @free(len as *u8) @free(exp as *u8) @free(back as *u8)
+}

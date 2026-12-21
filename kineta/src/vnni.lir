@@ -1,0 +1,102 @@
+// u8 x i8 VNNI sign correction with the S_W[o] epilogue (PDF Ch. 14.3).
+//
+// vpdpbusd multiplies UNSIGNED 8-bit activations by SIGNED 8-bit weights.
+// Feeding it signed activations reinterprets x < 0 as x + 256 and corrupts
+// the result. The exact algebraic fix, for every output channel o:
+//
+//   x~ = x + 128  in [0, 255]
+//   sum_k x_k w_k = vpdpbusd(x~, w) - 128 * sum_k w_k
+//                                                \____ S_W[o] ____/
+//
+// S_W[o] is precomputed once when the weights are packed; inference pays a
+// single subtraction in the epilogue. This module checks that identity
+// against an exact i64 reference on the real @vnni_dot_u8_i8 builtin (AVX-512
+// VNNI blob when the CPU allows it, scalar fallback otherwise).
+//
+// Lir note: reading an i8 element back with `as i64` zero-extends its low
+// byte (254 for -2) rather than sign-extending it; vnni_i8_signed performs
+// that extension explicitly, and the VNNI builtin itself interprets the
+// stored bytes as signed.
+
+fn vnni_i8_signed(v: i8) -> i64 {
+    let raw = v as i64
+    if raw >= 128 { return raw - 256 }
+    return raw
+}
+
+fn vnni_weight_row_sum(w: *i8, n: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        acc = acc + vnni_i8_signed(w[i])
+        i = i + 1
+    }
+    return acc
+}
+
+// Exact i64 reference dot product of the signed activations and weights.
+fn vnni_dot_ref(x: *i8, w: *i8, n: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        acc = acc + vnni_i8_signed(x[i]) * vnni_i8_signed(w[i])
+        i = i + 1
+    }
+    return acc
+}
+
+// The raw vpdpbusd result on x~ = x + 128 (no compensation).
+fn vnni_dot_raw(x: *i8, w: *i8, n: i64) -> i64 {
+    let xu = @malloc(8 * n) as *u8
+    defer @free(xu as *u8)
+    var i: i64 = 0
+    while i < n {
+        xu[i] = (x[i] as u8) ^ 0x80
+        i = i + 1
+    }
+    return @vnni_dot_u8_i8(xu, w, n) as i64
+}
+
+// The documented solution: vpdpbusd(x~, w) - S_W[o].
+fn vnni_dot_compensated(x: *i8, w: *i8, n: i64) -> i64 {
+    return vnni_dot_raw(x, w, n) - 128 * vnni_weight_row_sum(w, n)
+}
+
+#[test]
+fn vnni_signed_activations_are_exact_after_sw_compensation() {
+    const N: i64 = 64
+    let x = @malloc(8 * N) as *i8
+    let w = @malloc(8 * N) as *i8
+    var rng: i64 = 424242
+    var i: i64 = 0
+    while i < N {
+        x[i] = (kineta_rng_below(&rng, 255) - 127) as i8
+        w[i] = (kineta_rng_below(&rng, 255) - 127) as i8
+        i = i + 1
+    }
+    let want = vnni_dot_ref(x, w, N)
+    let got = vnni_dot_compensated(x, w, N)
+    @assert_eq(got, want)
+    // Without the epilogue the result is off by exactly 128 * sum(w).
+    let raw = vnni_dot_raw(x, w, N)
+    @assert_eq(raw - got, 128 * vnni_weight_row_sum(w, N))
+    @free(x as *u8) @free(w as *u8)
+}
+
+#[test]
+fn vnni_compensation_holds_for_a_tail_length_and_extreme_values() {
+    const N: i64 = 257 // not a multiple of the 64-lane kernel width
+    let x = @malloc(8 * N) as *i8
+    let w = @malloc(8 * N) as *i8
+    var i: i64 = 0
+    while i < N {
+        // Alternate the extremes: -128 activations and +/-127 weights.
+        let xv = if i % 2 == 0 { -128 } else { 127 }
+        let wv = if i % 3 == 0 { -127 } else { 127 }
+        x[i] = xv as i8
+        w[i] = wv as i8
+        i = i + 1
+    }
+    @assert_eq(vnni_dot_compensated(x, w, N), vnni_dot_ref(x, w, N))
+    @free(x as *u8) @free(w as *u8)
+}

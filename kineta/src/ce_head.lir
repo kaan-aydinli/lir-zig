@@ -1,0 +1,155 @@
+// Fused chunked cross-entropy with online LogSumExp (PDF Ch. 13.3, D4).
+//
+// The 65536-wide logits row is never materialized in HBM: each chunk of
+// V_chk vocabulary rows is scored into a small SRAM buffer, and the running
+// max/sum are updated with the standard online merge
+//     m_new = max(m_run, c_max)
+//     s_new = s_run * exp(m_run - m_new) + sum_j exp(c_j - m_new)
+// so the final loss is identical to the full-softmax CE (the monograph
+// measures |diff| = 0.00e0 bit-level; this reference asserts < 1e-12).
+// The target logit is picked up when its chunk is scored, so the target row
+// is read once, not twice.
+
+struct CeResult {
+    loss: f64
+    n_chunks: i64
+    peak_bytes: i64
+}
+
+// Reference: materialize all logits, then plain max-shifted softmax CE.
+fn ce_full_loss(logits: *f64, n: i64, target: i64) -> f64 {
+    var mx = logits[0]
+    var i: i64 = 1
+    while i < n {
+        if logits[i] > mx { mx = logits[i] }
+        i = i + 1
+    }
+    var sum: f64 = 0.0
+    i = 0
+    while i < n {
+        sum = sum + kineta_exp(logits[i] - mx)
+        i = i + 1
+    }
+    return mx + kineta_log(sum) - logits[target]
+}
+
+// Online merge of one chunk into (m_run, s_run); returns nothing and
+// updates through pointers, exactly the two lines the kernel keeps.
+fn ce_online_merge(m_run: *f64, s_run: *f64, c_max: f64, chunk_sum: f64) {
+    let m_new = if c_max > m_run[0] { c_max } else { m_run[0] }
+    s_run[0] = s_run[0] * kineta_exp(m_run[0] - m_new) + chunk_sum * kineta_exp(c_max - m_new)
+    m_run[0] = m_new
+}
+
+// h[D] activations, w[V x D] head rows, chunk vocab rows per iteration.
+fn ce_chunked_head(h: *f64, w: *f64, V: i64, D: i64, target: i64, chunk: i64) -> CeResult {
+    let buf = @malloc(8 * chunk) as *f64
+    defer @free(buf as *u8)
+    var m_run: f64 = -1e308
+    var s_run: f64 = 0.0
+    var tgt: f64 = 0.0
+    var off: i64 = 0
+    var n_chunks: i64 = 0
+    while off < V {
+        var cnt = V - off
+        if cnt > chunk { cnt = chunk }
+        var j: i64 = 0
+        while j < cnt {
+            var acc: f64 = 0.0
+            var d: i64 = 0
+            while d < D {
+                acc = acc + w[(off + j) * D + d] * h[d]
+                d = d + 1
+            }
+            buf[j] = acc
+            if off + j == target { tgt = acc }
+            j = j + 1
+        }
+        var c_max = buf[0]
+        j = 1
+        while j < cnt {
+            if buf[j] > c_max { c_max = buf[j] }
+            j = j + 1
+        }
+        var chunk_sum: f64 = 0.0
+        j = 0
+        while j < cnt {
+            chunk_sum = chunk_sum + kineta_exp(buf[j] - c_max)
+            j = j + 1
+        }
+        ce_online_merge(&m_run, &s_run, c_max, chunk_sum)
+        off = off + cnt
+        n_chunks = n_chunks + 1
+    }
+    return CeResult {
+        loss: m_run + kineta_log(s_run) - tgt,
+        n_chunks: n_chunks,
+        peak_bytes: chunk * 8
+    }
+}
+
+#[test]
+fn ce_chunked_is_the_full_softmax_loss_for_every_chunking() {
+    const V: i64 = 37
+    const D: i64 = 8
+    let w = @malloc(8 * V * D) as *f64
+    let h = @malloc(8 * D) as *f64
+    let logits = @malloc(8 * V) as *f64
+    var rng: i64 = 314
+    var i: i64 = 0
+    while i < V * D {
+        w[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    i = 0
+    while i < D {
+        h[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    var t: i64 = 0
+    while t < V {
+        var d: i64 = 0
+        var acc: f64 = 0.0
+        while d < D {
+            acc = acc + w[t * D + d] * h[d]
+            d = d + 1
+        }
+        logits[t] = acc
+        t = t + 1
+    }
+    let target: i64 = 11
+    let want = ce_full_loss(logits, V, target)
+    // Chunk sizes that divide V, that do not divide V, 1, and > V.
+    let sizes = [1, 5, 7, 37, 64]
+    for idx in 0..5 {
+        let chunk = sizes[idx]
+        let got = ce_chunked_head(h, w, V, D, target, chunk)
+        @assert(kineta_abs(got.loss - want) < 1e-12)
+        // The score buffer is chunk-sized: peak memory does not grow with V.
+        @assert_eq(got.peak_bytes, chunk * 8)
+        @assert_eq(got.n_chunks, (V + chunk - 1) / chunk)
+    }
+    @free(w as *u8) @free(h as *u8) @free(logits as *u8)
+}
+
+#[test]
+fn ce_online_merge_is_associative_over_chunks() {
+    // Merging chunks one by one equals one merge over their union.
+    let m: f64 = 1.25
+    let s: f64 = 3.5
+    let c1_max: f64 = 0.5
+    let c1_sum: f64 = 2.0
+    let c2_max: f64 = 2.0
+    let c2_sum: f64 = 4.0
+    var m1 = m
+    var s1 = s
+    ce_online_merge(&m1, &s1, c1_max, c1_sum)
+    ce_online_merge(&m1, &s1, c2_max, c2_sum)
+    var m2 = m
+    var s2 = s
+    let union_max = if c1_max > c2_max { c1_max } else { c2_max }
+    let union_sum = c1_sum * kineta_exp(c1_max - union_max) + c2_sum * kineta_exp(c2_max - union_max)
+    ce_online_merge(&m2, &s2, union_max, union_sum)
+    @assert(kineta_abs(m1 - m2) < 1e-15)
+    @assert(kineta_abs(s1 - s2) < 1e-15)
+}

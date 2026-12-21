@@ -477,7 +477,7 @@ fn extractBodies(source: []const u8, ir: *FieldIR, lines: *LineList) void {
     const alloc = std.heap.page_allocator;
     var open_name: ?[]const u8 = null;
     var depth: i32 = 0;
-    var body_buf = std.ArrayListUnmanaged(u8){};
+    var body_buf = std.ArrayListUnmanaged(u8).empty;
     var line_no: u32 = 1;
     var start: usize = 0;
     var i: usize = 0;
@@ -833,12 +833,9 @@ fn parseMorph(ir: *FieldIR, line: LogicalLine, sc: *LineScanner, head: Word) voi
     while (sc.next()) |w| {
         if (eql(w.text, "=<<")) {
             kind = .closed;
-        } else if (eql(w.text, ">>=")) {
-        } else if (eql(w.text, "=<>")) {
+        } else if (eql(w.text, ">>=")) {} else if (eql(w.text, "=<>")) {
             kind = .open;
-        } else if (eql(w.text, "<>=")) {
-        } else if (eql(w.text, "witnesses")) {
-        } else if (isIdentStart(w.text[0])) {
+        } else if (eql(w.text, "<>=")) {} else if (eql(w.text, "witnesses")) {} else if (isIdentStart(w.text[0])) {
             if (wcount < witnesses.len) {
                 witnesses[wcount] = w.text;
                 wcount += 1;
@@ -1305,10 +1302,7 @@ fn verifyProgram(text: []const u8) Verdict {
         return switch (err) {
             error.InvalidToken, error.InvalidSyntax, error.InvalidIntegerLiteral, error.UnsupportedFloatLiteral => .parse_failed,
             error.TooManyTokens, error.TooManyASTNodes, error.TooManySources, error.ImportNotFound => .parse_failed,
-            error.UndefinedFunctionCall, error.DuplicateDeclaration, error.UndefinedVariable,
-            error.UndefinedStruct, error.UnknownField, error.InvalidArgumentCount,
-            error.TooManyArguments, error.LoopControlOutsideLoop, error.InvalidAddressOf,
-            error.InvalidAssignmentTarget, error.TypeMismatch, error.TooManySymbols => .sema_failed,
+            error.UndefinedFunctionCall, error.DuplicateDeclaration, error.UndefinedVariable, error.UndefinedStruct, error.UnknownField, error.InvalidArgumentCount, error.TooManyArguments, error.LoopControlOutsideLoop, error.InvalidAddressOf, error.InvalidAssignmentTarget, error.TypeMismatch, error.TooManySymbols => .sema_failed,
             else => .ir_failed,
         };
     };

@@ -1,0 +1,223 @@
+// End-to-end integration tests for the KINETA reference model.
+//
+// This is a second test entry next to `tests.lir` because the compiler has a
+// fixed AST capacity and the full project plus the end-to-end model does not
+// fit in one compilation. It imports only the modules the model composes:
+//
+//   lir test kineta/src/e2e_tests.lir
+import "lib.lir"
+import "matrix.lir"
+import "tokenizer.lir"
+import "wsd.lir"
+import "fwht.lir"
+import "ce_head.lir"
+import "kv_cache.lir"
+import "arh.lir"
+import "mla.lir"
+import "monarch.lir"
+import "moe.lir"
+import "vnni.lir"
+import "alr.lir"
+import "layerskip.lir"
+import "optim.lir"
+import "pretrain.lir"
+import "e2e.lir"
+
+#[test]
+fn e2e_forward_runs_every_component_on_the_sphere() {
+    var m = e2e_make(2026)
+    e2e_reset(&m)
+    let h = @malloc(8 * E2E_D) as *f64
+    let logits = @malloc(8 * E2E_V) as *f64
+    @assert_eq(e2e_forward(&m, 9 + 107, 0, h), 0) // 'k'
+    @assert(kineta_abs(norm2(h, E2E_D) - @sqrt(E2E_D as f64)) < 1e-9)
+    e2e_logits(&m, h, logits)
+    var i: i64 = 0
+    while i < E2E_V {
+        @assert(logits[i] > -1e300)
+        i = i + 1
+    }
+    // The MLA layer advanced the KV cache exactly once.
+    @assert_eq(m.kv_len, 1)
+    // Bad token / position are rejected, not clamped.
+    @assert(e2e_forward(&m, E2E_V, 1, h) < 0)
+    @assert(e2e_forward(&m, 0, E2E_MAXT, h) < 0)
+    e2e_free(&m)
+    @free(h as *u8) @free(logits as *u8)
+}
+
+#[test]
+fn e2e_shortlist_keeps_the_full_head_argmax() {
+    var m = e2e_make(31)
+    e2e_reset(&m)
+    let h = @malloc(8 * E2E_D) as *f64
+    let logits = @malloc(8 * E2E_V) as *f64
+    let cand = @malloc(8 * 2 * E2E_ROWS) as *i64
+    let scores = @malloc(8 * 2 * E2E_ROWS) as *f64
+    var hits: i64 = 0
+    var trial: i64 = 0
+    while trial < 16 {
+        @assert_eq(e2e_forward(&m, 9 + trial, trial, h), 0)
+        e2e_logits(&m, h, logits)
+        let want = e2e_argmax(logits, E2E_V)
+        let n = e2e_shortlist(&m, h, cand, scores)
+        // Half of the vocabulary is scored (2 of 4 clusters), never all.
+        @assert_eq(n, 2 * E2E_ROWS)
+        let got = cand[e2e_argmax(scores, n)]
+        if got == want { hits = hits + 1 }
+        trial = trial + 1
+    }
+    // Measured 16/16: the clustered head keeps the exact argmax in the
+    // shortlist at reference scale. The production gate is >= 99.9%.
+    @assert_eq(hits, 16)
+    e2e_free(&m)
+    @free(h as *u8) @free(logits as *u8) @free(cand as *u8) @free(scores as *u8)
+}
+
+#[test]
+fn e2e_zero_bp_training_reduces_the_loss() {
+    var m = e2e_make(77)
+    let text = "kineta kineta"
+    let corpus = @malloc(text.len) as *u8
+    let ids = @malloc(8 * text.len) as *i64
+    let read_before = @malloc(8 * E2E_D * E2E_D) as *f64
+    var i: i64 = 0
+    while i < text.len {
+        @write_u8(@ptr_add(corpus, i), (text[i] as u8))
+        i = i + 1
+    }
+    kft_encode_bytes(corpus, text.len, ids)
+    ls_copy(read_before, m.w_read, E2E_D * E2E_D)
+    let first = e2e_train_step(&m, ids, text.len, 0.05)
+    var last = first
+    var k: i64 = 0
+    while k < 12 {
+        last = e2e_train_step(&m, ids, text.len, 0.05)
+        k = k + 1
+    }
+    // Local PC updates (no global backward graph) reduce the CE loss.
+    @assert(last < first * 0.9)
+    // ... and they really changed the layer readouts, not only the head.
+    var changed: i64 = 0
+    i = 0
+    while i < E2E_D * E2E_D {
+        if m.w_read[i] != read_before[i] { changed = changed + 1 }
+        i = i + 1
+    }
+    @assert(changed > 0)
+    e2e_free(&m)
+    @free(corpus as *u8) @free(ids as *u8) @free(read_before as *u8)
+}
+
+#[test]
+fn e2e_shadow_rollback_is_bit_exact() {
+    var m = e2e_make(5)
+    e2e_reset(&m)
+    const N: i64 = E2E_L * E2E_H * E2E_DH * E2E_DH
+    let h = @malloc(8 * E2E_D) as *f64
+    let hd = @malloc(8 * E2E_D) as *f64
+    let hc = @malloc(8 * E2E_D) as *f64
+    let before = @malloc(8 * N) as *f64
+    let after = @malloc(8 * N) as *f64
+    @assert_eq(e2e_forward(&m, 9 + 65, 0, h), 0)
+    ls_copy(before, m.arh_state, N)
+    // Draft run on the committed state.
+    e2e_shadow_save_all(&m)
+    ls_copy(hd, h, E2E_D)
+    e2e_run_layers(&m, 0, 2, 1, hd)
+    ls_copy(after, m.arh_state, N)
+    // Rejected draft: restore by pointer copy.
+    e2e_shadow_restore_all(&m)
+    var i: i64 = 0
+    while i < N {
+        @assert(m.arh_state[i] == before[i]) // bit-exact, no inversion drift
+        i = i + 1
+    }
+    // A clean replay from the restored state is bit-identical to the draft.
+    ls_copy(hc, h, E2E_D)
+    e2e_run_layers(&m, 0, 2, 1, hc)
+    i = 0
+    while i < E2E_D {
+        @assert(hd[i] == hc[i])
+        i = i + 1
+    }
+    i = 0
+    while i < N {
+        @assert(m.arh_state[i] == after[i])
+        i = i + 1
+    }
+    e2e_free(&m)
+    @free(h as *u8) @free(hd as *u8) @free(hc as *u8)
+    @free(before as *u8) @free(after as *u8)
+}
+
+#[test]
+fn e2e_generation_uses_the_cache_and_commits_the_head_once() {
+    var m = e2e_make(2027)
+    let prompt = @malloc(8 * 4) as *i64
+    let out = @malloc(8 * 5) as *i64
+    let out2 = @malloc(8 * 5) as *i64
+    // "kine" as KFT byte ids.
+    prompt[0] = 9 + 107
+    prompt[1] = 9 + 105
+    prompt[2] = 9 + 110
+    prompt[3] = 9 + 101
+    let used = e2e_generate(&m, prompt, 4, out, 5)
+    // 4 prompt + 5 generated positions, one MLA cache write each.
+    @assert_eq(used, 9)
+    @assert_eq(m.kv_len, 9)
+    var k: i64 = 0
+    while k < 5 {
+        @assert(out[k] >= 0 and out[k] < E2E_V)
+        k = k + 1
+    }
+    // Deterministic: the same prompt gives the same tokens.
+    let used2 = e2e_generate(&m, prompt, 4, out2, 5)
+    @assert_eq(used2, 9)
+    k = 0
+    while k < 5 {
+        @assert_eq(out[k], out2[k])
+        k = k + 1
+    }
+    // ALR: one LM-head commit, between 1 and 3 latent steps.
+    let h = @malloc(8 * E2E_D) as *f64
+    let steps = @malloc(8) as *i64
+    let commits = @malloc(8) as *i64
+    @assert_eq(e2e_forward(&m, prompt[0], 0, h), 0)
+    let tok = e2e_predict(&m, h, steps, commits)
+    @assert(tok >= 0 and tok < E2E_V)
+    @assert_eq(commits[0], 1)
+    @assert(steps[0] >= 1 and steps[0] <= 3)
+    e2e_free(&m)
+    @free(prompt as *u8) @free(out as *u8) @free(out2 as *u8)
+    @free(h as *u8) @free(steps as *u8) @free(commits as *u8)
+}
+
+#[test]
+fn e2e_sliding_window_cache_handles_long_positions() {
+    var m = e2e_make(41)
+    e2e_reset(&m)
+    let h = @malloc(8 * E2E_D) as *f64
+    // More tokens than the ring window: the cache wraps without overflowing.
+    var pos: i64 = 0
+    while pos < E2E_WIN + 8 {
+        @assert_eq(e2e_forward(&m, 9 + (pos % 26), pos, h), 0)
+        pos = pos + 1
+    }
+    @assert_eq(m.kv_len, E2E_WIN + 8)
+    // The last valid absolute position still has a RoPE table entry; the one
+    // past it is rejected instead of reading out of bounds.
+    e2e_reset(&m)
+    @assert_eq(e2e_forward(&m, 9 + 107, E2E_MAXT - 1, h), 0)
+    var sum: f64 = 0.0
+    var i: i64 = 0
+    while i < E2E_D {
+        @assert(h[i] == h[i])
+        sum = sum + h[i] * h[i]
+        i = i + 1
+    }
+    @assert(sum > 0.0)
+    @assert(e2e_forward(&m, 9 + 107, E2E_MAXT, h) < 0)
+    e2e_free(&m)
+    @free(h as *u8)
+}

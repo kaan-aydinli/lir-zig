@@ -1,0 +1,70 @@
+// KINETA reference CLI (PDF v0.9-Velocity components in plain Lir).
+//
+// Subcommands mirror the monograph's verify surface at reference scale:
+//   kineta verify        15-gate table (PASS/FAIL/SKIP/PARTIAL + metric)
+//   kineta tensor        64-byte ArchConfig round trip + invariants
+//   kineta fwht          H_512 orthogonality (Parseval + involution)
+//   kineta wsd           learning-rate schedule checkpoints
+import "all.lir"
+
+fn main() -> i64 {
+    let cmd = if @argc() >= 2 { @argv(1) } else { "tensor" }
+    if @string_eq(cmd, "verify") {
+        const N: i64 = 15
+        let ids = @malloc(8 * N) as *i64
+        let status = @malloc(8 * N) as *i64
+        let metrics = @malloc(8 * N) as *f64
+        let thresholds = @malloc(8 * N) as *f64
+        let notes = @malloc(8 * N) as *i64
+        let n = verify_all(ids, status, metrics, thresholds, notes, N)
+        verify_print(ids, status, metrics, thresholds, notes, n)
+        let code = verify_exit_code(status, n)
+        @free(ids as *u8) @free(status as *u8) @free(metrics as *u8)
+        @free(thresholds as *u8) @free(notes as *u8)
+        return code
+    }
+    if @string_eq(cmd, "alrbench") {
+        let r = ab_run(2026, 200, 200)
+        print("direct_acc=") printFloat(r.direct_acc) println("")
+        print("discrete_acc=") printFloat(r.discrete_acc) println("")
+        print("latent_acc=") printFloat(r.latent_acc) println("")
+        print("alr_acc=") printFloat(r.alr_acc) println("")
+        print("alr_steps=") printFloat(r.alr_steps) println("")
+        print("discrete_dram=") printFloat(r.discrete_dram) println("")
+        print("latent_dram=") printFloat(r.latent_dram) println("")
+        print("alr_dram=") printFloat(r.alr_dram) println("")
+        print("savings_vs_discrete=") printFloat(r.savings_vs_discrete) println("")
+        print("savings_vs_latent=") printFloat(r.savings_vs_latent) println("")
+        return 0
+    }
+    if @string_eq(cmd, "fwht") {
+        let v = @malloc(8 * 512) as *f64
+        var i: i64 = 0
+        while i < 512 {
+            v[i] = ((i * 37) % 101) as f64 - 50.0
+            i = i + 1
+        }
+        let before = kineta_vec_norm_sq(v, 512)
+        if (fwht_normalized(v, 512) != 0) { return 1 }
+        let after = kineta_vec_norm_sq(v, 512)
+        if (fwht_normalized(v, 512) != 0) { return 1 }
+        let roundtrip = kineta_vec_norm_sq(v, 512)
+        printFloat(before) println("")
+        printFloat(after) println("")
+        printFloat(roundtrip) println("")
+        @free(v as *u8)
+        return 0
+    }
+    if @string_eq(cmd, "wsd") {
+        printFloat(wsd_lr(10, 1000, 100, 900, 6e-4, 6e-5)) println("")
+        printFloat(wsd_lr(500, 1000, 100, 900, 6e-4, 6e-5)) println("")
+        printFloat(wsd_lr(1000, 1000, 100, 900, 6e-4, 6e-5)) println("")
+        return 0
+    }
+    var cfg = arch_config_alite()
+    let rc = arch_config_validate(&cfg)
+    printInt(arch_get_u32(&cfg, 0))
+    printInt(arch_get_u16(&cfg, 0x18 - 8))
+    printInt(rc)
+    return rc
+}

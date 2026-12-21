@@ -54,7 +54,8 @@ lir explain ai                  # the same guidance, in the terminal
 
 `keywords` is the complete reserved-word list, taken from the lexer's own table
 (71 words, including words that are reserved but unimplemented: `async`,
-`await`, `unsafe`, `asm`, `extern`, `mod`, `i128`, `u128`, `where`, …). Never
+`await`, `unsafe`, `asm`, `mod`, `i128`, `u128`, `where`, …). `extern` is now accepted
+for body-less `extern "C" fn` declarations. Never
 emit one of these as an identifier, parameter, field or function name.
 `lir lang --keywords` prints the same list (tab-separated with the token kind);
 `lir lang --keywords --json` returns `lir.keywords.v1`.
@@ -76,7 +77,7 @@ Common habits from other ecosystems that this compiler rejects are a frequent
 cause of wasted generation attempts — see
 `lir explain limitations` and `--status=unsupported`:
 
-`async/await`, `unsafe { }`, `asm(...)`, `extern fn`, `mod x`, `i128`, `char`,
+`async/await`, `unsafe { }`, `asm(...)`, `mod x`, `i128`, `char`,
 nested `fn`, `fn(x){}` closures, labelled loops, `for i, v in arr`,
 `a[..]` slicing, `{x:#x}` format specs, struct-typed struct fields, nested
 indexing such as `a[1][0]` without an intermediate binding, `not x`,

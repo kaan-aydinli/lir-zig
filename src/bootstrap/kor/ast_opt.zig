@@ -388,7 +388,7 @@ pub const Optimizer = struct {
         }
         const left = self.ast.nodes[node.child0];
         const right = self.ast.nodes[node.child1];
-        const op: TokenKind = @enumFromInt(node.op);
+        const op: TokenKind = @fromBackingInt(@intCast(node.op));
 
         // ── Full constant folding: int_literal OP int_literal ──
         if (left.kind == .int_literal and right.kind == .int_literal) {
@@ -443,7 +443,7 @@ pub const Optimizer = struct {
                 .minus => {
                     if (a == 0) {
                         // 0 - x → -(x)
-                        self.ast.nodes[idx] = .{ .kind = .unary_expr, .line = node.line, .child0 = node.child1, .op = @intFromEnum(TokenKind.minus) };
+                        self.ast.nodes[idx] = .{ .kind = .unary_expr, .line = node.line, .child0 = node.child1, .op = @backingInt(TokenKind.minus) };
                         changed.* = true;
                         return;
                     }
@@ -558,7 +558,7 @@ pub const Optimizer = struct {
                         .line = node.line,
                         .child0 = node.child1,
                         .child1 = self.makeIntLiteral(node.line, shift_amt),
-                        .op = @intFromEnum(TokenKind.lshift),
+                        .op = @backingInt(TokenKind.lshift),
                     };
                     changed.* = true;
                     return;
@@ -573,7 +573,7 @@ pub const Optimizer = struct {
                         .line = node.line,
                         .child0 = node.child0,
                         .child1 = self.makeIntLiteral(node.line, shift_amt),
-                        .op = @intFromEnum(TokenKind.lshift),
+                        .op = @backingInt(TokenKind.lshift),
                     };
                     changed.* = true;
                     return;
@@ -593,7 +593,7 @@ pub const Optimizer = struct {
                         .line = node.line,
                         .child0 = node.child0,
                         .child1 = self.makeIntLiteral(node.line, shift_amt),
-                        .op = @intFromEnum(TokenKind.rshift),
+                        .op = @backingInt(TokenKind.rshift),
                     };
                     changed.* = true;
                     return;
@@ -618,7 +618,7 @@ pub const Optimizer = struct {
         const node = self.ast.nodes[idx];
         if (node.child0 == 0) return;
         const inner = self.ast.nodes[node.child0];
-        const op: TokenKind = @enumFromInt(node.op);
+        const op: TokenKind = @fromBackingInt(@intCast(node.op));
 
         // !int_literal or -int_literal
         if (inner.kind == .int_literal) {
@@ -942,7 +942,7 @@ pub const Optimizer = struct {
         switch (n.kind) {
             .int_literal, .string_literal, .identifier => return true,
             .binary_expr => {
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 if (op == .slash or op == .percent) {
                     // Division/modulo can trap with SIGFPE on divisor==0 or MIN_INT/-1
                     const rhs = self.ast.nodes[n.child1];

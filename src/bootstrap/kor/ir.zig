@@ -225,6 +225,10 @@ pub const IROp = enum {
     call_argc,
     call_argv,
     call_time_ns,
+    call_work_item_id, // accelerator work-item / lane id; host backends return 0
+    call_local_id, // accelerator local (work-group lane) id; host backends return 0
+    call_group_id, // accelerator work-group id; host backends return 0
+    call_barrier, // accelerator work-group barrier; host backends are a no-op
     // Struct
     struct_decl, // no-op at runtime
     field_access, // dest = *(src1 + field_offset)
@@ -350,6 +354,46 @@ pub const IROp = enum {
     // Same dims validation as the forward; the gradient arrays must not alias
     // the inputs or each other.
     win_attn_bwd_f64,
+    // `@vnni_dot_u8_i8(x, w, n)` -> i64 holding the exact i32 dot product
+    // sum_i (u8)x[i] * (i8)w[i], i in [0, n). This is the instruction-level
+    // contract of AVX-512_VNNI `vpdpbusd` (unsigned activations x signed
+    // weights), without the instruction: signed Lir activations are carried
+    // by the caller as x[i] + 128 in u8 lanes, and the caller subtracts the
+    // precomputed row-sum compensation S_W[o] = 128 * sum_k w[o,k] itself
+    // (see the vnni_dot feature in `lir lang`).
+    //
+    // n < 0 traps on every backend. The x/w spans [ptr, ptr+n) must be live
+    // memory: the native emitter span-checks both before the kernel runs,
+    // the VM faults through its checked readers, and the C/Wasm bodies rely
+    // on their checked loads. The accumulation is i32 wrapping, matching the
+    // hardware's per-dword accumulator exactly, so all four backends agree
+    // bit for bit even when the true sum overflows i32.
+    //
+    // Side-effecting like gemm_f64: it reads memory the optimizer cannot see
+    // through, so it may not be deleted, moved across a store, or have a
+    // load forwarded across it.
+    call_vnni_dot,
+    // `@wgmma_m64n32k16_f32_f16(desc_a, desc_b, acc, scale_d)` -> 0 (i64).
+    // One Hopper warpgroup MMA step in PTX form:
+    // `wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16` with .f32
+    // accumulator fragment acc[0..16] (this thread's fragment, read and
+    // written back), A/B core-matrix descriptors as opaque i64 descriptor
+    // words, and scale_d a compile-time 0/1 (the PTX operand is an
+    // immediate). NVPTX backend only: every host backend rejects the op at
+    // compile time (error.UnsupportedWgmma) instead of guessing at fragment
+    // layouts it cannot run, and the VM traps if it somehow executes one.
+    call_wgmma_mma,
+    // Hopper cluster / distributed shared memory (PTX sm_90a):
+    //   @cluster_sync()                  -> barrier.cluster.arrive/wait
+    //   @dsmem_map(addr, rank)           -> mapa.shared::cluster.u64
+    //   @dsmem_store_f32(addr, value)
+    //   @dsmem_load_f32(addr)
+    // NVPTX backend only; host backends reject the module (error.UnsupportedDsemem)
+    // and the VM traps instead of pretending to have a cluster.
+    call_cluster_sync,
+    call_dsmem_map,
+    call_dsmem_store_f32,
+    call_dsmem_load_f32,
     // Nop
     nop,
 
@@ -395,6 +439,12 @@ pub const IROp = enum {
             .register_region,
             .unregister_region,
             .gemm_f64,
+            .call_vnni_dot,
+            .call_wgmma_mma,
+            .call_cluster_sync,
+            .call_dsmem_map,
+            .call_dsmem_store_f32,
+            .call_dsmem_load_f32,
             .ce_head_f64,
             .swiglu_fwd_f64,
             .swiglu_bwd_f64,
@@ -466,6 +516,10 @@ pub const IROp = enum {
             .call_mutex_lock,
             .call_mutex_unlock,
             .call_time_ns,
+            .call_work_item_id,
+            .call_local_id,
+            .call_group_id,
+            .call_barrier,
             .field_store,
             .deref_store,
             .store_mem,
@@ -537,8 +591,8 @@ pub const IRInst = struct {
     callee_fn_idx: i32 = -1, // resolved IRFn index for O(1) dispatch & method calls
     target_block: u16 = 0, // for jump / cond_jump
     alt_block: u16 = 0, // for cond_jump (false branch)
-    args: [8]u16 = .{0} ** 8, // argument virtual registers (up to 8 args, or phi incoming vregs)
-    phi_blocks: [8]u16 = .{0} ** 8, // incoming block index for each phi operand
+    args: [8]u16 = @splat(0), // argument virtual registers (up to 8 args, or phi incoming vregs)
+    phi_blocks: [8]u16 = @splat(0), // incoming block index for each phi operand
     arg_count: u8 = 0,
     slot: u16 = 0, // stack slot for load_local / store_local / addr_of / alloca
     field_offset: u16 = 0, // for field_access / field_store
@@ -562,7 +616,11 @@ pub const IRInst = struct {
 
 pub const MAX_INSTS_PER_BLOCK: u32 = 384;
 pub const MAX_BLOCKS_PER_FN: u32 = 192;
-pub const MAX_FNS: u32 = 320;
+pub const MAX_FNS: u32 = 360; // IRModule stays below INT32_MAX bytes (see COMPILER_ARCHITECTURE)
+/// Highest vreg index a function may use. Every optimizer table and backend
+/// array is sized MAX_VREG_COUNT + 2; the verifier rejects anything above it
+/// instead of letting a pass silently skip (and delete) high-numbered defs.
+pub const MAX_VREG_COUNT: u32 = 8190;
 
 /// Basic block: a sequence of instructions ending with a terminator
 pub const IRBlock = struct {
@@ -571,13 +629,86 @@ pub const IRBlock = struct {
     inst_count: u16 = 0,
 };
 
+/// Compile-time accelerator annotations attached to one function by the
+/// `@kernel` / `@simd` / `@vnni` / `@wgmma` attribute spellings (and by the
+/// equivalent `#[kernel(...)]` family). Zero means "not annotated"; every
+/// backend that cannot honor an annotation either ignores it as a documented
+/// hint (`@simd` width, `@vnni` attribute on host backends) or rejects the
+/// program at compile time (`@wgmma` outside NVPTX, a called `extern` fn on
+/// native ELF/Wasm). `is_extern` marks a body-less `extern "C" fn` declaration:
+/// the IRFn exists for signature purposes and has zero blocks.
+pub const AccelInfo = struct {
+    is_extern: bool = false,
+    /// bit0 `@fuse`, bit1 `@fuse_opt`: the function is explicitly marked as
+    /// a fusion stage, so the inliner treats it as eligible up to the
+    /// documented forced-fusion budget.
+    fuse: u8 = 0,
+    is_kernel: bool = false,
+    /// Thread-block cluster width (`@kernel(cluster = N)`), 1..16; 0 with
+    /// is_kernel means "no cluster requested".
+    kernel_cluster: u32 = 0,
+    /// Shared-memory budget in bytes (`@kernel(smem_max = 228KB)`), already
+    /// expanded by the parser's KB/MB suffixes and checked against the
+    /// 228 KiB/SM Hopper limit there.
+    kernel_smem_bytes: u32 = 0,
+    /// Requested SIMD lane width (`@simd(N)`), a power of two in 4..64;
+    /// 0 = not requested. The native vectorizer uses it as the minimum trip
+    /// count for loops it vectorizes in this function.
+    simd_width: u32 = 0,
+    /// `@vnni` attribute: the function asks for VNNI lowering of the
+    /// `@vnni_dot_u8_i8` calls inside it. On x86-64 the dot intrinsic is
+    /// dispatched to the AVX-512_VNNI blob whenever the CPU/OS support it
+    /// (the attribute itself changes no codegen; it documents intent and is
+    /// what `lir ir` reports).
+    is_vnni: bool = false,
+    /// `@wgmma(...)` attribute: this kernel issues warpgroup MMAs. Rejected
+    /// by the parser unless `@kernel` is also present.
+    is_wgmma: bool = false,
+    /// `@unroll(N)` hint for the counted-loop unroller: 1 keeps loops rolled,
+    /// 2..8 requests exactly N repetitions, 0 = optimizer heuristic.
+    unroll_factor: u32 = 0,
+    /// Declared wgmma tile shape (`@wgmma(m = 64, n = 32, k = 16)`); zeros
+    /// mean the intrinsic's fixed m64n32k16 shape.
+    wgmma_m: u32 = 0,
+    wgmma_n: u32 = 0,
+    wgmma_k: u32 = 0,
+
+    pub fn any(self: AccelInfo) bool {
+        return self.is_extern or self.is_kernel or self.simd_width != 0 or
+            self.is_vnni or self.is_wgmma or self.unroll_factor != 0;
+    }
+};
+
+/// Raw `parser.TypeTag` ordinals carried on IRFn so the C bridge and the
+/// NVPTX emitter can recover declared signatures (IR otherwise erases types
+/// to 64-bit vregs). Values must stay in sync with parser.TypeTag.
+pub const Tag = struct {
+    pub const none: u8 = 0;
+    pub const i64_t: u8 = 1;
+    pub const bool_: u8 = 2;
+    pub const string: u8 = 3;
+    pub const void_t: u8 = 4;
+    pub const ptr: u8 = 5;
+    pub const i8_t: u8 = 7;
+    pub const i16_t: u8 = 8;
+    pub const i32_t: u8 = 9;
+    pub const isize_t: u8 = 10;
+    pub const u8_t: u8 = 11;
+    pub const u16_t: u8 = 12;
+    pub const u32_t: u8 = 13;
+    pub const u64_t: u8 = 14;
+    pub const usize_t: u8 = 15;
+    pub const f32_t: u8 = 19;
+    pub const f64_t: u8 = 20;
+};
+
 /// IR function
 pub const IRFn = struct {
     name_start: u32,
     name_len: u32,
     source_id: u16 = 0,
     owner_struct_plus1: u32 = 0,
-    param_slots: [8]u32 = .{0} ** 8,
+    param_slots: [8]u32 = @splat(0),
     param_count: u32 = 0,
     // Bit pi is set when parameter pi has a pointer-like declared type
     // (pointer, string, struct, array, map, chan, fn, tuple, or unknown -
@@ -598,12 +729,27 @@ pub const IRFn = struct {
     // their per-access checks. 0 (no struct params) whenever sema info is
     // unavailable - the conservative default that emits no guards.
     param_struct_mask: u8 = 0,
+    // Declared parameter/return types as raw parser.TypeTag ordinals (see
+    // Tag above), filled by IRGen from the AST param nodes and the fn_decl
+    // return tag. Index pi describes param_slots[pi]; Tag.i64_t is the
+    // conservative default for synthetic functions (closures, wrappers),
+    // whose extra env slot also reads as i64.
+    param_tags: [8]u8 = @splat(Tag.i64_t),
+    // Pointer element tags parallel to param_tags (parser elem_type of the
+    // param node): *u8 -> Tag.u8_t, *f64 -> Tag.f64_t, plain *T -> Tag.none.
+    // The C bridge needs them to prototype extern signatures precisely.
+    param_elem_tags: [8]u8 = @splat(Tag.none),
+    ret_tag: u8 = Tag.i64_t,
+    ret_elem_tag: u8 = Tag.none,
+    // @kernel/@simd/@vnni/@wgmma annotations and extern-ness, copied from
+    // the AST accel table by IRGen.
+    accel: AccelInfo = .{},
     blocks: [MAX_BLOCKS_PER_FN]IRBlock = undefined,
     block_count: u16 = 0,
     total_locals: u32 = 0,
     vreg_count: u16 = 1,
     ast_idx: u32 = 0,
-    local_addr_taken: [256]bool = .{false} ** 256,
+    local_addr_taken: [256]bool = @splat(false),
 };
 
 pub const StructInfo = struct {
@@ -626,7 +772,7 @@ pub const IRModule = struct {
     string_offsets: [512]u32 = undefined,
     string_lens: [512]u32 = undefined,
     string_hashes: [512]u64 = undefined,
-    string_hash_slots: [1024]u16 = .{0} ** 1024,
+    string_hash_slots: [1024]u16 = @splat(0),
     string_count: u32 = 0,
     string_overflowed: bool = false,
     // Struct definitions (carried through from AST)
@@ -658,6 +804,11 @@ pub const IRModule = struct {
         f.param_count = 0;
         f.param_ptr_mask = 0xFF;
         f.param_struct_mask = 0;
+        @memset(&f.param_tags, Tag.i64_t);
+        @memset(&f.param_elem_tags, Tag.none);
+        f.ret_tag = Tag.i64_t;
+        f.ret_elem_tag = Tag.none;
+        f.accel = .{};
         f.block_count = 0;
         f.total_locals = 0;
         f.vreg_count = 1;
@@ -750,12 +901,27 @@ pub const IRModule = struct {
                 fsrc[f.name_start..][0..f.name_len]
             else
                 "<fn>";
-            try writer.print("FN {s} (params={d}, locals={d}, blocks={d}):\n", .{
+            try writer.print("FN {s} (params={d}, locals={d}, blocks={d}", .{
                 fn_name,
                 f.param_count,
                 f.total_locals,
                 f.block_count,
             });
+            if (f.accel.any()) {
+                try writer.print(" accel:{s}{s}{s}{s}", .{
+                    if (f.accel.is_extern) " extern" else "",
+                    if (f.accel.is_kernel) " kernel" else "",
+                    if (f.accel.is_vnni) " vnni" else "",
+                    if (f.accel.is_wgmma) " wgmma" else "",
+                });
+                if (f.accel.kernel_cluster != 0) try writer.print(" cluster={d}", .{f.accel.kernel_cluster});
+                if (f.accel.kernel_smem_bytes != 0) try writer.print(" smem={d}", .{f.accel.kernel_smem_bytes});
+                if (f.accel.simd_width != 0) try writer.print(" simd={d}", .{f.accel.simd_width});
+                if (f.accel.wgmma_m != 0 or f.accel.wgmma_n != 0 or f.accel.wgmma_k != 0)
+                    try writer.print(" wgmma_shape={d}x{d}x{d}", .{ f.accel.wgmma_m, f.accel.wgmma_n, f.accel.wgmma_k });
+                if (f.accel.unroll_factor != 0) try writer.print(" unroll={d}", .{f.accel.unroll_factor});
+            }
+            try writer.print("):\n", .{});
             var bi: u16 = 0;
             while (bi < f.block_count) : (bi += 1) {
                 const b = &f.blocks[bi];
@@ -772,11 +938,11 @@ pub const IRModule = struct {
 
     pub fn dumpModule(self: *const IRModule, source: []const u8) void {
         var buf: [256 << 10]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        self.formatModule(source, fbs.writer()) catch |err| {
+        var fbs = std.Io.Writer.fixed(&buf);
+        self.formatModule(source, &fbs) catch |err| {
             std.debug.print("\n[ir dump truncated: {s}]\n", .{@errorName(err)});
         };
-        util.printStr(fbs.getWritten());
+        util.printStr(fbs.buffered());
     }
 };
 
@@ -806,6 +972,8 @@ fn formatInst(inst: IRInst, module: *const IRModule, source: []const u8, writer:
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => try writer.print("v{d} = {s} v{d}, v{d}\n", .{ inst.dest, @tagName(inst.op), inst.src1, inst.src2 }),
         .f64_to_bits, .f64_from_bits => try writer.print("v{d} = {s} v{d}\n", .{ inst.dest, @tagName(inst.op), inst.args[0] }),
         .gemm_f64 => try writer.print("v{d} = gemm_f64 a=v{d} b=v{d} c=v{d} m=v{d} k=v{d} n=v{d} flags=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
+        .call_vnni_dot => try writer.print("v{d} = vnni_dot_u8_i8 x=v{d} w=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] }),
+        .call_wgmma_mma => try writer.print("v{d} = wgmma_m64n32k16 desc_a=v{d} desc_b=v{d} acc=v{d} scale_d=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3] }),
         .ce_head_f64 => try writer.print("v{d} = ce_head_f64 h2=v{d} head=v{d} targets=v{d} dhead=v{d} dh2=v{d} n_pos=v{d} meta=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] }),
         .swiglu_fwd_f64 => try writer.print("v{d} = swiglu_fwd_f64 g=v{d} u=v{d} out=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3] }),
         .swiglu_bwd_f64 => try writer.print("v{d} = swiglu_bwd_f64 da=v{d} g=v{d} u=v{d} dg=v{d} du=v{d} n=v{d}\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5] }),

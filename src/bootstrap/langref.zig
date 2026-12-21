@@ -350,6 +350,43 @@ pub const features = [_]Feature{
         .avoid = "import MyLib (PascalCase), import lib.rs",
     },
     .{
+        .name = "module",
+        .category = .declaration,
+        .status = .supported,
+        .syntax = "module kineta::pretrain_fused;",
+        .notes = "Names the namespace of a source file (the natural-Lir spelling used by the KINETA monograph). At most one module per file and module paths are unique across the compilation. Functions declared in the file stay callable unqualified and additionally resolve through the qualified path (`kineta::pretrain_fused::f()`). It creates no privacy: `pub` is still ignored.",
+        .example =
+        \\module demo::math;
+        \\fn double(x: i64) -> i64 { return x * 2 }
+        \\fn main() -> i64 {
+        \\    return demo::math::double(21) - 42
+        \\}
+        ,
+        .avoid = "module a::b { ... } blocks (only the file-level declaration form exists)",
+    },
+    .{
+        .name = "attr_fuse",
+        .category = .attribute,
+        .status = .supported,
+        .syntax = "@fuse(rmsnorm, monarch_m1)\nfn stage(...) { ... }",
+        .notes = "Marks a function as a fusion stage. The KOR-Opt inliner treats it as eligible up to the forced-fusion budget (200 instructions) even with several call sites, so the stage is fused into its callers instead of remaining a call. The argument list names the stages being fused and is validated structurally. @fuse_opt(...) is the same for optimizer epilogues. It does not emit one machine kernel for the named pipeline: that is the backend's job and is not implied.",
+        .example =
+        \\@fuse(arith_chain)
+        \\fn stage(x: i64) -> i64 {
+        \\    var a = x
+        \\    a = a * 3 + 1
+        \\    a = a * 3 + 2
+        \\    return a
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let n = @argc()
+        \\    return stage(n) + stage(n + 1)
+        \\}
+        ,
+        .avoid = "@fuse on a function with calls, phi nodes or more than 8 blocks (the inliner still refuses)",
+    },
+    .{
         .name = "pub",
         .category = .declaration,
         .status = .legacy,
@@ -370,10 +407,111 @@ pub const features = [_]Feature{
     .{
         .name = "extern_ffi",
         .category = .declaration,
-        .status = .unsupported,
-        .syntax = "extern fn puts(s: string) -> i64",
-        .notes = "There is no C FFI declaration syntax yet. Use the @syscall/@open/@write family, or compile with --emit-c and link in C.",
-        .avoid = "extern fn / extern \"C\" blocks",
+        .status = .partial,
+        .syntax = "extern \"C\" fn puts(s: string) -> i32",
+        .notes = "A body-less C-ABI declaration. The C11 backend emits a real C prototype and links it (the only backend that can run a call). The native ELF and Wasm backends compile an uncalled declaration but reject a call (no linker step for host symbols); the IR VM traps on a call. Params/returns: integers, bool, f32/f64, pointers (element type kept for the prototype), string (data pointer only, no length), void.",
+        .example =
+        \\extern "C" fn puts(s: string) -> i32
+        \\
+        \\fn main() -> i64 {
+        \\    // Declared but not called: links on every backend.
+        \\    return 0
+        \\}
+        ,
+        .avoid = "extern blocks with a body / non-\"C\" ABIs",
+    },
+    .{
+        .name = "async_stream",
+        .category = .expression,
+        .status = .supported,
+        .syntax = "@async_stream(1) expr",
+        .notes = "Runs expr on its own OS thread and yields a (channel, thread) handle. Only valid as the initializer of a let statement; the id is 1..16 and groups the work logically (different ids are different threads and overlap). handle.wait() receives the value (blocking) and then joins the thread, so no thread is left unreaped. The transported value is one 64-bit slot: an f64 result needs @f64_from_bits on the receiving side. Threads are unavailable on wasm32-wasi.",
+        .example =
+        \\fn work(x: i64) -> i64 {
+        \\    return x * 2
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let h = @async_stream(1) work(21)
+        \\    return h.wait() - 42
+        \\}
+        ,
+        .avoid = "@async_stream outside a let initializer",
+    },
+    .{
+        .name = "attr_kernel",
+        .category = .attribute,
+        .status = .supported,
+        .syntax = "@kernel(cluster = 4, smem_max = 228KB)\nfn f(...) { ... }",
+        .notes = "Declares a launch root. On --target=nvptx-sm90a it becomes a .visible .entry, smem_max allocates a .shared array (validated against the 228 KiB/SM H100 limit at parse time), and cluster is the requested thread-block cluster width (1..16, read as %clusterid.x at entry). On host backends it is metadata only (shown by 'lir ir'). #[kernel(...)] is the same annotation.",
+        .example =
+        \\@kernel(cluster = 1, smem_max = 16KB)
+        \\fn tile(x: *f32, n: i64) -> void {
+        \\    var i: i64 = 0
+        \\    while i < n { x[i] = x[i] + 1.0 i = i + 1 }
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+        ,
+        .avoid = "@kernel(smem_max = N) with N above 228 KiB",
+    },
+    .{
+        .name = "attr_simd",
+        .category = .attribute,
+        .status = .supported,
+        .syntax = "@simd(16)\nfn f(...) { ... }",
+        .notes = "Requests a SIMD lane width (power of two in 4..64) for the function. The native x86-64 loop vectorizer uses it as the minimum trip count for dispatch guards in that function; all other guards (bounds, overlap, scalar fallback) are unchanged. Elsewhere it is metadata.",
+        .example =
+        \\@simd(8)
+        \\fn scale(dst: *f64, src: *f64, n: i64) -> i64 {
+        \\    var i: i64 = 0
+        \\    while i < n { dst[i] = dst[i] * 2.0 + src[i] i = i + 1 }
+        \\    return i
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+        ,
+        .avoid = "@simd(width) with a width that is not a power of two in 4..64",
+    },
+    .{
+        .name = "attr_vnni",
+        .category = .attribute,
+        .status = .supported,
+        .syntax = "@vnni\nfn f(...) { ... }",
+        .notes = "Documents that a function uses the @vnni_dot_u8_i8 intrinsic (the vpdpbusd u8 x i8 contract). The intrinsic itself has a runtime CPUID/XGETBV-dispatched AVX-512_VNNI kernel with a scalar fallback, so the attribute changes no codegen; it is reported by 'lir ir'.",
+        .example =
+        \\@vnni
+        \\fn dot(x: *u8, w: *i8, n: i64) -> i64 {
+        \\    return @vnni_dot_u8_i8(x, w, n) as i64
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+        ,
+    },
+    .{
+        .name = "attr_wgmma",
+        .category = .attribute,
+        .status = .partial,
+        .syntax = "@kernel\n@wgmma(m = 64, n = 32, k = 16)\nfn f(...) { ... }",
+        .notes = "Marks a kernel that issues warpgroup MMAs (requires @kernel). Only the NVPTX backend (--target=nvptx-sm90a) can lower the @wgmma_m64n32k16_f32_f16 intrinsic; host backends reject a module that uses it with UnsupportedWgmma. Shapes: m=64, n a multiple of 8 in 8..256, k=16.",
+        .example =
+        \\@kernel
+        \\@wgmma(m = 64, n = 32, k = 16)
+        \\fn tile(acc: *f32) -> void {
+        \\    acc[0] = acc[0] + 1.0
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+        ,
+        .avoid = "@wgmma without @kernel, or a shape outside m64/n%8/k16",
     },
     .{
         .name = "module_file",
@@ -879,6 +1017,103 @@ pub const features = [_]Feature{
         .avoid = "[[1,2],[3,4]]  (nested array literals do not type-check)",
     },
     .{
+        .name = "float_storage_types",
+        .category = .type_syntax,
+        .status = .supported,
+        .syntax = "let x: bf16 = 1.5 as bf16   let y: f16 = 0.5 as f16   let z: fp8 = 1.0 as fp8",
+        .notes = "Narrow float storage types: bf16 (7 fraction bits, f32 range), f16 (10 bits, f16 range) and fp8 (3 bits, e4m3 range, saturating at 448). Conversions round to nearest-even, handle subnormals and clamp overflow; each value is carried as f64 in an 8-byte slot, so they change precision, not memory footprint. Arithmetic accumulates in f64; round back with 'as <type>' at storage boundaries.",
+        .example =
+        \\fn main() -> i64 {
+        \\    let x: bf16 = 1.5 as bf16
+        \\    let y: f16 = 0.25 as f16
+        \\    let z: fp8 = 2.0 as fp8
+        \\    let sum = x + y + z
+        \\    return (sum * 2.0) as i64
+        \\}
+        ,
+        .avoid = "expecting packed 16/8-bit storage or implicit literal coercion: write '1.5 as bf16'",
+    },
+    .{
+        .name = "vector_type",
+        .category = .type_syntax,
+        .status = .supported,
+        .syntax = "@Vector(N, T)   a + b   @mulAdd(a, b, c)",
+        .notes = "Fixed-array SIMD vector (the monograph's Vec16): N is a literal in 1..64 and T is numeric. Elementwise + - * / between two vectors of the same shape, and @mulAdd(a, b, c) = a*b + c elementwise. Each lane is a plain scalar operation, so no hardware-vector support is required.",
+        .example =
+        \\type Vec16 = @Vector(16, f64)
+        \\
+        \\fn main() -> i64 {
+        \\    let a: Vec16 = [1.0; 16]
+        \\    let b: @Vector(4, i64) = [3, 5, 7, 9]
+        \\    let c = b + b
+        \\    let e = @mulAdd(b, b, c)
+        \\    return (a[0] as i64) + c[0] + e[3]
+        \\}
+        ,
+        .avoid = "mix a vector with a scalar: a + 1  (both operands must be vectors)",
+    },
+    .{
+        .name = "simd_expr",
+        .category = .expression,
+        .status = .supported,
+        .syntax = "@simd(N) expr",
+        .notes = "Expression-level SIMD hint: N must be a power of two in 4..64. It raises the enclosing function's vectorizer width hint (the vectorizer is function-scoped, so the finest granularity it supports is the function) and otherwise evaluates expr unchanged.",
+        .example =
+        \\fn main() -> i64 {
+        \\    let a: i64 = 5
+        \\    let b = @simd(16) (a * 3 + 1)
+        \\    return b
+        \\}
+        ,
+        .avoid = "@simd(3) expr  (width must be a power of two in 4..64)",
+    },
+    .{
+        .name = "inline_for",
+        .category = .statement,
+        .status = .supported,
+        .syntax = "inline for i in a..b { }   inline for i in a..=b { }",
+        .notes = "Compile-time unrolled range loop: the bounds must be compile-time constants (literals or const values) and the body is emitted once per index with i bound to that constant. break/continue have no loop to target and are rejected.",
+        .example =
+        \\fn main() -> i64 {
+        \\    var sum: i64 = 0
+        \\    inline for i in 0..4 {
+        \\        sum = sum + i * i
+        \\    }
+        \\    return sum
+        \\}
+        ,
+        .avoid = "inline for i in 0..runtime_n  (bounds must be constants)",
+    },
+    .{
+        .name = "splat",
+        .category = .expression,
+        .status = .supported,
+        .syntax = "let v: @Vector(N, T) = @splat(x)",
+        .notes = "Broadcasts one value to every lane. The length and element type come from the annotation, so @splat is only valid as the initializer of a typed vector/fixed-array let; the value must match the element type. Elsewhere there is no shape context and it is rejected.",
+        .example =
+        \\fn main() -> i64 {
+        \\    let v: @Vector(4, i64) = @splat(7)
+        \\    return v[0] + v[3]
+        \\}
+        ,
+        .avoid = "let x = @splat(3)  (no type to take the length from)",
+    },
+    .{
+        .name = "cast_builtins",
+        .category = .builtin,
+        .status = .supported,
+        .syntax = "@floatFromInt(x)   @intFromFloat(x)   @intCast(x)   @bitCast(x)",
+        .notes = "Fixed-target cast spellings: @floatFromInt -> f64, @intFromFloat -> i64, @intCast -> i64 (identity for i64), @bitCast -> i64 for a float operand and f64 for an integer operand (slot-level reinterpretation). Zig infers these targets from context; here the target is fixed, and `as` covers every other target.",
+        .example =
+        \\fn main() -> i64 {
+        \\    let f = @floatFromInt(5)
+        \\    let n = @intFromFloat(f + 0.9)
+        \\    return @intCast(n)
+        \\}
+        ,
+        .avoid = "expecting context inference: let x: u8 = @intCast(y)  (use 'y as u8')",
+    },
+    .{
         .name = "dynamic_array",
         .category = .expression,
         .status = .supported,
@@ -1228,8 +1463,8 @@ pub const features = [_]Feature{
         .name = "comptime",
         .category = .expression,
         .status = .supported,
-        .syntax = "comptime fn f(n: i64) -> i64 { ... }\nconst V = f(10)\nlet w = comptime(2 + 3)",
-        .notes = "Compile-time evaluation of pure constant expressions and comptime functions. Constant-argument calls to explicitly comptime functions in runtime code are evaluated during compilation when the evaluator supports the body; unsupported calls remain runtime calls. Loops and recursion are supported with fixed bounds; I/O and runtime values are not.",
+        .syntax = "comptime fn f(n: i64) -> i64 { ... }\nfn g(comptime N: i64, x: i64) -> i64 { ... }\nconst V = f(10)\nlet w = comptime(2 + 3)",
+        .notes = "Compile-time evaluation of pure constant expressions and comptime functions. Constant-argument calls to explicitly comptime functions in runtime code are evaluated during compilation when the evaluator supports the body; unsupported calls remain runtime calls. A parameter declared 'comptime N: i64' must receive a constant integer literal at every call: the function is monomorphized per value (instance f__c4) before type checking, so each call gets its own constant-folded body. A comptime parameter may not be shadowed by a local of the same name in the body (v1). Loops and recursion are supported with fixed bounds; I/O and runtime values are not.",
         .example =
         \\comptime fn fib(n: i64) -> i64 {
         \\    if n <= 1 {
@@ -1238,10 +1473,14 @@ pub const features = [_]Feature{
         \\    return fib(n - 1) + fib(n - 2)
         \\}
         \\
+        \\fn scale(comptime N: i64, x: i64) -> i64 {
+        \\    return x * N
+        \\}
+        \\
         \\const TENTH = fib(10)
         \\
         \\fn main() -> i64 {
-        \\    return TENTH
+        \\    return TENTH + scale(2, 1)
         \\}
         ,
     },
@@ -1418,6 +1657,62 @@ pub const features = [_]Feature{
         ,
         .avoid = "requires/ensures keywords  (use #[pre]/#[post])",
     },
+    .{
+        .name = "attr_align",
+        .category = .attribute,
+        .status = .supported,
+        .syntax = "@align(64)\nstruct S { ... }",
+        .notes = "Rounds the struct's total size up to a multiple of N (a power of two in 1..4096) so values of the type can sit at N-aligned addresses; @size_of and @align_of report the padded values. Only the immediately following struct declaration is affected; fields stay 8-byte slots.",
+        .example =
+        \\@align(64)
+        \\struct Aligned {
+        \\    a: i64
+        \\    b: i64
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return @size_of(Aligned)
+        \\}
+        ,
+        .avoid = "@align(N) on a function or variable, or N that is not a power of two in 1..4096",
+    },
+    .{
+        .name = "attr_unroll",
+        .category = .attribute,
+        .status = .supported,
+        .syntax = "@unroll(4)\nfn f(...) { ... }",
+        .notes = "Counted-loop unrolling hint: 1 keeps loops rolled, 2..8 asks for exactly N repetitions when the vreg budget allows it, and without the annotation the optimizer heuristic decides (8x for tiny bodies, 4x otherwise). Applies per function; #[unroll(N)] is the same annotation.",
+        .example =
+        \\@unroll(2)
+        \\fn sum(xs: *i64, n: i64) -> i64 {
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < n { s = s + xs[i] i = i + 1 }
+        \\    return s
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+        ,
+        .avoid = "@unroll(0) or @unroll(9)",
+    },
+    .{
+        .name = "attr_comptime",
+        .category = .declaration,
+        .status = .supported,
+        .syntax = "@comptime const NAME = expr\n@comptime fn f() -> T { ... }",
+        .notes = "The @-spelled form of the comptime keyword: a top-level constant evaluated at compile time, or a function callable only in comptime contexts. Equivalent to 'comptime const' / 'comptime fn'.",
+        .example =
+        \\@comptime const N: i64 = 4
+        \\@comptime fn sq(n: i64) -> i64 { return n * n }
+        \\
+        \\fn main() -> i64 {
+        \\    return sq(N)
+        \\}
+        ,
+        .avoid = "comptime var at top level (only const/fn declarations are supported)",
+    },
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1441,6 +1736,9 @@ pub const Builtin = struct {
 };
 
 pub const builtins = [_]Builtin{
+    // accelerator intrinsics
+    .{ .name = "@vnni_dot_u8_i8", .signature = "@vnni_dot_u8_i8(x: *u8, w: *i8, n: i64) -> i32", .summary = "Exact i32-wrapping dot product of n unsigned bytes with n signed bytes (the vpdpbusd contract). Native x86-64 dispatches to an AVX-512_VNNI kernel when CPUID/XGETBV allow it, scalar otherwise; n < 0 traps. Callers carrying signed activations as x+128 subtract S_W[o] = 128*sum(w) themselves.", .group = "vector" },
+    .{ .name = "@wgmma_m64n32k16_f32_f16", .signature = "@wgmma_m64n32k16_f32_f16(desc_a: i64, desc_b: i64, acc: *f32, scale_d: i64) -> i64", .summary = "One Hopper warpgroup MMA (wgmma.mma_async m64n32k16 f32.f16.f16) on this thread's 16-register f32 accumulator fragment; scale_d is 0 or 1. NVPTX backend only (--target=nvptx-sm90a); host backends reject it and the VM traps.", .group = "vector" },
     // integer intrinsics
     .{ .name = "@rotl", .signature = "@rotl(i64, i64) -> i64", .summary = "Rotate the 64-bit pattern left by count&63.", .group = "int" },
     .{ .name = "@rotr", .signature = "@rotr(i64, i64) -> i64", .summary = "Rotate the 64-bit pattern right by count&63.", .group = "int" },
@@ -1473,7 +1771,7 @@ pub const builtins = [_]Builtin{
     // printing
     .{ .name = "print", .signature = "print(string) -> void", .summary = "Write a string to stdout without a newline. Numbers need printInt/printFloat.", .group = "io" },
     .{ .name = "println", .signature = "println(string) -> void", .summary = "Write a string plus a newline.", .group = "io" },
-    .{ .name = "printInt", .signature = "printInt(i64) -> void", .summary = "Print a signed integer without a newline.", .group = "io" },
+    .{ .name = "printInt", .signature = "printInt(i64) -> void", .summary = "Print a signed integer followed by a newline (there is no separate printlnInt).", .group = "io" },
     .{ .name = "printFloat", .signature = "printFloat(f64) -> void", .summary = "Print a float without a newline.", .group = "io" },
     .{ .name = "printlnFloat", .signature = "printlnFloat(f64) -> void", .summary = "Print a float plus a newline.", .group = "io" },
     // process
@@ -1540,15 +1838,15 @@ pub const builtins = [_]Builtin{
     .{ .name = "@map_len", .signature = "@map_len(map) -> i64", .summary = "Number of stored keys.", .group = "collection" },
     .{ .name = "@map_free", .signature = "@map_free(map) -> void", .summary = "Free the map.", .group = "collection" },
     .{ .name = "@chan_new", .signature = "@chan_new(capacity=16) -> chan", .summary = "Create a bounded MPMC channel. Host targets only (wasm32-wasi: LIR-E7004).", .group = "concurrency" },
-    .{ .name = "@chan_send", .signature = "@chan_send(chan, v) -> void", .summary = "Send a value (blocks when full).", .group = "concurrency" },
-    .{ .name = "@chan_recv", .signature = "@chan_recv(chan) -> i64", .summary = "Receive a value (blocks when empty).", .group = "concurrency" },
+    .{ .name = "@chan_send", .signature = "@chan_send(chan, v) -> void", .summary = "Send a value (blocks when full). Rejected at compile time while a mutex is held (blocking under a lock can deadlock).", .group = "concurrency" },
+    .{ .name = "@chan_recv", .signature = "@chan_recv(chan) -> i64", .summary = "Receive a value (blocks when empty). Rejected at compile time while a mutex is held (blocking under a lock can deadlock).", .group = "concurrency" },
     .{ .name = "@chan_close", .signature = "@chan_close(chan) -> void", .summary = "Close the channel.", .group = "concurrency" },
     .{ .name = "@thread_create", .signature = "@thread_create(fn, arg) -> i64", .summary = "Start an OS thread running fn(arg); returns a handle. Host targets only (wasm32-wasi: LIR-E7004).", .group = "concurrency" },
     .{ .name = "@thread_join", .signature = "@thread_join(handle) -> i64", .summary = "Wait for a thread and return its result.", .group = "concurrency" },
     .{ .name = "@mutex_create", .signature = "@mutex_create() -> *mutex", .summary = "Create a mutex.", .group = "concurrency" },
     .{ .name = "@mutex_init", .signature = "@mutex_init() -> *mutex", .summary = "Alias of @mutex_create.", .group = "concurrency" },
-    .{ .name = "@mutex_lock", .signature = "@mutex_lock(mutex) -> void", .summary = "Acquire the mutex.", .group = "concurrency" },
-    .{ .name = "@mutex_unlock", .signature = "@mutex_unlock(mutex) -> void", .summary = "Release the mutex.", .group = "concurrency" },
+    .{ .name = "@mutex_lock", .signature = "@mutex_lock(mutex) -> void", .summary = "Acquire the mutex. Compile-time structured locking: rejected when another mutex is already held (nested locks can invert order).", .group = "concurrency" },
+    .{ .name = "@mutex_unlock", .signature = "@mutex_unlock(mutex) -> void", .summary = "Release the mutex. Must match the mutex currently held on every path, before return/break/continue and outside loops.", .group = "concurrency" },
     .{ .name = "@atomic_add", .signature = "@atomic_add(ptr, v) -> i64", .summary = "Atomic add; returns the previous value.", .group = "concurrency" },
     .{ .name = "@atomic_cas", .signature = "@atomic_cas(ptr, old, new) -> bool", .summary = "Compare-and-swap; true when it swapped.", .group = "concurrency" },
     // files / net

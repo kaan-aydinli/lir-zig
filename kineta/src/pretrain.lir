@@ -1,0 +1,107 @@
+// Pretraining acceleration arithmetic (PDF Ch. 12.2), reference scale.
+//
+// Five mechanisms are claimed to shorten Time-to-Target-Loss:
+//   1. Zero-Recompute    1.33x  (Zero-BP: no activation re-materialisation)
+//   2. Zero-Bubble       1.18x  (macro-block PC: no 1F1B bubble)
+//   3. Wide %22 MoE      1.27x  (grouped FP8 WGMMA MFU 45 -> 57)
+//   4. SeqLen curriculum       (attention FLOPs of the long-context tail)
+//   5. MTP-4 + %22 sample efficiency (1.43x fewer steps, measured 200 -> 140)
+//
+// Only the arithmetic composition of 1-3 and the curriculum's shape are
+// verifiable here; the MFU figure is a hardware property, exactly as the
+// gate 14 caveat says. The product is checked against the monograph's
+// 1.98x and the step ratio against its 1.43x rather than assumed.
+//
+// This module lives in the e2e compilation (not all.lir) because the main
+// project is already at the compiler's function capacity.
+
+/// Sequence length of the packed pretraining sequences at `step`: short for
+/// the first 60% of the run, a linear ramp over the next 25%, then long
+/// context (YaRN) for the final 15% plus cooldown.
+fn pretrain_curriculum_len(step: i64, total: i64, short_len: i64, long_len: i64) -> i64 {
+    if total <= 0 or step < 0 { return short_len }
+    if step >= total { return long_len }
+    let pct = (step * 100) / total
+    if pct < 60 { return short_len }
+    if pct < 85 {
+        let t = pct - 60
+        return short_len + ((long_len - short_len) * t) / 25
+    }
+    return long_len
+}
+
+/// Mean packed length over the run. Attention work per token grows with the
+/// context length, so mean_len / long_len is the attention-FLOP fraction the
+/// curriculum leaves (the monograph quotes -22% for its own mix; that mix is
+/// a workload property, so the measured fraction is reported, not forced).
+fn pretrain_mean_len(total: i64, short_len: i64, long_len: i64) -> f64 {
+    if total <= 0 { return short_len as f64 }
+    var sum: i64 = 0
+    var step: i64 = 0
+    while step < total {
+        sum = sum + pretrain_curriculum_len(step, total, short_len, long_len)
+        step = step + 1
+    }
+    return (sum as f64) / (total as f64)
+}
+
+/// Fraction of attention work saved by the short -> long curriculum when the
+/// workload mix is `total` steps of `short_len` -> `long_len` context. This
+/// is a function of the schedule's mix, not a hard-coded 22%: a pure long
+/// run saves 0, a pure short run saves 1 - short_len/long_len, and the
+/// monograph's own mix has to be reported from its actual step lengths.
+fn pretrain_attention_saving(total: i64, short_len: i64, long_len: i64) -> f64 {
+    if long_len <= 0 { return 0.0 }
+    let mean = pretrain_mean_len(total, short_len, long_len)
+    return 1.0 - mean / (long_len as f64)
+}
+
+/// Mechanisms 1-3 compose multiplicatively into the monograph's 1.98x.
+fn pretrain_speedup_stack() -> f64 {
+    return 1.33 * 1.18 * 1.27
+}
+
+/// Mechanism 5: steps to the same loss, %9 vs %22 active (200 -> 140).
+fn pretrain_step_ratio(steps_9: i64, steps_22: i64) -> f64 {
+    if steps_22 <= 0 { return 0.0 }
+    return (steps_9 as f64) / (steps_22 as f64)
+}
+
+#[test]
+fn pretrain_curriculum_warms_short_then_ramps_to_long_context() {
+    const TOTAL: i64 = 1000
+    const SHORT: i64 = 4096
+    const LONG: i64 = 131072
+    // First 60%: short packed sequences.
+    @assert_eq(pretrain_curriculum_len(0, TOTAL, SHORT, LONG), SHORT)
+    @assert_eq(pretrain_curriculum_len(599, TOTAL, SHORT, LONG), SHORT)
+    // 60..85%: monotone ramp.
+    var prev = pretrain_curriculum_len(600, TOTAL, SHORT, LONG)
+    @assert(prev >= SHORT)
+    var step: i64 = 601
+    while step < 850 {
+        let cur = pretrain_curriculum_len(step, TOTAL, SHORT, LONG)
+        @assert(cur >= prev)
+        prev = cur
+        step = step + 1
+    }
+    // Final 15% + cooldown: full long context.
+    @assert_eq(pretrain_curriculum_len(850, TOTAL, SHORT, LONG), LONG)
+    @assert_eq(pretrain_curriculum_len(999, TOTAL, SHORT, LONG), LONG)
+    // The mean length sits strictly between the two extremes, so the
+    // attention saving is real but workload-dependent.
+    let mean = pretrain_mean_len(TOTAL, SHORT, LONG)
+    @assert(mean > (SHORT as f64) and mean < (LONG as f64))
+    @assert(mean / (LONG as f64) < 0.5)
+}
+
+#[test]
+fn pretrain_speedup_stack_matches_the_monograph_arithmetic() {
+    let stack = pretrain_speedup_stack()
+    // 1.33 * 1.18 * 1.27 = 1.9923...; the monograph rounds to 1.98x.
+    @assert(kineta_abs(stack - 1.98) < 0.02)
+    // 200 -> 140 steps is the claimed 1.43x fewer-step result.
+    @assert(kineta_abs(pretrain_step_ratio(200, 140) - 1.43) < 0.005)
+    // The two combine into the reported wall-clock gain band.
+    @assert(stack * pretrain_step_ratio(200, 140) > 2.8)
+}

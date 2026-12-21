@@ -59,19 +59,16 @@ fn runElfCapture(allocator: std.mem.Allocator, elf: []const u8, name_suffix: []c
     var path_buf: [128]u8 = undefined;
     const tmp_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_test_{d}_{s}", .{ std.os.linux.getpid(), name_suffix });
     {
-        const f = try std.fs.createFileAbsolute(tmp_path, .{ .mode = 0o755 });
-        defer f.close();
-        try f.writeAll(elf);
+        const f = try std.Io.Dir.createFileAbsolute(util.io(), tmp_path, .{ .permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))) });
+        defer f.close(util.io());
+        try f.writeStreamingAll(util.io(), elf);
     }
-    defer std.fs.deleteFileAbsolute(tmp_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(util.io(), tmp_path) catch {};
 
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &[_][]const u8{tmp_path},
-    });
+    const res = try std.process.run(allocator, util.io(), .{ .argv = &[_][]const u8{tmp_path}, .environ_map = util.environRef() });
     allocator.free(res.stderr);
     const code: u8 = switch (res.term) {
-        .Exited => |c| c,
+        .exited => |c| c,
         else => 255,
     };
     return .{ .exit_code = code, .stdout = res.stdout };
@@ -81,22 +78,19 @@ fn runElfExpectSigIll(allocator: std.mem.Allocator, elf: []const u8, name_suffix
     var path_buf: [128]u8 = undefined;
     const tmp_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_trap_{d}_{s}", .{ std.os.linux.getpid(), name_suffix });
     {
-        const f = try std.fs.createFileAbsolute(tmp_path, .{ .mode = 0o755 });
-        defer f.close();
-        try f.writeAll(elf);
+        const f = try std.Io.Dir.createFileAbsolute(util.io(), tmp_path, .{ .permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))) });
+        defer f.close(util.io());
+        try f.writeStreamingAll(util.io(), elf);
     }
-    defer std.fs.deleteFileAbsolute(tmp_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(util.io(), tmp_path) catch {};
 
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &[_][]const u8{tmp_path},
-    });
+    const res = try std.process.run(allocator, util.io(), .{ .argv = &[_][]const u8{tmp_path}, .environ_map = util.environRef() });
     allocator.free(res.stdout);
     allocator.free(res.stderr);
     switch (res.term) {
-        .Signal => |sig| {
-            if (sig != 4) std.debug.print("runElfExpectSigIll('{s}'): expected SIGILL(4), got signal {d}\n", .{ name_suffix, sig });
-            try std.testing.expectEqual(@as(u32, 4), sig); // SIGILL from ud2
+        .signal => |sig| {
+            if (@backingInt(sig) != 4) std.debug.print("runElfExpectSigIll('{s}'): expected SIGILL(4), got signal {d}\n", .{ name_suffix, @backingInt(sig) });
+            try std.testing.expectEqual(@as(u32, 4), @backingInt(sig)); // SIGILL from ud2
         },
         else => {
             std.debug.print("runElfExpectSigIll('{s}'): expected signal, got {any}\n", .{ name_suffix, res.term });
@@ -133,6 +127,310 @@ test "enum declarations and match expressions compile and execute" {
         try std.testing.expectEqual(@as(u8, 42), run_res.exit_code);
         try std.testing.expectEqualStrings("1\n2\n10\n", run_res.stdout);
     }
+}
+
+// Counts IR call instructions from `caller` to `callee` in a compiled module.
+fn countIrCalls(ir_module: *ir_mod.IRModule, source: []const u8, caller: []const u8, callee: []const u8) !u32 {
+    var calls: u32 = 0;
+    for (0..ir_module.fn_count) |fi| {
+        const f = &ir_module.fns[fi];
+        const fsrc = ir_module.sourceFor(f.source_id, source);
+        const fname = fsrc[f.name_start..][0..f.name_len];
+        if (!std.mem.eql(u8, fname, caller)) continue;
+        for (0..f.block_count) |bi| {
+            const b = &f.blocks[bi];
+            for (0..b.inst_count) |ii| {
+                const inst = b.insts[ii];
+                if (inst.op != .call or inst.callee_fn_idx < 0) continue;
+                const c = &ir_module.fns[@intCast(inst.callee_fn_idx)];
+                const csrc = ir_module.sourceFor(c.source_id, source);
+                const cname = csrc[c.name_start..][0..c.name_len];
+                if (std.mem.eql(u8, cname, callee)) calls += 1;
+            }
+        }
+    }
+    return calls;
+}
+
+test "large vreg counts are either handled or rejected, never silently truncated" {
+    // 1600 sequential statements use ~4345 vregs: above the old 4096 tables
+    // that made dead-code elimination delete live definitions, below the
+    // shared MAX_VREG_COUNT ceiling. The program must run correctly.
+    var buf: [200000]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&buf);
+    const w = &fbs;
+    w.writeAll("fn main() -> i64 {\n    var a: i64 = 0\n") catch return error.TestUnexpectedResult;
+    for (0..1600) |i| w.print("    a = a + {d}\n", .{i % 7}) catch return error.TestUnexpectedResult;
+    w.writeAll("    return a\n}\n") catch return error.TestUnexpectedResult;
+    const big = try compileSource(fbs.buffered());
+    defer std.testing.allocator.free(big);
+    const big_res = try runElfCapture(std.testing.allocator, big, "vreg_mid");
+    defer std.testing.allocator.free(big_res.stdout);
+    try std.testing.expectEqual(@as(u8, 186), big_res.exit_code); // 4794 & 0xFF
+
+    // Beyond the ceiling the verifier rejects the function instead of letting
+    // a pass skip (and delete) the high-numbered vregs.
+    var buf2: [400000]u8 = undefined;
+    var fbs2 = std.Io.Writer.fixed(&buf2);
+    const w2 = &fbs2;
+    w2.writeAll("fn main() -> i64 {\n    var a: i64 = 0\n") catch return error.TestUnexpectedResult;
+    for (0..5000) |i| w2.print("    a = a + {d}\n", .{i % 7}) catch return error.TestUnexpectedResult;
+    w2.writeAll("    return a\n}\n") catch return error.TestUnexpectedResult;
+    var compiler = main.Compiler.init(fbs2.buffered(), "<vreg_limit>");
+    compiler.quiet = true;
+    try std.testing.expectError(error.TooManyVregs, compiler.compile());
+}
+
+test "@fuse forces the annotated stage to be inlined into its callers" {
+    const body = comptime blk: {
+        var str: []const u8 = "";
+        for (0..22) |i| str = str ++ std.fmt.comptimePrint("    a = a * 3 + {d}\n", .{i});
+        break :blk str;
+    };
+    const plain = "fn heavy(x: i64) -> i64 {\n    var a = x\n" ++ body ++
+        "    return a\n}\nfn main() -> i64 {\n    let n = @argc()\n    return heavy(n) + heavy(n + 1)\n}\n";
+    const fused = "@fuse(heavy_stage)\nfn heavy(x: i64) -> i64 {\n    var a = x\n" ++ body ++
+        "    return a\n}\nfn main() -> i64 {\n    let n = @argc()\n    return heavy(n) + heavy(n + 1)\n}\n";
+
+    const m1 = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(m1);
+    var c1 = main.Compiler.initWithOpts(plain, "<fuse_off>", .O2);
+    c1.quiet = true;
+    try c1.compileToIR(m1);
+    const calls_off = try countIrCalls(m1, plain, "main", "heavy");
+    try std.testing.expect(calls_off > 0);
+
+    const m2 = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(m2);
+    var c2 = main.Compiler.initWithOpts(fused, "<fuse_on>", .O2);
+    c2.quiet = true;
+    try c2.compileToIR(m2);
+    const calls_on = try countIrCalls(m2, fused, "main", "heavy");
+    try std.testing.expectEqual(@as(u32, 0), calls_on);
+
+    // Both forms compute the same value.
+    const e1 = try compileSourceWithOpt(plain, .O2);
+    defer std.testing.allocator.free(e1);
+    const e2 = try compileSourceWithOpt(fused, .O2);
+    defer std.testing.allocator.free(e2);
+    const r1 = try runElfCapture(std.testing.allocator, e1, "fuse_off");
+    defer std.testing.allocator.free(r1.stdout);
+    const r2 = try runElfCapture(std.testing.allocator, e2, "fuse_on");
+    defer std.testing.allocator.free(r2.stdout);
+    try std.testing.expectEqual(r1.exit_code, r2.exit_code);
+}
+
+test "@async_stream runs the operand on a thread and wait receives and joins" {
+    const source =
+        \\fn compute(x: i64) -> i64 {
+        \\    var acc: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 1000 {
+        \\        acc = acc + x
+        \\        i = i + 1
+        \\    }
+        \\    return acc
+        \\}
+        \\fn main() -> i64 {
+        \\    let base = 2
+        \\    let a = @async_stream(1) compute(base)
+        \\    let b = @async_stream(2) compute(3)
+        \\    let va = a.wait()
+        \\    let vb = b.wait()
+        \\    printInt(va)
+        \\    printInt(vb)
+        \\    return if va == 2000 and vb == 3000 { 0 } else { 1 }
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "async_stream");
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("2000\n3000\n", res.stdout);
+    }
+    // The portable VM has the same thread semantics.
+    var vm_compiler = main.Compiler.initForTarget(source, "<async_vm>", .O2, main.Target.host(), .vm);
+    vm_compiler.quiet = true;
+    var vm_res = try vm_compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings("2000\n3000\n", vm_res.stdout);
+
+    // Invalid stream id is a parse error; other positions are rejected too.
+    var bad_id = main.Compiler.init("fn main() -> i64 { let x = 1 let h = @async_stream(17) x return h.wait() }", "<bad_stream_id>");
+    bad_id.quiet = true;
+    try std.testing.expectError(error.InvalidSyntax, bad_id.compile());
+    var bad_pos = main.Compiler.init("fn f(x: i64) -> i64 { return x } fn main() -> i64 { return @async_stream(1) f(1) }", "<bad_stream_pos>");
+    bad_pos.quiet = true;
+    try std.testing.expectError(error.TypeMismatch, bad_pos.compile());
+}
+
+test "OpenCL C emitter translates a kernel and drops the host main" {
+    const source =
+        \\@kernel(cluster = 1, smem_max = 16KB)
+        \\fn tile(x: *f64, n: i64) -> void {
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        x[i] = x[i] + 1.0
+        \\        i = i + 1
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    ;
+    var compiler = main.Compiler.init(source, "<opencl_kernel>");
+    compiler.quiet = true;
+    compiler.emit_cl = true;
+    const text = try compiler.compile();
+    defer std.heap.page_allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "__kernel void tile(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "main(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "as_ulong(as_double(v15) + as_double(v16))") != null);
+}
+
+test "lock discipline rejects deadlock shapes at compile time" {
+    // Structured locking: one mutex at a time, never held across a
+    // spawn/join, a blocking channel op, a branch, a loop or a return.
+    const ok =
+        \\fn worker(m: *i64) -> i64 {
+        \\    @mutex_lock(m)
+        \\    @mutex_unlock(m)
+        \\    return 0
+        \\}
+        \\fn main() -> i64 {
+        \\    let m = @mutex_create()
+        \\    let h = @async_stream(1) worker(m)
+        \\    let r = h.wait()
+        \\    @mutex_lock(m)
+        \\    defer @mutex_unlock(m)
+        \\    return r
+        \\}
+    ;
+    var good = main.Compiler.init(ok, "<lock_ok>");
+    good.quiet = true;
+    _ = try good.compile();
+
+    const rejected = [_][]const u8{
+        // nested acquisition (lock-order inversion is possible)
+        "fn main() -> i64 { let a = @mutex_create() let b = @mutex_create() @mutex_lock(a) @mutex_lock(b) @mutex_unlock(b) @mutex_unlock(a) return 0 }",
+        // spawn while holding
+        "fn w() -> i64 { return 1 } fn main() -> i64 { let m = @mutex_create() @mutex_lock(m) let h = @async_stream(1) w() @mutex_unlock(m) return h.wait() }",
+        // return while holding
+        "fn f(m: *i64) -> i64 { @mutex_lock(m) return 7 } fn main() -> i64 { let m = @mutex_create() return f(m) }",
+        // unlock without lock
+        "fn main() -> i64 { let m = @mutex_create() @mutex_unlock(m) return 0 }",
+        // unbalanced branches
+        "fn main() -> i64 { let m = @mutex_create() let c = @argc() > 1 if c { @mutex_lock(m) } return 0 }",
+        // lock inside a loop
+        "fn main() -> i64 { let m = @mutex_create() var i: i64 = 0 while i < 3 { @mutex_lock(m) i = i + 1 } return 0 }",
+    };
+    for (rejected) |src| {
+        var compiler = main.Compiler.init(src, "<lock_bad>");
+        compiler.quiet = true;
+        try std.testing.expectError(error.TypeMismatch, compiler.compile());
+    }
+}
+
+test "the same f64 stored to two arrays reaches both stores" {
+    // Regression: the direct-XMM store path used to drop the SSE mapping
+    // after the first store, leaving the second store's GPR fallback with a
+    // home that was never published (fp_store_last_use skips the write
+    // through). Both arrays must receive the value.
+    const source =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64) as *f64
+        \\    let b = @malloc(64) as *f64
+        \\    var i: i64 = 0
+        \\    while i < 8 {
+        \\        let v = (i as f64) + 0.5
+        \\        a[i] = v
+        \\        b[i] = v
+        \\        i = i + 1
+        \\    }
+        \\    printFloat(a[0]) print(" ") printFloat(b[0]) print(" ")
+        \\    printFloat(a[3]) print(" ") printFloat(b[3]) println("")
+        \\    @free(a as *u8)
+        \\    @free(b as *u8)
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "double_store");
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("0.5 0.5 3.5 3.5\n", res.stdout);
+    }
+}
+
+test "value-based comptime parameters monomorphize per constant" {
+    const source =
+        \\fn scale(comptime N: i64, x: i64) -> i64 {
+        \\    return x * N
+        \\}
+        \\fn main() -> i64 {
+        \\    printInt(scale(4, 10))
+        \\    printInt(scale(2, 10))
+        \\    printInt(scale(4, 7))
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "comptime_value");
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("40\n20\n28\n", res.stdout);
+    }
+    // A non-constant argument is rejected instead of being frozen silently.
+    const bad =
+        \\fn f(comptime N: i64, x: i64) -> i64 { return x + N }
+        \\fn main() -> i64 {
+        \\    let k = 3
+        \\    return f(k, 1)
+        \\}
+    ;
+    var compiler = main.Compiler.init(bad, "<test>");
+    compiler.quiet = true;
+    try std.testing.expectError(error.InvalidComptime, compiler.compile());
+}
+
+test "module declarations enable qualified calls and reject duplicates" {
+    const source =
+        \\module kineta::pretrain_fused;
+        \\fn macroBlockPretrainStep(x: i64) -> i64 {
+        \\    return x + 1
+        \\}
+        \\fn main() -> i64 {
+        \\    let a = macroBlockPretrainStep(41)
+        \\    let b = kineta::pretrain_fused::macroBlockPretrainStep(41)
+        \\    printInt(a)
+        \\    printInt(b)
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const run_res = try runElfCapture(std.testing.allocator, elf, "module_qualified");
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings("42\n42\n", run_res.stdout);
+    }
+    const dup =
+        \\module a::b;
+        \\module a::b;
+        \\fn main() -> i64 { return 0 }
+    ;
+    var compiler = main.Compiler.init(dup, "<test>");
+    compiler.quiet = true;
+    try std.testing.expectError(error.DuplicateDeclaration, compiler.compile());
 }
 
 test "top-level and local const declarations fold and execute" {
@@ -821,7 +1119,7 @@ test "IR string table rejects byte-capacity overflow without partial insertion" 
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
     module.init();
-    const too_large = [_]u8{'x'} ** 16384;
+    const too_large: [16384]u8 = @splat('x');
     _ = module.addString(&too_large);
     try std.testing.expect(module.string_overflowed);
     try std.testing.expectEqual(@as(u32, 0), module.string_count);
@@ -920,7 +1218,7 @@ test "IR verifier rejects virtual registers beyond the function register table" 
     module.fns[0].blocks[0].insts[0] = .{ .op = .add, .src1 = 1 };
     try std.testing.expectError(error.InvalidVirtualRegister, ir_verify.verify(module, "fn"));
 
-    module.fns[0].blocks[0].insts[0] = .{ .op = .call, .callee_fn_idx = 0, .arg_count = 1, .args = .{1} ** 8 };
+    module.fns[0].blocks[0].insts[0] = .{ .op = .call, .callee_fn_idx = 0, .arg_count = 1, .args = @splat(1) };
     try std.testing.expectError(error.InvalidVirtualRegister, ir_verify.verify(module, "fn"));
 }
 
@@ -1010,7 +1308,7 @@ fn pocModuleC() !*ir_mod.IRModule {
     f.blocks[1].insts[0] = .{ .op = .jump, .target_block = 2 };
     // B2: v3 = phi(v1 from B0) — MISSING the B1 entry entirely
     f.blocks[2].inst_count = 2;
-    f.blocks[2].insts[0] = .{ .op = .phi, .dest = 3, .arg_count = 1, .args = .{1} ** 8, .phi_blocks = .{0} ** 8 };
+    f.blocks[2].insts[0] = .{ .op = .phi, .dest = 3, .arg_count = 1, .args = @splat(1), .phi_blocks = @splat(0) };
     f.blocks[2].insts[1] = .{ .op = .ret, .src1 = 3 };
     return module;
 }
@@ -1628,20 +1926,20 @@ test "ELF execution: 8 parameters, null pointer, slab free/reuse, string_split, 
 test "multi-file quoted imports resolve dependencies and deduplicate diamond imports" {
     var tmp_dir_buf: [128]u8 = undefined;
     const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/lir_mf_{d}", .{std.os.linux.getpid()});
-    std.fs.makeDirAbsolute(tmp_dir) catch {};
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    std.Io.Dir.createDirAbsolute(util.io(), tmp_dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(util.io(), tmp_dir) catch {};
 
     var p_common_buf: [192]u8 = undefined;
     const p_common = try std.fmt.bufPrint(&p_common_buf, "{s}/common.lir", .{tmp_dir});
-    try std.fs.cwd().writeFile(.{ .sub_path = p_common, .data = "struct Pair { x: i64, y: i64 }\nfn base() -> i64 { return 10 }\n" });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_common, .data = "struct Pair { x: i64, y: i64 }\nfn base() -> i64 { return 10 }\n" });
 
     var p_left_buf: [192]u8 = undefined;
     const p_left = try std.fmt.bufPrint(&p_left_buf, "{s}/left.lir", .{tmp_dir});
-    try std.fs.cwd().writeFile(.{ .sub_path = p_left, .data = "import \"common.lir\"\nfn left_val() -> i64 { return base() + 5 }\n" });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_left, .data = "import \"common.lir\"\nfn left_val() -> i64 { return base() + 5 }\n" });
 
     var p_right_buf: [192]u8 = undefined;
     const p_right = try std.fmt.bufPrint(&p_right_buf, "{s}/right.lir", .{tmp_dir});
-    try std.fs.cwd().writeFile(.{ .sub_path = p_right, .data = "import \"common.lir\"\nfn right_val(p: Pair) -> i64 { return p.x + p.y }\n" });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_right, .data = "import \"common.lir\"\nfn right_val(p: Pair) -> i64 { return p.x + p.y }\n" });
 
     var p_main_buf: [192]u8 = undefined;
     const p_main = try std.fmt.bufPrint(&p_main_buf, "{s}/entry.lir", .{tmp_dir});
@@ -1654,7 +1952,7 @@ test "multi-file quoted imports resolve dependencies and deduplicate diamond imp
         \\    return 0
         \\}
     ;
-    try std.fs.cwd().writeFile(.{ .sub_path = p_main, .data = entry_src });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_main, .data = entry_src });
 
     var compiler = main.Compiler.initWithOpts(entry_src, p_main, .O2);
     compiler.quiet = true;
@@ -1854,17 +2152,17 @@ test "sema enforces cross-namespace uniqueness, non-void return paths, and fixed
 test "multi-file diagnostics attribute errors to the imported filename and line" {
     var tmp_dir_buf: [128]u8 = undefined;
     const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/lir_mfdiag_{d}", .{std.os.linux.getpid()});
-    std.fs.makeDirAbsolute(tmp_dir) catch {};
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    std.Io.Dir.createDirAbsolute(util.io(), tmp_dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(util.io(), tmp_dir) catch {};
 
     var p_bad_buf: [192]u8 = undefined;
     const p_bad = try std.fmt.bufPrint(&p_bad_buf, "{s}/bad_mod.lir", .{tmp_dir});
-    try std.fs.cwd().writeFile(.{ .sub_path = p_bad, .data = "fn helper() -> i64 {\n    return missing_var\n}\n" });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_bad, .data = "fn helper() -> i64 {\n    return missing_var\n}\n" });
 
     var p_main_buf: [192]u8 = undefined;
     const p_main = try std.fmt.bufPrint(&p_main_buf, "{s}/main.lir", .{tmp_dir});
     const entry_src = "import \"bad_mod.lir\"\nfn main() -> i64 { return helper() }\n";
-    try std.fs.cwd().writeFile(.{ .sub_path = p_main, .data = entry_src });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_main, .data = entry_src });
 
     var compiler = main.Compiler.initWithOpts(entry_src, p_main, .O1);
     compiler.quiet = true;
@@ -2112,24 +2410,22 @@ test "security: heap bounds checks cannot be disabled via environment (LIR_TRAP_
         try runElfExpectSigIll(std.testing.allocator, baseline, "trap_ceil_base");
 
         for ([_][]const u8{ "1", "0" }) |value| {
-            // Zig 0.13 has no setenv in std; append to the environ slice the
-            // same way std.posix.getenv reads it, then restore.
-            const saved_environ = std.os.environ;
+            // Install a fresh environment map for the duration of this
+            // compile: util.getEnv reads the map main() installs, so the
+            // test plays main's role, then restores the previous map.
+            const saved_environ = util.environRef();
+            var env_map = std.process.Environ.Map.init(std.testing.allocator);
+            defer env_map.deinit();
             var entry_buf: [32]u8 = undefined;
-            const entry_z = try std.testing.allocator.dupeZ(u8, try std.fmt.bufPrint(&entry_buf, "LIR_TRAP_CEIL={s}", .{value}));
-            defer std.testing.allocator.free(entry_z);
-            const extended = try std.testing.allocator.alloc([*:0]u8, saved_environ.len + 1);
-            defer std.testing.allocator.free(extended);
-            @memcpy(extended[0..saved_environ.len], saved_environ);
-            extended[saved_environ.len] = entry_z.ptr;
-            std.os.environ = extended;
-            errdefer std.os.environ = saved_environ;
-            // The variable must be visible to std.posix.getenv before we rely
+            try env_map.put("LIR_TRAP_CEIL", try std.fmt.bufPrint(&entry_buf, "{s}", .{value}));
+            util.setEnviron(&env_map);
+            errdefer util.setEnviron(saved_environ);
+            // The variable must be visible to util.getEnv before we rely
             // on codegen ignoring it.
-            try std.testing.expect(std.posix.getenv("LIR_TRAP_CEIL") != null);
+            try std.testing.expect(util.getEnv("LIR_TRAP_CEIL") != null);
 
             const with_env = try compileSourceWithOpt(source, opt);
-            std.os.environ = saved_environ;
+            util.setEnviron(saved_environ);
             defer std.testing.allocator.free(with_env);
             // The emitted machine code must not depend on the environment.
             try std.testing.expectEqualSlices(u8, baseline, with_env);
@@ -2237,12 +2533,12 @@ test "ELF execution: dynamic arrays grow past 1024, @array_set zero-fills gaps, 
 test "ELF execution: >16-predecessor CFG join, unsigned pow2 ops, and multi-file AST optimizer" {
     var tmp_dir_buf: [128]u8 = undefined;
     const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/lir_optmf_{d}", .{std.os.linux.getpid()});
-    std.fs.makeDirAbsolute(tmp_dir) catch {};
-    defer std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    std.Io.Dir.createDirAbsolute(util.io(), tmp_dir, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(util.io(), tmp_dir) catch {};
 
     var p_helper_buf: [192]u8 = undefined;
     const p_helper = try std.fmt.bufPrint(&p_helper_buf, "{s}/helper.lir", .{tmp_dir});
-    try std.fs.cwd().writeFile(.{
+    try std.Io.Dir.cwd().writeFile(util.io(), .{
         .sub_path = p_helper,
         .data =
         \\fn mod_in_imported(n: i64) -> i64 {
@@ -2299,7 +2595,7 @@ test "ELF execution: >16-predecessor CFG join, unsigned pow2 ops, and multi-file
         \\    return 0
         \\}
     ;
-    try std.fs.cwd().writeFile(.{ .sub_path = p_main, .data = entry_src });
+    try std.Io.Dir.cwd().writeFile(util.io(), .{ .sub_path = p_main, .data = entry_src });
 
     for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
         var compiler = main.Compiler.initWithOpts(entry_src, p_main, opt);
@@ -2316,8 +2612,8 @@ test "ELF execution: >16-predecessor CFG join, unsigned pow2 ops, and multi-file
 test "util atomic write refuses symlinks and reads roundtrip safely" {
     var path_buf: [128]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_util_{d}", .{std.os.linux.getpid()});
-    std.fs.makeDirAbsolute(dir_path) catch {};
-    defer std.fs.deleteTreeAbsolute(dir_path) catch {};
+    std.Io.Dir.createDirAbsolute(util.io(), dir_path, .default_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(util.io(), dir_path) catch {};
 
     var file_buf: [192]u8 = undefined;
     const fpath = try std.fmt.bufPrint(&file_buf, "{s}/out.bin", .{dir_path});
@@ -2526,7 +2822,7 @@ test "ELF execution: multi-paradigm features (closures, pipe, dyn Trait, tuples,
 test "ELF execution: embedded stdlib modules, concurrency, atomics, functional arrays, and security builtins" {
     var path_buf: [128]u8 = undefined;
     const io_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_stdiot_{d}.txt", .{std.os.linux.getpid()});
-    defer std.fs.deleteFileAbsolute(io_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(util.io(), io_path) catch {};
 
     const source = try std.fmt.allocPrint(std.testing.allocator,
         \\import std::core
@@ -3509,19 +3805,16 @@ test "ELF execution: bitwise/shift compound assigns, if-expressions, repeat arra
         var pbuf: [128]u8 = undefined;
         const ppath = try std.fmt.bufPrint(&pbuf, "/tmp/lir_panic_{d}", .{std.os.linux.getpid()});
         {
-            const f = try std.fs.createFileAbsolute(ppath, .{ .mode = 0o755 });
-            defer f.close();
-            try f.writeAll(p_elf);
+            const f = try std.Io.Dir.createFileAbsolute(util.io(), ppath, .{ .permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))) });
+            defer f.close(util.io());
+            try f.writeStreamingAll(util.io(), p_elf);
         }
-        defer std.fs.deleteFileAbsolute(ppath) catch {};
-        const pres = try std.process.Child.run(.{
-            .allocator = std.testing.allocator,
-            .argv = &[_][]const u8{ppath},
-        });
+        defer std.Io.Dir.deleteFileAbsolute(util.io(), ppath) catch {};
+        const pres = try std.process.run(std.testing.allocator, util.io(), .{ .argv = &[_][]const u8{ppath} });
         defer std.testing.allocator.free(pres.stdout);
         defer std.testing.allocator.free(pres.stderr);
         switch (pres.term) {
-            .Signal => |sig| try std.testing.expectEqual(@as(u32, 4), sig),
+            .signal => |sig| try std.testing.expectEqual(@as(u32, 4), @backingInt(sig)),
             else => return error.TestUnexpectedResult,
         }
         try std.testing.expectEqualStrings("boom: negative\n", pres.stderr);
@@ -3544,6 +3837,330 @@ test "ELF execution: bitwise/shift compound assigns, if-expressions, repeat arra
             return error.TestExpectedError;
         } else |_| {}
     }
+}
+
+test "ELF execution: struct literal fixed-array fields are fully initialized" {
+    // Regression: a struct literal stored only one 8-byte slot per array
+    // field, so element 0 held the initializer's pointer and elements 1..N
+    // stayed uninitialized. Every element must be copied.
+    const src =
+        \\struct S {
+        \\    n: i64
+        \\    a: [4]i64
+        \\    t: i64
+        \\}
+        \\
+        \\fn make() -> S {
+        \\    return S { n: 2, a: [0; 4], t: 9 }
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    var s = make()
+        \\    printInt(s.a[0]) printInt(s.a[3]) printInt(s.t)
+        \\    s.a[0] = 5
+        \\    printInt(s.a[0])
+        \\    let d = S { n: 1, a: [7; 4], t: 3 }
+        \\    printInt(d.a[0] + d.a[1] + d.a[3])
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "struct_array_field");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("0\n0\n9\n5\n21\n", res.stdout);
+}
+
+test "ELF execution: @Vector elementwise arithmetic and @mulAdd" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let a: @Vector(4, i64) = [3, 5, 7, 9]
+        \\    let b: @Vector(4, i64) = [2, 2, 2, 2]
+        \\    let c = a + b
+        \\    let d = a * b
+        \\    let e = @mulAdd(a, b, c)
+        \\    printInt(c[0] + c[3] + d[1] + e[2]) // 5 + 11 + 10 + 23 = 49
+        \\    let fa: @Vector(3, f64) = [1.0, 2.0, 3.0]
+        \\    let fb: @Vector(3, f64) = [0.5, 0.5, 0.5]
+        \\    let fc = fa + fb
+        \\    if fc[0] == 1.5 and fc[2] == 3.5 { printInt(1) } else { printInt(0) }
+        \\    let ub: @Vector(4, u8) = [10, 20, 30, 40]
+        \\    let uc: @Vector(4, u8) = [1, 2, 3, 4]
+        \\    let ud = ub - uc
+        \\    printInt((ud[0] + ud[3]) as i64) // 9 + 36 = 45
+        \\    let big: @Vector(16, i64) = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        \\    let ones: @Vector(16, i64) = [1; 16]
+        \\    let big2 = big + ones
+        \\    printInt(big2[0] + big2[15]) // 2 + 17 = 19
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "vector_ops");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("49\n1\n45\n19\n", res.stdout);
+
+    // Rejections: mismatched lanes, bad length, non-numeric element, and
+    // mixing a vector with a scalar.
+    const bad_cases = [_][]const u8{
+        "fn main() -> i64 { let a: @Vector(2, i64) = [1, 2]\n let b: @Vector(3, i64) = [1, 2, 3]\n let c = a + b\n return 0 }",
+        "fn main() -> i64 { let a: @Vector(0, i64) = [1]\n return 0 }",
+        "fn main() -> i64 { let a: @Vector(4, bool) = [true, false, true, false]\n return 0 }",
+        "fn main() -> i64 { let a: @Vector(2, i64) = [1, 2]\n let c = a + 1\n return 0 }",
+    };
+    for (bad_cases) |bsrc| {
+        var c = main.Compiler.init(bsrc, "<bad_vector>");
+        c.quiet = true;
+        if (c.compile()) |belf| {
+            std.heap.page_allocator.free(belf);
+            return error.TestExpectedError;
+        } else |_| {}
+    }
+}
+
+test "ELF execution: f16 and fp8 storage formats round, clamp and saturate" {
+    const src =
+        \\fn main() -> i64 {
+        \\    var ok: i64 = 0
+        \\    if (1.0 as f16 as f64) == 1.0 { ok += 1 }
+        \\    if (1.0009765625 as f16 as f64) == 1.0009765625 { ok += 1 } // 1 + 2^-10
+        \\    if (1.00048828125 as f16 as f64) == 1.0 { ok += 1 } // ties-to-even
+        \\    if (65504.0 as f16 as f64) == 65504.0 { ok += 1 } // max finite
+        \\    if (65520.0 as f16 as f64) > 1e308 { ok += 1 } // inf
+        \\    if (5.960464477539063e-8 as f16 as f64) == 5.960464477539063e-8 { ok += 1 } // 2^-24
+        \\    if (2.9802322387695312e-8 as f16 as f64) == 0.0 { ok += 1 } // 2^-25 ties
+        \\    if (1.0 as fp8 as f64) == 1.0 { ok += 1 }
+        \\    if (1.125 as fp8 as f64) == 1.125 { ok += 1 }
+        \\    if (1.0625 as fp8 as f64) == 1.0 { ok += 1 } // ties-to-even
+        \\    if (448.0 as fp8 as f64) == 448.0 { ok += 1 } // max finite
+        \\    if (1000.0 as fp8 as f64) == 448.0 { ok += 1 } // saturates
+        \\    if (0.001953125 as fp8 as f64) == 0.001953125 { ok += 1 } // 2^-9
+        \\    if (0.0009765625 as fp8 as f64) == 0.0 { ok += 1 } // 2^-10 ties
+        \\    let sum = (1.5 as f16) + (2.25 as fp8) // arithmetic promotes to f64
+        \\    if sum == 3.75 { ok += 1 }
+        \\    printInt(ok)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "f16_fp8_round");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("15\n", res.stdout);
+}
+
+test "ELF execution: ':=' is an assignment alias" {
+    const src =
+        \\fn main() -> i64 {
+        \\    var x: i64 = 1
+        \\    x := 41
+        \\    printInt(x + 1)
+        \\    let a = @malloc(8 * 4) as *i64
+        \\    a[2] := 7
+        \\    printInt(a[2])
+        \\    @free(a as *u8)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "colon_equal");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("42\n7\n", res.stdout);
+}
+
+test "ELF execution: @bitCast reinterprets f64 and i64 slots" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let x: f64 = 1.5
+        \\    let b = @bitCast(x)
+        \\    let y = @bitCast(b)
+        \\    printInt(b)
+        \\    if y == 1.5 { printInt(1) } else { printInt(0) }
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "bit_cast");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("4609434218613702656\n1\n", res.stdout);
+}
+
+test "ELF execution: @simd(N) expression prefix evaluates its operand" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let a: i64 = 5
+        \\    let b = @simd(16) (a * 3 + 1)
+        \\    var sum: i64 = 0
+        \\    for i in 0..4 {
+        \\        sum = sum + @simd(8) (i * i)
+        \\    }
+        \\    printInt(b)
+        \\    printInt(sum)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "simd_expr");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("16\n14\n", res.stdout);
+    // The width must be a power of two in 4..64.
+    const bad = "fn main() -> i64 { return @simd(3) 1 }";
+    var c = main.Compiler.init(bad, "<bad_simd>");
+    c.quiet = true;
+    if (c.compile()) |belf| {
+        std.heap.page_allocator.free(belf);
+        return error.TestExpectedError;
+    } else |_| {}
+}
+
+test "ELF execution: bf16 storage type rounds on conversion and accumulates in f64" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let a: bf16 = 1.0 as bf16
+        \\    let b: bf16 = 1.0078125 as bf16 // 1 + 2^-7: representable
+        \\    let c: bf16 = 1.00390625 as bf16 // 1 + 2^-8: ties-to-even -> 1.0
+        \\    let d: bf16 = 1.01171875 as bf16 // 1 + 3*2^-8: tie -> even mantissa (1 + 2^-6)
+        \\    var ok: i64 = 0
+        \\    if (a as f64) == 1.0 { ok += 1 }
+        \\    if (b as f64) == 1.0078125 { ok += 1 }
+        \\    if (c as f64) == 1.0 { ok += 1 }
+        \\    if (d as f64) == 1.015625 { ok += 1 }
+        \\    let e = a + b
+        \\    if e == 2.0078125 { ok += 1 }
+        \\    let neg: bf16 = (0.0 - 3.14159) as bf16
+        \\    if (neg as f64) == -3.140625 { ok += 1 }
+        \\    printInt(ok)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "bf16_round");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("6\n", res.stdout);
+}
+
+test "ELF execution: inline for, @splat, and integer/float cast builtins" {
+    const src =
+        \\fn main() -> i64 {
+        \\    var sum: i64 = 0
+        \\    inline for i in 0..4 {
+        \\        sum = sum + i * i
+        \\    }
+        \\    printInt(sum) // 0 + 1 + 4 + 9 = 14
+        \\    let v: @Vector(4, i64) = @splat(7)
+        \\    printInt(v[0] + v[3]) // 14
+        \\    let f = @floatFromInt(sum)
+        \\    printInt(@intFromFloat(f)) // 14
+        \\    printInt(@intCast(v[4 - 4])) // 7
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "inline_splat_cast");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("14\n14\n14\n7\n", res.stdout);
+
+    // inline for needs compile-time bounds.
+    const bad = "fn main() -> i64 { let n = @argc()\n inline for i in 0..n { printInt(i) }\n return 0 }";
+    var c = main.Compiler.init(bad, "<bad_inline_for>");
+    c.quiet = true;
+    if (c.compile()) |belf| {
+        std.heap.page_allocator.free(belf);
+        return error.TestExpectedError;
+    } else |_| {}
+}
+
+test "ELF execution: &array passes the aggregate pointer, not the slot" {
+    // Regression: `&a` on a fixed-array local took the address of the stack
+    // slot holding the array pointer, so the callee wrote through a
+    // pointer-to-pointer and corrupted the caller's frame.
+    const src =
+        \\fn fill(p: *[4]i64, v: i64) {
+        \\    var i: i64 = 0
+        \\    while i < 4 {
+        \\        p[i] = v + i
+        \\        i = i + 1
+        \\    }
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let a: [4]i64 = [0; 4]
+        \\    fill(&a, 10)
+        \\    printInt(a[0])
+        \\    printInt(a[3])
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "array_addr_of");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("10\n13\n", res.stdout);
+}
+
+test "ELF execution: @Vector out-pointer parameter" {
+    const src =
+        \\fn scale(v: *@Vector(4, i64), k: i64, out: *@Vector(4, i64)) {
+        \\    var i: i64 = 0
+        \\    while i < 4 {
+        \\        out[i] = v[i] * k
+        \\        i = i + 1
+        \\    }
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let a: @Vector(4, i64) = [1, 2, 3, 4]
+        \\    let out: @Vector(4, i64) = [0; 4]
+        \\    scale(&a, 3, &out)
+        \\    printInt(out[1] + out[3]) // 6 + 12 = 18
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "vector_out_param");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("18\n", res.stdout);
+}
+
+test "ELF execution: u8 fixed-array literals agree with byte indexing" {
+    // Regression: a typed [N]u8 literal stored 8-byte slots while indexing
+    // reads bytes, so a[1] was 0. Literals now store bytes for byte-element
+    // arrays, matching index_expr and @read/@write buffers.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a: [4]u8 = [10, 20, 30, 40]
+        \\    printInt(a[0] as i64)
+        \\    printInt(a[1] as i64)
+        \\    printInt(a[3] as i64)
+        \\    let b: [8]u8 = [7; 8]
+        \\    printInt(b[0] as i64)
+        \\    printInt(b[7] as i64)
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(src);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "u8_array_literal");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("10\n20\n40\n7\n7\n", res.stdout);
 }
 
 test "target descriptor parsing, aliases, and backend resolution" {
@@ -3799,20 +4416,17 @@ test "differential trap parity across native ELF and IR VM" {
         var path_buf: [128]u8 = undefined;
         const tmp_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_trapp_{d}_{d}", .{ util.sysGetPid(), idx });
         {
-            const f = try std.fs.createFileAbsolute(tmp_path, .{ .mode = 0o755 });
-            defer f.close();
-            try f.writeAll(elf);
+            const f = try std.Io.Dir.createFileAbsolute(util.io(), tmp_path, .{ .permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))) });
+            defer f.close(util.io());
+            try f.writeStreamingAll(util.io(), elf);
         }
-        defer std.fs.deleteFileAbsolute(tmp_path) catch {};
-        const run_res = try std.process.Child.run(.{
-            .allocator = std.testing.allocator,
-            .argv = &[_][]const u8{tmp_path},
-        });
+        defer std.Io.Dir.deleteFileAbsolute(util.io(), tmp_path) catch {};
+        const run_res = try std.process.run(std.testing.allocator, util.io(), .{ .argv = &[_][]const u8{tmp_path} });
         std.testing.allocator.free(run_res.stdout);
         std.testing.allocator.free(run_res.stderr);
         switch (run_res.term) {
-            .Exited => |code| try std.testing.expect(code != 0),
-            .Signal => {},
+            .exited => |code| try std.testing.expect(code != 0),
+            .signal => {},
             else => {},
         }
 
@@ -4223,23 +4837,20 @@ test "Runtime security parity: exact CFI, ftoi NaN/OOB, bulk OOB, negative lengt
         var path_buf: [128]u8 = undefined;
         const tmp_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_c_trap_{d}_{d}", .{ util.sysGetPid(), idx });
         {
-            const f = try std.fs.createFileAbsolute(tmp_path, .{ .mode = 0o755 });
-            defer f.close();
-            try f.writeAll(c_bin);
+            const f = try std.Io.Dir.createFileAbsolute(util.io(), tmp_path, .{ .permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))) });
+            defer f.close(util.io());
+            try f.writeStreamingAll(util.io(), c_bin);
         }
-        defer std.fs.deleteFileAbsolute(tmp_path) catch {};
-        const c_run = try std.process.Child.run(.{
-            .allocator = std.testing.allocator,
-            .argv = &[_][]const u8{tmp_path},
-        });
+        defer std.Io.Dir.deleteFileAbsolute(util.io(), tmp_path) catch {};
+        const c_run = try std.process.run(std.testing.allocator, util.io(), .{ .argv = &[_][]const u8{tmp_path} });
         std.testing.allocator.free(c_run.stdout);
         std.testing.allocator.free(c_run.stderr);
         switch (c_run.term) {
-            .Exited => |code| {
+            .exited => |code| {
                 if (code == 0) std.debug.print("C11 did not trap for '{s}' (exit=0)\n", .{tc.name});
                 try std.testing.expect(code != 0);
             },
-            .Signal => {},
+            .signal => {},
             else => {},
         }
 
@@ -5908,7 +6519,6 @@ test "langref: unsupported entries are rejected with a diagnostic" {
     const probes = [_]struct { src: []const u8, why: []const u8 }{
         .{ .src = "fn main() -> i64 { return 5 |> 3 }", .why = "pipe_operator" },
         .{ .src = "async fn f() -> i64 { return 1 }\nfn main() -> i64 { return 0 }", .why = "async_await" },
-        .{ .src = "extern fn puts(s: string) -> i64\nfn main() -> i64 { return 0 }", .why = "extern_ffi" },
         .{ .src = "mod foo\nfn main() -> i64 { return 0 }", .why = "module_file" },
         .{ .src = "fn main() -> i64 { unsafe { } return 0 }", .why = "unsafe_block" },
         .{ .src = "fn main() -> i64 { asm(\"nop\") return 0 }", .why = "asm_block" },
@@ -7783,9 +8393,9 @@ test "native O2 preserves f64 loop-store gradients against finite differences" {
     // Keep this generic compiler regression independent of any model architecture.
     const source_path = "ai/tests/69_f64_loop_store_gradients.lir";
     const expected_path = "ai/tests/69_f64_loop_store_gradients.expected";
-    const source = try std.fs.cwd().readFileAlloc(std.testing.allocator, source_path, 1 << 20);
+    const source = try std.Io.Dir.cwd().readFileAlloc(util.io(), source_path, std.testing.allocator, .limited(1 << 20));
     defer std.testing.allocator.free(source);
-    const expected = try std.fs.cwd().readFileAlloc(std.testing.allocator, expected_path, 1 << 20);
+    const expected = try std.Io.Dir.cwd().readFileAlloc(util.io(), expected_path, std.testing.allocator, .limited(1 << 20));
     defer std.testing.allocator.free(expected);
     var compiler = main.Compiler.initWithOpts(
         source,
@@ -7827,7 +8437,7 @@ test "if-conversion never speculates a shift (guarded shift, all opt levels)" {
         const run = try runElfCapture(std.testing.allocator, elf, "guarded_shift");
         defer std.testing.allocator.free(run.stdout);
         try std.testing.expectEqual(@as(u8, 0), run.exit_code);
-        // `print` appends a newline in LIR, so the space is on its own line.
+        // printInt ends its line, so the bare space between the two numbers shows up at line start.
         try std.testing.expectEqualStrings("16\n 262140\n\n", run.stdout);
     }
 }
@@ -9082,6 +9692,7 @@ test "native vector dispatch selects AVX512, AVX2, and SSE2 with safe fallbacks"
     try std.testing.expectEqual(@as(u8, 0), sse_result.exit_code);
 }
 
+
 test "native O2 automatically vectorizes scalar AXPY loops with safe tails and overlap" {
     const source =
         \\fn axpy(dst: *f64, src: *f64, scale: f64, n: i64) -> i64 {
@@ -9726,4 +10337,396 @@ test "native vectorizer declines inclusive loops and induction values used after
     const result = try runElfCapture(std.testing.allocator, elf, "auto_axpy_fallback");
     defer std.testing.allocator.free(result.stdout);
     try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// vpdpbusd (u8 x i8) VNNI dot product, @kernel/@simd/@vnni/@wgmma
+// attributes, extern "C" declarations, and the NVPTX (PTX) backend
+// ═══════════════════════════════════════════════════════════════════
+//
+// @vnni_dot_u8_i8 is the instruction-level contract of `vpdpbusd` without
+// the instruction: i32-wrapping accumulation of unsigned x signed byte
+// products. The program below computes a scalar reference in i64 for
+// non-overflowing lengths and prints the raw result of a length that DOES
+// overflow i32 (100_000 x 255 x 127 = 3238500000 -> -1056467296 as i32),
+// whose expected value was computed independently in Python, not by any
+// Lir backend. Every backend (VM reference, native VNNI/scalar dispatch,
+// C11, and - via the CLI - Wasm) must print the same line and exit 0.
+
+test "@vnni_dot_u8_i8: i32-wrapping u8 x i8 dot matches the scalar reference on VM, native, and C11" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let x = @malloc(128) as *u8
+        \\    let w = @malloc(128) as *i8
+        \\    let wu = w as *u8
+        \\    var i: i64 = 0
+        \\    while i < 128 {
+        \\        x[i] = ((i * 7 + 1) % 256) as u8
+        \\        wu[i] = ((i * 13 + 5) % 256) as u8
+        \\        i = i + 1
+        \\    }
+        \\    let ns = [0, 1, 7, 37, 63, 64, 65, 128]
+        \\    var bad: i64 = 0
+        \\    var t: i64 = 0
+        \\    while t < 8 {
+        \\        let n = ns[t]
+        \\        var ref: i64 = 0
+        \\        var j: i64 = 0
+        \\        while j < n {
+        \\            // Reconstruct the signed value from the stored byte
+        \\            // explicitly: the reference must not depend on how any
+        \\            // backend widens an i8 cast.
+        \\            var wb = wu[j] as i64
+        \\            if wb >= 128 { wb = wb - 256 }
+        \\            ref = ref + (x[j] as i64) * wb
+        \\            j = j + 1
+        \\        }
+        \\        if (@vnni_dot_u8_i8(x, w, n) as i64) != ref { bad = bad + 1 }
+        \\        t = t + 1
+        \\    }
+        \\    let big = @malloc(100000) as *u8
+        \\    let bw = @malloc(100000) as *i8
+        \\    @memset(big, 255, 100000)
+        \\    @memset(bw as *u8, 127, 100000)
+        \\    printInt(@vnni_dot_u8_i8(big, bw, 100000) as i64)
+        \\    @free(x as *u8) @free(w as *u8) @free(big as *u8) @free(bw as *u8)
+        \\    return bad
+        \\}
+    ;
+    const expected = "-1056467296\n";
+
+    // 1. VM reference.
+    var vm_compiler = main.Compiler.initForTarget(source, "<vnni_vm>", .O2, main.Target.host(), .vm);
+    vm_compiler.quiet = true;
+    var vm_res = try vm_compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+
+    // 2. Native ELF: AVX-512_VNNI blob when CPUID/XGETBV allow it, scalar
+    // blob otherwise - both must be bit-identical.
+    const native = try compileSource(source);
+    defer std.testing.allocator.free(native);
+    const nrun = try runElfCapture(std.testing.allocator, native, "vnni_native");
+    defer std.testing.allocator.free(nrun.stdout);
+    try std.testing.expectEqual(@as(u8, 0), nrun.exit_code);
+    try std.testing.expectEqualStrings(expected, nrun.stdout);
+
+    // 3. C11 backend (the host C compiler may vectorize the helper or not;
+    // the i32-wrapping result is the same either way).
+    var c_compiler = main.Compiler.initForTarget(source, "<vnni_c>", .O2, main.Target.host(), .c);
+    c_compiler.quiet = true;
+    const c_elf = try c_compiler.compile();
+    defer std.heap.page_allocator.free(c_elf);
+    const crun = try runElfCapture(std.testing.allocator, c_elf, "vnni_c");
+    defer std.testing.allocator.free(crun.stdout);
+    try std.testing.expectEqual(@as(u8, 0), crun.exit_code);
+    try std.testing.expectEqualStrings(expected, crun.stdout);
+}
+
+test "@vnni_dot_u8_i8: negative length traps on native and in the VM" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let x = @malloc(16) as *u8
+        \\    let w = @malloc(16) as *i8
+        \\    printInt(@vnni_dot_u8_i8(x, w, 0 - 1))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(source);
+    defer std.testing.allocator.free(elf);
+    try runElfExpectSigIll(std.testing.allocator, elf, "vnni_neg_n");
+}
+
+test "extern \"C\": uncalled compiles everywhere, called needs a linker (C11), VM traps" {
+    const declared_only =
+        \\extern "C" fn abs(n: i32) -> i32
+        \\fn main() -> i64 { return 0 }
+    ;
+    // An uncalled declaration is inert on every backend: no symbol is
+    // referenced, so the native ELF links fine and exits 0.
+    const elf = try compileSource(declared_only);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "extern_decl_only");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+
+    const called =
+        \\extern "C" fn abs(n: i32) -> i32
+        \\fn main() -> i64 { return abs(0 - 42) as i64 }
+    ;
+    // Native ELF has no linker step for libc symbols here: fail closed
+    // instead of emitting a call to an address that would not resolve.
+    var native_c = main.Compiler.init(called, "<extern_native>");
+    native_c.quiet = true;
+    try std.testing.expectError(error.UnsupportedExtern, native_c.compile());
+
+    // The VM has no host C functions to call: the call traps.
+    var vm_c = main.Compiler.initForTarget(called, "<extern_vm>", .O2, main.Target.host(), .vm);
+    vm_c.quiet = true;
+    var vm_res = try vm_c.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(vm_res.trapped);
+
+    // The C11 backend emits the real C declaration and lets the host
+    // linker resolve it: this is the one backend that can run extern "C".
+    var c_c = main.Compiler.initForTarget(called, "<extern_c>", .O2, main.Target.host(), .c);
+    c_c.quiet = true;
+    const c_elf = try c_c.compile();
+    defer std.heap.page_allocator.free(c_elf);
+    const c_run = try runElfCapture(std.testing.allocator, c_elf, "extern_c");
+    defer std.testing.allocator.free(c_run.stdout);
+    try std.testing.expectEqual(@as(u8, 42), c_run.exit_code);
+}
+
+test "@kernel/@simd/@vnni/@wgmma attributes reach the IR and invalid values fail closed" {
+    const source =
+        \\@kernel(cluster = 4, smem_max = 228KB)
+        \\@simd(16)
+        \\@vnni
+        \\@wgmma(m = 64, n = 32, k = 16)
+        \\fn tile(x: *f32, n: i64) -> void {
+        \\    var i: i64 = 0
+        \\    while i < n { x[i] = x[i] + 1.0 i = i + 1 }
+        \\}
+        \\fn main() -> i64 { return 0 }
+    ;
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    var compiler = main.Compiler.initWithOpts(source, "<accel_attrs>", .O2);
+    compiler.quiet = true;
+    try compiler.compileToIR(module);
+    var found = false;
+    for (module.fns[0..module.fn_count]) |*f| {
+        if (!f.accel.is_kernel) continue;
+        found = true;
+        try std.testing.expectEqual(@as(u32, 4), f.accel.kernel_cluster);
+        try std.testing.expectEqual(@as(u32, 228 * 1024), f.accel.kernel_smem_bytes);
+        try std.testing.expectEqual(@as(u32, 16), f.accel.simd_width);
+        try std.testing.expect(f.accel.is_vnni);
+        try std.testing.expect(f.accel.is_wgmma);
+        try std.testing.expectEqual(@as(u32, 64), f.accel.wgmma_m);
+        try std.testing.expectEqual(@as(u32, 32), f.accel.wgmma_n);
+        try std.testing.expectEqual(@as(u32, 16), f.accel.wgmma_k);
+    }
+    try std.testing.expect(found);
+
+    const bad_sources = [_][]const u8{
+        "@simd(7)\nfn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
+        "@kernel(smem_max = 300KB)\nfn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
+        "@kernel(cluster = 32)\nfn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
+        "@wgmma(m = 64, n = 32, k = 16)\nfn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
+        "extern \"C\" fn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
+    };
+    for (bad_sources) |bad| {
+        var c = main.Compiler.init(bad, "<accel_attrs_bad>");
+        c.quiet = true;
+        if (c.check()) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
+test "@simd(N) lowers the native vectorizer's minimum trip count for that function" {
+    // The threshold is what the dispatch guard's first constant is built
+    // from; testing it directly keeps this independent of whether a given
+    // host build matches a loop shape (the loop-shape tests are separate,
+    // and their bound-proving passes are the fragile part).
+    var f: ir_mod.IRFn = undefined;
+    ir_mod.IRModule.initFnSlot(&f, 0, 1, 0, 0, 0);
+    try std.testing.expectEqual(@as(i64, 8), ir_native_vectorizer.minTripCount(&f));
+    f.accel.simd_width = 4;
+    try std.testing.expectEqual(@as(i64, 4), ir_native_vectorizer.minTripCount(&f));
+    f.accel.simd_width = 16;
+    try std.testing.expectEqual(@as(i64, 16), ir_native_vectorizer.minTripCount(&f));
+    // Out-of-range widths (only reachable through a hand-built IRFn) fall
+    // back to the default instead of trusting the annotation.
+    f.accel.simd_width = 3;
+    try std.testing.expectEqual(@as(i64, 8), ir_native_vectorizer.minTripCount(&f));
+}
+
+test "NVPTX backend emits PTX for nvptx-sm90a and host backends reject @wgmma" {
+    const source =
+        \\@kernel(cluster = 2, smem_max = 16KB)
+        \\@wgmma(m = 64, n = 32, k = 16)
+        \\fn tile(acc: *f32, da: i64, db: i64) -> void {
+        \\    @wgmma_m64n32k16_f32_f16(da, db, acc, 1)
+        \\}
+        \\@kernel
+        \\fn dot_kernel(x: *u8, w: *i8, n: i64, out: *i64) -> void {
+        \\    out[0] = @vnni_dot_u8_i8(x, w, n)
+        \\}
+        \\fn main() -> i64 { return 0 }
+    ;
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    var compiler = main.Compiler.initWithOpts(source, "<nvptx_emit>", .O2);
+    compiler.quiet = true;
+    try compiler.compileToIR(module);
+
+    const nv_target = main.Target.parse("nvptx-sm90a") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(main.Arch.nvptx, nv_target.arch);
+    try std.testing.expectEqual(main.BinaryFormat.ptx, nv_target.binaryFormat());
+    try std.testing.expectEqualStrings(".ptx", nv_target.exeSuffix());
+    try std.testing.expectEqual(main.BackendKind.nvptx, nv_target.resolveBackend(.auto));
+
+    const ptx = try main.Backend.emitBinary(std.testing.allocator, module, source, nv_target, .nvptx, .host);
+    defer std.testing.allocator.free(ptx);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, ".target sm_90a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "wgmma.fence.sync.aligned;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "__lir_vnni_dot_u8_i8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, ".visible .entry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, ".shared .align 16 .b8 __lir_smem_") != null);
+
+    // Host backends must refuse the @wgmma module rather than lower it.
+    var host_c = main.Compiler.init(source, "<wgmma_host>");
+    host_c.quiet = true;
+    try std.testing.expectError(error.UnsupportedWgmma, host_c.compile());
+}
+
+test "NVPTX backend emits Hopper DSMEM PTX and host backends reject it" {
+    const source =
+        \\@kernel(cluster = 4)
+        \\fn cluster_perm(src: i64, rank: i64) -> void {
+        \\    let addr = @dsmem_map(src, rank)
+        \\    @dsmem_store_f32(addr, 1.5)
+        \\    @cluster_sync()
+        \\    let v = @dsmem_load_f32(addr)
+        \\    @dsmem_store_f32(addr, v)
+        \\}
+        \\fn main() -> i64 { return 0 }
+    ;
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    var compiler = main.Compiler.initWithOpts(source, "<dsmem_emit>", .O2);
+    compiler.quiet = true;
+    try compiler.compileToIR(module);
+
+    const nv_target = main.Target.parse("nvptx-sm90a") orelse return error.TestUnexpectedResult;
+    const ptx = try main.Backend.emitBinary(std.testing.allocator, module, source, nv_target, .nvptx, .host);
+    defer std.testing.allocator.free(ptx);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "mapa.shared::cluster.u64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "barrier.cluster.arrive.aligned;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "barrier.cluster.wait.aligned;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "st.shared::cluster.f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptx, "ld.shared::cluster.f32") != null);
+
+    // Host backends refuse the module instead of lowering a cluster they
+    // cannot run.
+    var host_c = main.Compiler.init(source, "<dsmem_host>");
+    host_c.quiet = true;
+    try std.testing.expectError(error.UnsupportedDsemem, host_c.compile());
+}
+
+test "@align(N) pads a struct's size/alignment and @comptime const/fn evaluate" {
+    const source =
+        \\@align(64)
+        \\struct Head {
+        \\    a: i64
+        \\    b: i64
+        \\    c: i64
+        \\}
+        \\@comptime const D: i64 = 4096
+        \\@comptime fn sq(n: i64) -> i64 { return n * n }
+        \\fn main() -> i64 {
+        \\    let h = Head { a: D, b: 2, c: 3 }
+        \\    printInt(@size_of(Head))
+        \\    printInt(@align_of(Head))
+        \\    printInt(h.a + sq(3))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSource(source);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "align_comptime");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    try std.testing.expectEqualStrings("64\n64\n4105\n", run.stdout);
+}
+
+test "@align misuse and a non-power-of-two width are rejected" {
+    const bad = [_][]const u8{
+        "@align(64)\nfn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
+        "@align(3)\nstruct S { a: i64 }\nfn main() -> i64 { return 0 }",
+        "@align(8192)\nstruct S { a: i64 }\nfn main() -> i64 { return 0 }",
+    };
+    for (bad) |src| {
+        var c = main.Compiler.init(src, "<align_bad>");
+        c.quiet = true;
+        if (c.check()) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
+test "@unroll(N) hint drives the counted-loop unroller's factor" {
+    const opt = @import("kor/opt.zig");
+    var f: ir_mod.IRFn = undefined;
+    ir_mod.IRModule.initFnSlot(&f, 0, 1, 0, 0, 0);
+    f.vreg_count = 10;
+    // Default heuristic: 8x for tiny bodies, 4x for larger ones.
+    try std.testing.expectEqual(@as(u16, 8), opt.unrollFactorFor(&f, 4));
+    try std.testing.expectEqual(@as(u16, 4), opt.unrollFactorFor(&f, 12));
+    // The hint wins over the heuristic in both directions.
+    f.accel.unroll_factor = 2;
+    try std.testing.expectEqual(@as(u16, 2), opt.unrollFactorFor(&f, 4));
+    f.accel.unroll_factor = 8;
+    try std.testing.expectEqual(@as(u16, 8), opt.unrollFactorFor(&f, 12));
+    // 1 keeps the loop rolled.
+    f.accel.unroll_factor = 1;
+    try std.testing.expectEqual(@as(u16, 0), opt.unrollFactorFor(&f, 4));
+    // No vreg room: fall back to no unrolling rather than overflow.
+    f.accel.unroll_factor = 8;
+    f.vreg_count = 60000;
+    try std.testing.expectEqual(@as(u16, 0), opt.unrollFactorFor(&f, 12));
+}
+
+test "@unroll(2) and @unroll(1) loops compute the same result as the default" {
+    const source =
+        \\@unroll(2)
+        \\fn acc2(xs: *i64, n: i64) -> i64 {
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < n { s = s + xs[i] i = i + 1 }
+        \\    return s
+        \\}
+        \\@unroll(1)
+        \\fn acc_rolled(xs: *i64, n: i64) -> i64 {
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < n { s = s + xs[i] i = i + 1 }
+        \\    return s
+        \\}
+        \\fn acc_default(xs: *i64, n: i64) -> i64 {
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < n { s = s + xs[i] i = i + 1 }
+        \\    return s
+        \\}
+        \\fn main() -> i64 {
+        \\    let xs = @malloc(8 * 64) as *i64
+        \\    var i: i64 = 0
+        \\    while i < 64 { xs[i] = i * 3 - 7 i = i + 1 }
+        \\    var want: i64 = 0
+        \\    i = 0
+        \\    while i < 64 { want = want + xs[i] i = i + 1 }
+        \\    var want37: i64 = 0
+        \\    i = 0
+        \\    while i < 37 { want37 = want37 + xs[i] i = i + 1 }
+        \\    var bad: i64 = 0
+        \\    if acc2(xs, 64) != want { bad = bad + 1 }
+        \\    if acc_rolled(xs, 64) != want { bad = bad + 1 }
+        \\    if acc_default(xs, 64) != want { bad = bad + 1 }
+        \\    if acc2(xs, 37) != want37 { bad = bad + 1 }
+        \\    @free(xs as *u8)
+        \\    return bad
+        \\}
+    ;
+    const elf = try compileSource(source);
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "unroll_hint");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run.exit_code);
 }

@@ -1,0 +1,53 @@
+// KTS v1 encoder CLI surface for host scripts (stdin arg -> hex stdout).
+//
+// Usage:
+//   lir run kineta/src/pretrain_kts_tool.lir -- "<raw UTF-8 text>"
+//
+// Encodes the raw bytes through the KFT byte-fallback map, wraps the u16 LE
+// token stream in the KTS v1 wire format (BLAKE3 digest), self-verifies the
+// buffer, and prints the complete file as one lowercase hex line on stdout.
+// A host script (kineta/data/make_kts.py) writes those bytes to a .kts file.
+import "lib.lir"
+import "tokenizer.lir"
+import "blake3.lir"
+import "pretrain_data.lir"
+
+fn main() -> i64 {
+    if @argc() < 2 {
+        println("usage: lir run kineta/src/pretrain_kts_tool.lir -- <text>")
+        return 1
+    }
+    let text = @argv(1)
+    let n = text.len
+    let slots = @malloc(8 * n) as *i64
+    if pretrain_text_to_slots(text as *u8, n, slots, n) != n {
+        @free(slots as *u8)
+        return 2
+    }
+    let total = kts_total_bytes(n)
+    let buf = @malloc(total) as *u8
+    if kts_encode(slots, n, buf, total) != total {
+        @free(slots as *u8)
+        @free(buf as *u8)
+        return 3
+    }
+    if kts_verify(buf, total) != 0 {
+        @free(slots as *u8)
+        @free(buf as *u8)
+        return 4
+    }
+    let digits = "0123456789abcdef"
+    let hex = @malloc(total * 2) as *u8
+    var i: i64 = 0
+    while i < total {
+        let b = @read_u8(@ptr_add(buf, i)) as i64
+        @write_u8(@ptr_add(hex, i * 2), (digits[b >> 4] as u8))
+        @write_u8(@ptr_add(hex, i * 2 + 1), (digits[b & 0xF] as u8))
+        i = i + 1
+    }
+    println(@string_new(hex, total * 2))
+    @free(hex as *u8)
+    @free(buf as *u8)
+    @free(slots as *u8)
+    return 0
+}

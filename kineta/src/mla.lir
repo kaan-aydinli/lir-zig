@@ -1,0 +1,263 @@
+// Decoupled MLA double absorption (PDF Ch. 6.1, Eq. 8-11), exact at
+// reference scale.
+//
+// The claim under test is an algebraic identity, not a speed number:
+//   scores:  q . (W_UK c)        ==  (W_UK^T q) . c
+//   output:  W_O (sum a v)       ==  (W_O W_UV) sum a c   with v = W_UV c
+// so the whole attention can run in the compressed d-dimensional latent
+// space. Shapes here: D = 4 (model), d = 4 (latent), dh = 4 (head).
+//
+// The monograph writes the absorbed query as W_Q W_UK; with W_UK mapping
+// latent -> head (dh x d) the absorbed form is W_UK^T q (d x dh times
+// dh), which is what makes the shapes meet. The identity tested here is
+// the one that matters: identical scores, identical outputs.
+
+fn mla_softmax(scores: *f64, n: i64, out: *f64) {
+    var mx = scores[0]
+    var i: i64 = 1
+    while i < n {
+        if (scores[i] > mx) { mx = scores[i] }
+        i = i + 1
+    }
+    var sum: f64 = 0.0
+    i = 0
+    while i < n {
+        out[i] = kineta_exp(scores[i] - mx)
+        sum = sum + out[i]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        out[i] = out[i] / sum
+        i = i + 1
+    }
+}
+
+#[test]
+fn mla_double_absorption_matches_the_explicit_form_exactly() {
+    const D: i64 = 4
+    const d: i64 = 4
+    const dh: i64 = 4
+    const T: i64 = 3
+    let h = @malloc(8 * D) as *f64
+    let W_Q = @malloc(8 * dh * D) as *f64
+    let W_DKV = @malloc(8 * d * D) as *f64
+    let W_UK = @malloc(8 * dh * d) as *f64
+    let W_UV = @malloc(8 * d * d) as *f64
+    let W_O = @malloc(8 * D * d) as *f64
+    let c_all = @malloc(8 * T * d) as *f64
+    let q = @malloc(8 * dh) as *f64
+    let qa = @malloc(8 * d) as *f64
+    let scores = @malloc(8 * T) as *f64
+    let scores_abs = @malloc(8 * T) as *f64
+    let probs = @malloc(8 * T) as *f64
+    let probs_abs = @malloc(8 * T) as *f64
+    let v = @malloc(8 * d) as *f64
+    let acc = @malloc(8 * d) as *f64
+    let acc_abs = @malloc(8 * d) as *f64
+    let out_exp = @malloc(8 * D) as *f64
+    let out_abs = @malloc(8 * D) as *f64
+    let W_tilde_O = @malloc(8 * D * d) as *f64
+    let k = @malloc(8 * dh) as *f64
+
+    var i: i64 = 0
+    while i < D {
+        h[i] = 0.3 * (i as f64) - 0.4
+        i = i + 1
+    }
+    i = 0
+    while i < dh * D {
+        W_Q[i] = 0.1 * ((i * 7) % 5) as f64 - 0.2
+        i = i + 1
+    }
+    i = 0
+    while i < d * D {
+        W_DKV[i] = 0.05 * ((i * 3) % 7) as f64 - 0.1
+        i = i + 1
+    }
+    i = 0
+    while i < dh * d {
+        W_UK[i] = 0.2 * ((i * 5) % 4) as f64 - 0.3
+        i = i + 1
+    }
+    i = 0
+    while i < d * d {
+        W_UV[i] = 0.15 * ((i * 11) % 5) as f64 - 0.25
+        i = i + 1
+    }
+    i = 0
+    while i < D * d {
+        W_O[i] = 0.1 * ((i * 13) % 3) as f64 - 0.1
+        i = i + 1
+    }
+
+    // Latent keys/values for T tokens: c_t = W_DKV h_t (same h every token
+    // here, with a small token offset so the rows differ).
+    var t: i64 = 0
+    while t < T {
+        var h_t: [4]f64 = [0.0; 4]
+        i = 0
+        while i < D {
+            h_t[i] = h[i] + 0.1 * (t as f64)
+            i = i + 1
+        }
+        mv(W_DKV, d, D, &h_t[0], @ptr_add(c_all, t * d * 8))
+        t = t + 1
+    }
+
+    // Explicit: q = W_Q h; score_t = q . (W_UK c_t); v_t = W_UV c_t;
+    // out = W_O (sum_t p_t v_t).
+    mv(W_Q, dh, D, h, q)
+    t = 0
+    while t < T {
+        mv(W_UK, dh, d, @ptr_add(c_all, t * d * 8), k)
+        scores[t] = dotv(q, k, dh)
+        t = t + 1
+    }
+    mla_softmax(scores, T, probs)
+    mat_zero(acc, d)
+    t = 0
+    while t < T {
+        mv(W_UV, d, d, @ptr_add(c_all, t * d * 8), v)
+        i = 0
+        while i < d {
+            acc[i] = acc[i] + probs[t] * v[i]
+            i = i + 1
+        }
+        t = t + 1
+    }
+    mv(W_O, D, d, acc, out_exp)
+
+    // Absorbed: qa = W_UK^T q; score_t = qa . c_t; out = (W_O W_UV) sum p c.
+    mtv(W_UK, dh, d, q, qa)
+    t = 0
+    while t < T {
+        scores_abs[t] = dotv(qa, @ptr_add(c_all, t * d * 8), d)
+        t = t + 1
+    }
+    mla_softmax(scores_abs, T, probs_abs)
+    mat_zero(acc_abs, d)
+    t = 0
+    while t < T {
+        i = 0
+        while i < d {
+            acc_abs[i] = acc_abs[i] + probs_abs[t] * c_all[t * d + i]
+            i = i + 1
+        }
+        t = t + 1
+    }
+    mm(W_O, W_UV, W_tilde_O, D, d, d)
+    mv(W_tilde_O, D, d, acc_abs, out_abs)
+
+    t = 0
+    while t < T {
+        @assert(kineta_abs(scores[t] - scores_abs[t]) < 1e-12)
+        @assert(kineta_abs(probs[t] - probs_abs[t]) < 1e-12)
+        t = t + 1
+    }
+    i = 0
+    while i < D {
+        @assert(kineta_abs(out_exp[i] - out_abs[i]) < 1e-12)
+        i = i + 1
+    }
+
+    @free(h as *u8) @free(W_Q as *u8) @free(W_DKV as *u8) @free(W_UK as *u8)
+    @free(W_UV as *u8) @free(W_O as *u8) @free(c_all as *u8) @free(q as *u8)
+    @free(qa as *u8) @free(scores as *u8) @free(scores_abs as *u8)
+    @free(probs as *u8) @free(probs_abs as *u8) @free(v as *u8) @free(acc as *u8)
+    @free(acc_abs as *u8) @free(out_exp as *u8) @free(out_abs as *u8)
+    @free(W_tilde_O as *u8) @free(k as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// ABI primitive 13 (PDF Ch. 6.2, Eq. 12): precomputed YaRN RoPE table.
+// theta_{t,i} = (t / yarn) * 10000^(-2i/dim); no @sin/@cos runs at inference,
+// the table is computed once at init and applied by rope_lut_apply.
+// ---------------------------------------------------------------------------
+
+fn kineta_cos(x: f64) -> f64 {
+    const HALF_PI: f64 = 1.570796326794896619231321691639751442
+    return kineta_sin(x + HALF_PI)
+}
+
+// Per-pair frequency ratio 10000^(-2/dim).
+fn rope_freq_ratio(dim: i64) -> f64 {
+    return kineta_exp(-2.0 * kineta_log(10000.0) / (dim as f64))
+}
+
+fn rope_table_fill(max_pos: i64, dim: i64, yarn: f64, cos_out: *f64, sin_out: *f64) {
+    let ratio = rope_freq_ratio(dim)
+    var t: i64 = 0
+    while t < max_pos {
+        var freq: f64 = 1.0
+        var i: i64 = 0
+        while i < dim / 2 {
+            let theta = ((t as f64) / yarn) * freq
+            cos_out[t * (dim / 2) + i] = kineta_cos(theta)
+            sin_out[t * (dim / 2) + i] = kineta_sin(theta)
+            freq = freq * ratio
+            i = i + 1
+        }
+        t = t + 1
+    }
+}
+
+// Rotates consecutive (even, odd) pairs by the table row of position t.
+fn rope_lut_apply(x: *f64, t: i64, dim: i64, cos_tab: *f64, sin_tab: *f64, out: *f64) {
+    var i: i64 = 0
+    while i < dim / 2 {
+        let c = cos_tab[t * (dim / 2) + i]
+        let s = sin_tab[t * (dim / 2) + i]
+        let a = x[2 * i]
+        let b = x[2 * i + 1]
+        out[2 * i] = a * c - b * s
+        out[2 * i + 1] = a * s + b * c
+        i = i + 1
+    }
+}
+
+#[test]
+fn rope_lut_is_a_rotation_and_matches_the_yarn_angle() {
+    const MAXP: i64 = 8
+    const DIM: i64 = 8
+    let cos_tab = @malloc(8 * MAXP * (DIM / 2)) as *f64
+    let sin_tab = @malloc(8 * MAXP * (DIM / 2)) as *f64
+    rope_table_fill(MAXP, DIM, 1.0, cos_tab, sin_tab)
+    let x = @malloc(8 * DIM) as *f64
+    let y = @malloc(8 * DIM) as *f64
+    let z = @malloc(8 * DIM) as *f64
+    var rng: i64 = 8
+    var i: i64 = 0
+    while i < DIM {
+        x[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    // t = 0 is the identity.
+    rope_lut_apply(x, 0, DIM, cos_tab, sin_tab, y)
+    i = 0
+    while i < DIM {
+        @assert(kineta_abs(x[i] - y[i]) < 1e-12)
+        i = i + 1
+    }
+    // Any position is a rotation: the norm is preserved.
+    rope_lut_apply(x, 5, DIM, cos_tab, sin_tab, y)
+    @assert(kineta_abs(norm2(x, DIM) - norm2(y, DIM)) < 1e-12)
+    // Channel pair 0 has frequency 1, so its angle is exactly t / yarn.
+    @assert(kineta_abs(cos_tab[5 * (DIM / 2)] - kineta_cos(5.0)) < 1e-12)
+    @assert(kineta_abs(sin_tab[5 * (DIM / 2)] - kineta_sin(5.0)) < 1e-12)
+    // Applying the negated sine table is the inverse rotation.
+    var neg_sin = @malloc(8 * MAXP * (DIM / 2)) as *f64
+    i = 0
+    while i < MAXP * (DIM / 2) {
+        neg_sin[i] = 0.0 - sin_tab[i]
+        i = i + 1
+    }
+    rope_lut_apply(y, 5, DIM, cos_tab, neg_sin, z)
+    i = 0
+    while i < DIM {
+        @assert(kineta_abs(x[i] - z[i]) < 1e-12)
+        i = i + 1
+    }
+    @free(cos_tab as *u8) @free(sin_tab as *u8) @free(neg_sin as *u8)
+    @free(x as *u8) @free(y as *u8) @free(z as *u8)
+}

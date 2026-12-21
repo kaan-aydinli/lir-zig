@@ -1,0 +1,178 @@
+KINETA örnek ön-eğitim veri seti
+================================
+
+Bu dosya KINETA-FW referans ön-eğitim sürücüsü için hazırlanmış küçük,
+çok dilli bir örnek derlemdir. Herhangi bir UTF-8 metin gibi ham bayt
+dizisi olarak okunabilir; KFT bayt geri dönüşü her baytı 9 + bayt
+kimliğine eşler. Böylece Türkçe karakterler, İngilizce sözcükler, sayılar,
+noktalama işaretleri ve basit kod parçaları tek bir kayıpsız biçimde
+temsil edilir. Veri seti gerçek üretim verisi değildir; biçimleri,
+akışı ve kontrol noktası kaydetme akışını denemek için kullanılır.
+
+Bölüm 1: Dil ve öğrenme
+-----------------------
+
+Dil, insanların düşüncelerini paylaşmak için kullandığı en eski araçlardan
+biridir. Bir dil modeli, büyük miktarda metindeki tekrar eden örüntüleri
+gözlemleyerek bir sonraki belirteci tahmin etmeyi öğrenir. Ön-eğitim
+sırasında model henüz belirli bir göreve odaklanmaz; genel dil yapısını,
+sözcük dağılımlarını ve bağlam ilişkilerini kazanır. Bu nedenle veri
+kalitesi, çeşitlilik ve tekrarların miktarı öğrenme sürecini doğrudan
+etkiler.
+
+Bir metin parçasını işlerken model soldan sağa ilerler. Her adımda önceki
+belirteçlerden bir gizli durum üretir, ardından sözlükteki tüm belirteçler
+için puanlar hesaplar ve doğru sonraki belirtecin olasılığını artırmaya
+çalışır. Kullanılan kayıp fonksiyonu çapraz entropidir; modelin doğru
+belirtece verdiği olasılık düşük olduğunda kayıp yükselir. Eğitim
+ilerledikçe kayıp genellikle düşer, ancak her adımda düşüş garanti
+değildir. Küçük ölçekli deneylerde dalgalanmalar normaldir ve ortalama
+eğilime bakmak gerekir.
+
+Türkçe, eklemeli bir dil yapısına sahiptir. Köklere eklenen ekler
+sözcüğün anlamını ve dilbilgisel rolünü değiştirir. Bu özellik, alt
+sözcük birimlerinin önemini artırır. Bayt düzeyinde bir temsil kullanmak,
+bilinmeyen karakter sorununu ortadan kaldırır; ancak diziler daha uzun
+olur. BPE gibi birleştirme yöntemleri sık geçen parçaları tek kimliğe
+indirger ve modelin daha az adımda daha fazla bağlam görmesini sağlar.
+Örnek sürücü bu dosyada yalnız bayt geri dönüşünü kullanır; bu yüzden her
+ASCII baytı ayrı bir belirteçtir.
+
+Bölüm 2: Veri akışı ve karıştırma
+---------------------------------
+
+Büyük bir derlem belleğe sığmayabilir. Sabit boyutlu bir okuma penceresi
+ve Vitter rezervuar örneklemesi, bellek kullanımını dosya boyutundan
+bağımsız tutar. Sürücü token akışını küçük bir pencereye okur ve her
+öğeyi rezervuara sunar. Rezervuar dolduktan sonra yeni gelen öğe, görülen
+öğe sayısına bağlı bir olasılıkla rastgele bir yuvayı değiştirir. Bu
+yöntem, akıştaki her öğenin rezervuara eşit olasılıkla girmesini sağlar.
+
+Eğitim sırasında belirteçlerin yaklaşık yüzde doksan beşi rezervuardan,
+yüzde beşi ise taze akıştan seçilir. Rezervuar geçmişten hatırlanan
+örnekleri korur; taze akış ise modelin yeni veri görmesini sağlar. Bu
+karışım, unutmayı azaltma ile güncel veriyi takip etme arasında bir denge
+kurar. Örnek sürücüde rezervuar boyutu yapılandırılabilir; küçük
+denemelerde 32 veya 64 yuva yeterlidir.
+
+Kontrol noktası kaydedildiğinde yalnız model ağırlıkları değil, akışın
+konumu, görülen öğe sayısı, rastgele sayı üretecinin durumu ve rezervuar
+içeriği de saklanır. Böylece eğitim kesintiye uğradıktan sonra kaldığı
+yerden tam olarak devam edebilir. Aynı tohum ve aynı veri ile yeniden
+başlatılan koşu, kayıp değerlerini bit düzeyinde tekrar üretebilmelidir.
+
+Bölüm 3: Bağlam uzunluğu ve müfredat
+------------------------------------
+
+Kısa dizilerle başlamak, eğitimin ilk aşamasında daha hızlı öğrenmeyi
+sağlar. Daha sonra dizi uzunluğu kademeli olarak artırılır. Son aşamada
+model uzun bağlamla çalışır ve dikkat mekanizması daha geniş bir geçmişi
+kullanır. Müfredat yaklaşımı, eğitimin toplam dikkat işini azaltabilir;
+ancak bu tasarruf tamamen kullanılan karışıma bağlıdır. Eğer tüm adımlar
+zaten uzun bağlamla yapılıyorsa tasarruf sıfırdır.
+
+Örnek kurulumda adımların ilk yüzde altmışı kısa dizilerle, sonraki
+yüzde yirmi beşi doğrusal bir geçişle, son yüzde on beşi ise uzun
+dizilerle çalışır. Bu, çağrışım ve akıl yürütme için daha uzun bağlamı
+son aşamada devreye alır. Dikkat tasarrufu ölçülürken sabit bir yüzde
+iddia edilmez; gerçek karışımın ortalama dizi uzunluğu hesaplanır.
+
+Bölüm 4: Optimizasyon ve bellek
+-------------------------------
+
+Öğrenme oranı önce ısınma aşamasında doğrusal olarak yükselir, ardından
+bir plato boyunca sabit kalır ve sonunda kosinüs eğrisiyle düşer. Bu
+çizelgeye WSD denir. Plato bölgesinde alınan kontrol noktaları, devam
+eğitiminde ani öğrenme oranı sıçramasına yol açmaz. Kararlı bölge, model
+yeterince olgunlaştığında yapılan kayıtlar için uygundur.
+
+AdamW iyileştiricisi birinci ve ikinci momentleri tutar. Referans
+uygulamada bu momentler 64 değerlik gruplara bölünür ve her grup için tek
+bir ölçek saklanır. Değerler 8 bitlik işaretli sayılara nicemlenir;
+nicemleme sırasında stokastik yuvarlama kullanılır. Stokastik yuvarlama
+beklenen değeri korur ve birikimli yanlılığı azaltır. Bu yöntem, bellek
+maliyetini düşürürken öğrenme davranışını yaklaşık olarak korumayı
+amaçlar.
+
+Ağırlık çürümesi yalnızca ağırlıklara uygulanır, gradyanlara değil.
+Gradyan normu her adımda hesaplanır ve izlenir. Norm aniden büyürse
+öğrenme oranını düşürmek veya gradyanları kırpmak yararlı olabilir.
+Örnek sürücü normu raporlar; kullanıcı isteğine göre dışarıdan ek
+denetimler uygulanabilir.
+
+Bölüm 5: MoE yönlendirme ve yük dengesi
+---------------------------------------
+
+Uzman karışımı (MoE) katmanında her belirteç birkaç uzmandan yalnızca en
+uygun olanları seçer. Router puanları sigmoid ile hesaplanır ve seçilen
+uzmanların puanları toplamlarına bölünerek ağırlıklar oluşturulur. Yük
+dengesizliği bazı uzmanların aşırı kullanılmasına, bazılarının ise boş
+kalmasına yol açabilir. Yardımcı kayıp kullanmadan dengelemek için her
+uzmana bir yanlılık terimi eklenir. Bu terim yalnızca seçimi etkiler,
+ağırlıkları etkilemez. Her adımdan sonra yük ortalamanın üstündeki
+uzmanların yanlılığı azaltılır, altındaki uzmanlarınki ise artırılır.
+
+Bölüm 6: Kod parçaları
+----------------------
+
+Aşağıdaki basit örnekler, veri setinin kod ve teknik metin içerdiğini
+gösterir. Bunlar çalıştırılabilir dosyalar değil, yalnızca metin
+parçalarıdır.
+
+Python örneği:
+
+def moving_average(values, window):
+    if window <= 0:
+        raise ValueError("window must be positive")
+    out = []
+    total = 0.0
+    for i, value in enumerate(values):
+        total += value
+        if i >= window:
+            total -= values[i - window]
+        if i >= window - 1:
+            out.append(total / window)
+    return out
+
+Zig benzeri bir döngü:
+
+var i: usize = 0;
+var total: i64 = 0;
+while (i < values.len) : (i += 1) {
+    total += values[i];
+}
+
+Lir benzeri bir döngü:
+
+var i: i64 = 0
+var total: i64 = 0
+while i < n {
+    total = total + values[i]
+    i = i + 1
+}
+
+Matematik notları:
+
+Bir doğrusal bağıntı y = a*x + b biçimindedir. Ortalama karesel hata,
+tahmin ile gerçek değer arasındaki farkın karesinin ortalamasıdır. Türev,
+fonksiyonun bir noktadaki değişim hızını verir. Zincir kuralı, bileşke
+fonksiyonların türevini hesaplamak için kullanılır. Olasılıkta softmax
+fonksiyonu puanları pozitif ve toplamı bir olan değerlere dönüştürür.
+
+Bölüm 7: Değerlendirme ve dürüstlük
+-----------------------------------
+
+Bir modelin eğitim kaybı düşerken görülmemiş verideki kaybı yükselebilir.
+Bu nedenle eğitim verisinden ayrı bir doğrulama kümesi tutmak önemlidir.
+Değerlendirme sırasında model ağırlıkları değiştirilmemeli, yalnız ileri
+hesaplama yapılmalıdır. Küçük örneklemlerde ölçüm gürültülü olabilir;
+sonuçları abartmamak ve gerçek sayıları raporlamak gerekir. Yapılan
+deneylerin kapsamı, sınırları ve varsayımları açıkça belirtilmelidir.
+
+Bu veri seti eğitim altyapısını denemek için hazırlanmıştır. Gerçek bir
+dil modeli için çok daha büyük, lisansı uygun, temizlenmiş ve dengelenmiş
+veri gerekir. Yine de küçük denemelerde akış, müfredat, kayıt ve geri
+yükleme davranışını gözlemlemek mümkündür.
+
+Son not: tekrar eden desenler öğrenmeyi kolaylaştırır. kineta kineta
+kineta veri akışı akışı akışı bağlam bağlam bağlam model model model.

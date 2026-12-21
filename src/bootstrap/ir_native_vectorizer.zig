@@ -17,6 +17,16 @@ const IRModule = ir.IRModule;
 const MAX_TRACKED_VREGS = 4096;
 const MAX_PREDS = 32;
 const MIN_VECTOR_TRIP_COUNT: i64 = 8;
+
+/// Minimum trip count worth vectorizing in one function. An `@simd(N)`
+/// annotation is the programmer asserting that N-wide vector setup pays off
+/// in this function, so it replaces the default threshold of 8; every other
+/// dispatch guard (bounds, overlap, scalar fallback) is unchanged.
+pub fn minTripCount(f: *const IRFn) i64 {
+    const w = f.accel.simd_width;
+    if (w >= 4 and w <= 64) return @intCast(w);
+    return MIN_VECTOR_TRIP_COUNT;
+}
 const MAX_SAFE_TRIP_COUNT: i64 = @as(i64, 1) << 59;
 
 const DefInfo = struct {
@@ -223,7 +233,7 @@ fn findVectorLoop(
     pred_counts: *const [ir.MAX_BLOCKS_PER_FN]u8,
     loop_blocks: *[ir.MAX_BLOCKS_PER_FN]bool,
 ) ?VectorLoop {
-    if (f.block_count < 4 or f.block_count > 128 or f.vreg_count >= MAX_TRACKED_VREGS) return null;
+    if (f.block_count < 3 or f.block_count > 128 or f.vreg_count >= MAX_TRACKED_VREGS) return null;
 
     for (0..f.block_count) |body_usize| {
         const body_idx: u16 = @intCast(body_usize);
@@ -244,31 +254,39 @@ fn findVectorLoop(
             // to the header; accepting an inverted edge or <= would change the
             // trip count by one.
             if (term.target_block != header_idx or term.alt_block != exit_idx) continue;
+            // Rotated loops put the entry test in the preheader and the
+            // latch test at the end of the body, so the body is its own
+            // header (a single self-looping block). The non-rotated form has
+            // a separate header block that tests and then enters the body.
+            const rotated = header_idx == body_idx;
             if (header_idx >= f.block_count or exit_idx >= f.block_count or
-                header_idx == body_idx or exit_idx == body_idx or
-                pred_counts[header_idx] != 2 or pred_counts[body_idx] != 1)
+                exit_idx == body_idx or pred_counts[header_idx] != 2 or
+                (!rotated and pred_counts[body_idx] != 1))
             {
                 continue;
             }
-            if (cfg_preds[body_idx][0] != header_idx) continue;
+            if (!rotated and cfg_preds[body_idx][0] != header_idx) continue;
             if (body.insts[body.inst_count - 1].src1 == 0) continue;
 
-            const header = &f.blocks[header_idx];
-            if (header.inst_count == 0) continue;
-            const header_term = header.insts[header.inst_count - 1];
-            if (header_term.op != .cond_jump or header_term.target_block == header_term.alt_block) continue;
-            const body_is_target = header_term.target_block == body_idx;
-            const body_is_alt = header_term.alt_block == body_idx;
-            if (!body_is_target and !body_is_alt) continue;
-            const guard_idx = if (body_is_target) header_term.alt_block else header_term.target_block;
-            if (guard_idx >= f.block_count or guard_idx == exit_idx) continue;
-            const guard = &f.blocks[guard_idx];
-            if (guard.inst_count == 0 or guard.insts[guard.inst_count - 1].op != .unreachable_trap) continue;
-            if (pred_counts[guard_idx] != 1 or cfg_preds[guard_idx][0] != header_idx) continue;
+            var guard_idx: u16 = body_idx;
+            if (!rotated) {
+                const header = &f.blocks[header_idx];
+                if (header.inst_count == 0) continue;
+                const header_term = header.insts[header.inst_count - 1];
+                if (header_term.op != .cond_jump or header_term.target_block == header_term.alt_block) continue;
+                const body_is_target = header_term.target_block == body_idx;
+                const body_is_alt = header_term.alt_block == body_idx;
+                if (!body_is_target and !body_is_alt) continue;
+                guard_idx = if (body_is_target) header_term.alt_block else header_term.target_block;
+                if (guard_idx >= f.block_count or guard_idx == exit_idx) continue;
+                const guard = &f.blocks[guard_idx];
+                if (guard.inst_count == 0 or guard.insts[guard.inst_count - 1].op != .unreachable_trap) continue;
+                if (pred_counts[guard_idx] != 1 or cfg_preds[guard_idx][0] != header_idx) continue;
+            }
             @memset(loop_blocks, false);
             loop_blocks[header_idx] = true;
             loop_blocks[body_idx] = true;
-            loop_blocks[guard_idx] = true;
+            if (!rotated) loop_blocks[guard_idx] = true;
 
             var preheader_idx: ?u16 = null;
             for (0..pred_counts[header_idx]) |pi| {
@@ -340,7 +358,7 @@ fn findVectorLoop(
             // overhead. Dynamic bounds retain the checked scalar fallback below.
             const static_bound = constantValue(f, defs, bound) orelse constantInBlock(f, defs, pre_idx, bound);
             if (static_bound) |trip_count| {
-                if (trip_count < MIN_VECTOR_TRIP_COUNT or trip_count > MAX_SAFE_TRIP_COUNT) continue;
+                if (trip_count < minTripCount(f) or trip_count > MAX_SAFE_TRIP_COUNT) continue;
             }
 
             // The memory expressions must be exactly [base + induction*8].
@@ -462,6 +480,17 @@ fn findVectorLoop(
                     },
                     .const_int => {}, // dead/constant-only IR produced by local lowering
                     .nop => {},
+                    // Safety guards are value-neutral: the vector path proves
+                    // both full spans before touching memory (the native
+                    // lowering emits its own checks), and the scalar tail keeps
+                    // these original guards. `bounds_check` is the inline
+                    // ud2-behind-branch guard; the `shr` that feeds one is the
+                    // shift-overflow guard for `[base + i*8]`. Neither value is
+                    // observable by the loop's result, and the vector dispatch
+                    // has already established the trip count is in range.
+                    .bounds_check => {},
+                    .shr => {},
+
                     else => {
                         valid_body = false;
                         break;
@@ -592,8 +621,17 @@ fn findVectorLoop(
                 // loads above. Keep those three bases distinct; the generic
                 // AXPY/dot path below only has two operands.
                 dst_base = findAxpyAddress(f, body_idx, address_a.?, offset_vreg.?) orelse continue;
-                if (is_axpy or is_dot or is_scaled_dot) {
-                    src_base = findAxpyAddress(f, body_idx, address_b.?, offset_vreg.?) orelse continue;
+                if (is_axpy or is_scaled_axpy or is_dot or is_scaled_dot) {
+                    if (address_b) |addr_b| {
+                        src_base = findAxpyAddress(f, body_idx, addr_b, offset_vreg.?) orelse continue;
+                    } else if (is_dot) {
+                        // `a[i] * a[i]` loads one element twice; the scalar
+                        // loop was folded to a single load, so the source is
+                        // the same base as the destination side.
+                        src_base = dst_base;
+                    } else {
+                        continue;
+                    }
                 } else if (load_b) |load| {
                     _ = load;
                     src_base = findAxpyAddress(f, body_idx, address_b.?, offset_vreg.?) orelse continue;
@@ -730,7 +768,7 @@ fn insertBlocksBefore(f: *IRFn, before_idx: u16, count: u16) bool {
 }
 
 fn vectorizeFunction(module: *const IRModule, f: *IRFn, fast_math: bool) u32 {
-    if (f.block_count < 4 or f.block_count > 128 or f.vreg_count == 0 or f.vreg_count >= MAX_TRACKED_VREGS) return 0;
+    if (f.block_count < 3 or f.block_count > 128 or f.vreg_count == 0 or f.vreg_count >= MAX_TRACKED_VREGS) return 0;
 
     var vectorized_loops: u32 = 0;
     while (vectorized_loops < 8) {
@@ -738,7 +776,7 @@ fn vectorizeFunction(module: *const IRModule, f: *IRFn, fast_math: bool) u32 {
         if (f.block_count > 126 or f.vreg_count > std.math.maxInt(u16) - 4 or f.vreg_count > MAX_TRACKED_VREGS - 4) break;
 
         var cfg_preds: [ir.MAX_BLOCKS_PER_FN][MAX_PREDS]u16 = undefined;
-        var pred_counts: [ir.MAX_BLOCKS_PER_FN]u8 = .{0} ** ir.MAX_BLOCKS_PER_FN;
+        var pred_counts: [ir.MAX_BLOCKS_PER_FN]u8 = @splat(0);
         var preds_valid = true;
         for (0..f.block_count) |bi| {
             var succs: [2]u16 = undefined;
@@ -759,7 +797,7 @@ fn vectorizeFunction(module: *const IRModule, f: *IRFn, fast_math: bool) u32 {
 
         var defs: [MAX_TRACKED_VREGS]DefInfo = undefined;
         buildDefs(f, &defs);
-        var loop_blocks: [ir.MAX_BLOCKS_PER_FN]bool = .{false} ** ir.MAX_BLOCKS_PER_FN;
+        var loop_blocks: [ir.MAX_BLOCKS_PER_FN]bool = @splat(false);
         const candidate = findVectorLoop(module, f, &defs, &cfg_preds, &pred_counts, &loop_blocks) orelse break;
 
         // Keep both unsafe huge counts and short, setup-dominated loops scalar.
@@ -808,14 +846,15 @@ fn vectorizeFunction(module: *const IRModule, f: *IRFn, fast_math: bool) u32 {
         // `bound - MIN_VECTOR_TRIP_COUNT <= MAX_SAFE_TRIP_COUNT - MIN...`
         // as an unsigned comparison is one range check for [32, 2^59]. A
         // short positive count underflows and fails this comparison.
+        const min_trip = minTripCount(f);
         f.blocks[dispatch] = .{ .label = dispatch, .inst_count = 5 };
-        f.blocks[dispatch].insts[0] = .{ .op = .const_int, .dest = min_trip_vreg, .imm = MIN_VECTOR_TRIP_COUNT };
+        f.blocks[dispatch].insts[0] = .{ .op = .const_int, .dest = min_trip_vreg, .imm = min_trip };
         f.blocks[dispatch].insts[1] = .{ .op = .sub, .dest = trip_delta_vreg, .src1 = candidate.bound, .src2 = min_trip_vreg };
-        f.blocks[dispatch].insts[2] = .{ .op = .const_int, .dest = max_delta_vreg, .imm = MAX_SAFE_TRIP_COUNT - MIN_VECTOR_TRIP_COUNT };
+        f.blocks[dispatch].insts[2] = .{ .op = .const_int, .dest = max_delta_vreg, .imm = MAX_SAFE_TRIP_COUNT - min_trip };
         f.blocks[dispatch].insts[3] = .{ .op = .ucmp_le, .dest = fits_vreg, .src1 = trip_delta_vreg, .src2 = max_delta_vreg };
         f.blocks[dispatch].insts[4] = .{ .op = .cond_jump, .src1 = fits_vreg, .target_block = vector_block, .alt_block = scalar_header };
 
-        var vector_args: [8]u16 = .{0} ** 8;
+        var vector_args: [8]u16 = @splat(0);
         f.blocks[vector_block] = .{ .label = vector_block, .inst_count = 2 };
         if (candidate.kind == .add) {
             vector_args[0] = candidate.dst;

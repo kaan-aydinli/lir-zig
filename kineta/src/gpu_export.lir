@@ -1,0 +1,340 @@
+// Export a KINETA GPU training bundle for kineta/gpu/kineta_gpu_host.zig.
+//
+// Builds the reference model with e2e_make(seed), drives the same Vitter-R
+// stream and short->long curriculum as `pretrain_main.lir -- train-file`, and
+// writes one binary file containing:
+//   header, per-step sequence lengths, batch token sequences, held-out tail,
+//   frozen weight buffer (wbuf), initial trainable flat vector (p_flat),
+//   and a CPU reference local-PC gradient + loss for the first sequence
+//   (computed by e2e_pc_grad) so the GPU kernel can be checked against it.
+//
+// Usage:
+//   lir run kineta/src/gpu_export.lir -- gpu-export <corpus> <out.bin> [steps] [batch] [seed] [seq_short] [seq_long]
+// seq_long may go up to E2E_MAXT=8192; the model uses the sliding-window MLA
+// cache (E2E_WIN=32) and the expanded RoPE tables for absolute positions.
+
+import "lib.lir"
+import "matrix.lir"
+import "tokenizer.lir"
+import "wsd.lir"
+import "fwht.lir"
+import "ce_head.lir"
+import "kv_cache.lir"
+import "arh.lir"
+import "mla.lir"
+import "monarch.lir"
+import "moe.lir"
+import "vnni.lir"
+import "alr.lir"
+import "layerskip.lir"
+import "optim.lir"
+import "pretrain.lir"
+import "blake3.lir"
+import "checkpoint.lir"
+import "data.lir"
+import "pretrain_data.lir"
+import "e2e.lir"
+import "pretrain_driver.lir"
+import "pretrain_io.lir"
+
+// Frozen buffer: fixed weights up to W_RCO at 9840, then the 8192 x 4 f64
+// RoPE cos table (offset 9840) and sin table (offset 42608). W_RSI in
+// gpu_train.lir must match 42608.
+const GE_WBUF_N: i64 = 75376
+const GE_N_PARAMS: i64 = 10944
+
+fn ge_put_u64(buf: *u8, off: *i64, v: u64) {
+    @write_u64(@ptr_add(buf, off[0]), v)
+    off[0] = off[0] + 8
+}
+
+fn ge_put_f64(buf: *u8, off: *i64, v: f64) {
+    @write_u64(@ptr_add(buf, off[0]), @f64_to_bits(v) as u64)
+    off[0] = off[0] + 8
+}
+
+fn ge_put_farr(buf: *u8, off: *i64, src: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        ge_put_f64(buf, off, src[i])
+        i = i + 1
+    }
+}
+
+fn ge_put_iarr(buf: *u8, off: *i64, src: *i64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        ge_put_u64(buf, off, src[i] as u64)
+        i = i + 1
+    }
+}
+
+fn ge_copy_f64(dst: *f64, src: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        dst[i] = src[i]
+        i = i + 1
+    }
+}
+
+fn ge_run(args_off: i64) -> i64 {
+    if @argc() <= args_off + 1 {
+        print("usage: gpu-export <corpus> <out.bin> [steps] [batch] [seed] [seq_short] [seq_long]") println("")
+        return 1
+    }
+    let corpus_path = @argv(args_off)
+    let out_path = @argv(args_off + 1)
+    var steps = if @argc() > args_off + 2 { @string_to_int(@argv(args_off + 2)) } else { 1000 }
+    var batch = if @argc() > args_off + 3 { @string_to_int(@argv(args_off + 3)) } else { 32 }
+    let seed = if @argc() > args_off + 4 { @string_to_int(@argv(args_off + 4)) } else { 2026 }
+    var seq_short = if @argc() > args_off + 5 { @string_to_int(@argv(args_off + 5)) } else { 8 }
+    var seq_long = if @argc() > args_off + 6 { @string_to_int(@argv(args_off + 6)) } else { 24 }
+    if seq_short < 2 { seq_short = 2 }
+    if seq_long < seq_short { seq_long = seq_short }
+    if seq_long > E2E_MAXT { seq_long = E2E_MAXT }
+    if seq_short > seq_long { seq_short = seq_long }
+    if steps < 1 { steps = 1 }
+    if batch < 1 { batch = 1 }
+    // Many small work-groups hide the per-sequence latency of kg_seq_grad;
+    // allow larger batches so the iGPU's concurrent work-group capacity can
+    // be used (the training buffer is allocated per requested batch).
+    if batch > 2048 { batch = 2048 }
+
+    let t0 = @time_ns() as i64
+    let info = @malloc(8 * 3) as *i64
+    let data = pretrain_load_corpus_tokens(corpus_path, info)
+    if data == (0 as *i64) {
+        print("load_error=") print(@int_to_string(info[0])) println("")
+        @free(info as *u8)
+        return 2
+    }
+    let ntoks = info[0]
+    var warm = steps / 10
+    if warm < 1 { warm = 1 }
+    if warm > 50 { warm = 50 }
+    var decay_start = (steps * 3) / 4
+    if decay_start <= warm { decay_start = warm + 1 }
+    if decay_start >= steps { decay_start = steps - 1 }
+    let lr_max: f64 = 0.000003
+    var cfg = PretrainConfig {
+        total_steps: steps,
+        warmup: warm,
+        decay_start: decay_start,
+        lr_max: lr_max,
+        lr_min: lr_max * 0.1,
+        wd: 0.0,
+        batch: batch,
+        seq_short: seq_short,
+        seq_long: seq_long,
+        reservoir: 32,
+        seed: seed,
+        ckpt_every: 0
+    }
+    var m = e2e_make(seed)
+    let step_lens = @malloc(8 * steps) as *i64
+    var total_toks: i64 = 0
+    var s: i64 = 0
+    while s < steps {
+        let sl = pretrain_seq_for_step(&cfg, s)
+        step_lens[s] = sl
+        total_toks = total_toks + batch * sl
+        s = s + 1
+    }
+    let toks = @malloc(8 * total_toks) as *i64
+    let ref_slen = step_lens[0]
+    let ref_toks = @malloc(8 * ref_slen) as *i64
+    let val = @malloc(8 * 128) as *i64
+    var nval = 128
+    if ntoks < 512 { nval = ntoks / 4 }
+    var vi: i64 = 0
+    while vi < nval {
+        val[vi] = data[ntoks - nval + vi]
+        vi = vi + 1
+    }
+    var stream = stream_open(data, ntoks, cfg.reservoir, cfg.seed)
+    pretrain_warm_stream(&stream, cfg.reservoir)
+    var flag: i64 = 0
+    var cur: i64 = 0
+    s = 0
+    while s < steps {
+        let sl = step_lens[s]
+        var b: i64 = 0
+        while b < batch {
+            var ti: i64 = 0
+            while ti < sl {
+                let tok = stream_mixed_pick(&stream, &flag)
+                toks[cur] = tok
+                if s == 0 and b == 0 and ti < ref_slen { ref_toks[ti] = tok }
+                cur = cur + 1
+                ti = ti + 1
+            }
+            b = b + 1
+        }
+        s = s + 1
+    }
+    // CPU reference local-PC gradient for the first sequence.
+    let g_head = @malloc(8 * E2E_V * E2E_D) as *f64
+    let g_read = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let g_shared = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let g_expert = @malloc(8 * E2E_L * E2E_E * E2E_D * E2E_D) as *f64
+    let counts = @malloc(8 * E2E_L * E2E_E) as *i64
+    let ref_loss = e2e_pc_grad(&m, ref_toks, ref_slen, g_head, g_read, g_shared, g_expert, counts)
+    let ref_grad = @malloc(8 * GE_N_PARAMS) as *f64
+    ge_copy_f64(@ptr_add(ref_grad as *u8, 0 * 8) as *f64, g_head, E2E_V * E2E_D)
+    ge_copy_f64(@ptr_add(ref_grad as *u8, 4800 * 8) as *f64, g_read, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(@ptr_add(ref_grad as *u8, 5824 * 8) as *f64, g_shared, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(@ptr_add(ref_grad as *u8, 6848 * 8) as *f64, g_expert, E2E_L * E2E_E * E2E_D * E2E_D)
+
+    let wbuf = @malloc(8 * GE_WBUF_N) as *f64
+    ge_copy_f64(@ptr_add(wbuf as *u8, 0 * 8) as *f64, m.emb, E2E_V * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 4800 * 8) as *f64, m.w_cluster, E2E_NC * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 4864 * 8) as *f64, m.w_halt, E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 4880 * 8) as *f64, m.alpha, E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 4896 * 8) as *f64, m.w_router, E2E_L * E2E_E * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 5152 * 8) as *f64, m.moe_bias, E2E_L * E2E_E)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 5168 * 8) as *f64, m.monarch, E2E_L * 2 * E2E_B * E2E_B * E2E_B)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 5680 * 8) as *f64, m.gamma, E2E_L * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 5744 * 8) as *f64, m.w_kv, E2E_L * E2E_H * 4 * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 6256 * 8) as *f64, m.w_mix, E2E_L * E2E_D * (E2E_H * E2E_DH))
+    ge_copy_f64(@ptr_add(wbuf as *u8, 8304 * 8) as *f64, m.w_Q, E2E_D * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 8560 * 8) as *f64, m.w_QR, E2E_DROPE * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 8688 * 8) as *f64, m.w_DKV, E2E_DC * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 8944 * 8) as *f64, m.w_KR, E2E_DROPE * E2E_D)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 9072 * 8) as *f64, m.w_UK, E2E_D * E2E_DC)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 9328 * 8) as *f64, m.w_UV, E2E_DC * E2E_DC)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 9584 * 8) as *f64, m.w_O, E2E_D * E2E_DC)
+    ge_copy_f64(@ptr_add(wbuf as *u8, 9840 * 8) as *f64, m.rope_cos, E2E_MAXT * (E2E_DROPE / 2))
+    ge_copy_f64(@ptr_add(wbuf as *u8, 42608 * 8) as *f64, m.rope_sin, E2E_MAXT * (E2E_DROPE / 2))
+    let p_flat = @malloc(8 * GE_N_PARAMS) as *f64
+    ge_copy_f64(@ptr_add(p_flat as *u8, 0 * 8) as *f64, m.w_head, E2E_V * E2E_D)
+    ge_copy_f64(@ptr_add(p_flat as *u8, 4800 * 8) as *f64, m.w_read, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(@ptr_add(p_flat as *u8, 5824 * 8) as *f64, m.w_shared, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(@ptr_add(p_flat as *u8, 6848 * 8) as *f64, m.w_expert, E2E_L * E2E_E * E2E_D * E2E_D)
+
+    let total_bytes = 8 + 8 * 5 + 8 * steps + 8 * total_toks + 8 * 128 + 8 * GE_WBUF_N + 8 * GE_N_PARAMS + 8 * ref_slen + 8 * GE_N_PARAMS + 8
+    let buf = @malloc(total_bytes) as *u8
+    // magic 'KGPUv1\0\0'
+    let magic = "KGPUv1"
+    var mi: i64 = 0
+    while mi < 6 {
+        @write_u8(@ptr_add(buf, mi), (magic[mi] as u8))
+        mi = mi + 1
+    }
+    @write_u8(@ptr_add(buf, 6), 0)
+    @write_u8(@ptr_add(buf, 7), 0)
+    var off: i64 = 8
+    ge_put_u64(buf, &off, seed as u64)
+    ge_put_u64(buf, &off, total_toks as u64)
+    ge_put_u64(buf, &off, batch as u64)
+    ge_put_u64(buf, &off, steps as u64)
+    ge_put_u64(buf, &off, ref_slen as u64)
+    ge_put_iarr(buf, &off, step_lens, steps)
+    ge_put_iarr(buf, &off, toks, total_toks)
+    var z: i64 = 0
+    while z < 128 {
+        ge_put_u64(buf, &off, if z < nval { val[z] as u64 } else { 0 })
+        z = z + 1
+    }
+    ge_put_farr(buf, &off, wbuf, GE_WBUF_N)
+    ge_put_farr(buf, &off, p_flat, GE_N_PARAMS)
+    ge_put_iarr(buf, &off, ref_toks, ref_slen)
+    ge_put_farr(buf, &off, ref_grad, GE_N_PARAMS)
+    ge_put_f64(buf, &off, ref_loss)
+    let wr = pio_write_all(out_path, buf, off)
+    let t1 = @time_ns() as i64
+    print("gpu-export: out=") print(out_path)
+    print(" bytes=") print(@int_to_string(off))
+    print(" steps=") print(@int_to_string(steps))
+    print(" batch=") print(@int_to_string(batch))
+    print(" tokens=") print(@int_to_string(total_toks))
+    print(" ref_slen=") print(@int_to_string(ref_slen))
+    print(" ref_loss=") print(@float_to_string(ref_loss))
+    print(" write_rc=") print(@int_to_string(wr))
+    print(" ms=") print(@float_to_string(((t1 - t0) as f64) / 1000000.0)) println("")
+    @free(buf)
+    @free(p_flat as *u8)
+    @free(wbuf as *u8)
+    @free(ref_grad as *u8)
+    @free(counts as *u8)
+    @free(g_expert as *u8)
+    @free(g_shared as *u8)
+    @free(g_read as *u8)
+    @free(g_head as *u8)
+    stream_close(&stream)
+    @free(val as *u8)
+    @free(ref_toks as *u8)
+    @free(toks as *u8)
+    @free(step_lens as *u8)
+    e2e_free(&m)
+    @free(data as *u8)
+    @free(info as *u8)
+    return if wr == off { 0 } else { 3 }
+}
+
+// Evaluate a trained p_flat file (from the GPU host --save) on the bundle's
+// held-out 128-token tail with the reference CPU forward (pretrain_eval_loss).
+// Usage: gpu-eval <bundle.bin> <p_flat.bin> [x]
+fn ge_eval(args_off: i64) -> i64 {
+    if @argc() <= args_off + 1 {
+        print("usage: gpu-eval <bundle.bin> <p_flat.bin>") println("")
+        return 1
+    }
+    let bundle_path = @argv(args_off)
+    let p_path = @argv(args_off + 1)
+    let blen = @malloc(8) as *i64
+    let b = pio_read_all(bundle_path, 1 << 30, blen)
+    if b == (0 as *u8) {
+        print("bundle read error ") print(@int_to_string(blen[0])) println("")
+        @free(blen as *u8)
+        return 2
+    }
+    let seed = @read_u64(@ptr_add(b, 8)) as i64
+    let total_toks = @read_u64(@ptr_add(b, 16))
+    let steps = @read_u64(@ptr_add(b, 32))
+    let val_off = 8 + 40 + 8 * steps + 8 * total_toks
+    let p_off = val_off + 8 * 128 + 8 * GE_WBUF_N
+    let plen = @malloc(8) as *i64
+    let pb = pio_read_all(p_path, 1 << 24, plen)
+    if pb == (0 as *u8) or plen[0] != 8 * GE_N_PARAMS {
+        print("p_flat read error ") print(@int_to_string(plen[0])) println("")
+        @free(blen as *u8)
+        @free(plen as *u8)
+        return 3
+    }
+    let val = @malloc(8 * 128) as *i64
+    var i: i64 = 0
+    while i < 128 {
+        val[i] = @read_u64(@ptr_add(b, val_off + i * 8)) as i64
+        i = i + 1
+    }
+    var m = e2e_make(seed)
+    // Before: bundle initial weights.
+    ge_copy_f64(m.w_head, @ptr_add(b, p_off) as *f64, E2E_V * E2E_D)
+    ge_copy_f64(m.w_read, @ptr_add(@ptr_add(b, p_off), 4800 * 8) as *f64, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(m.w_shared, @ptr_add(@ptr_add(b, p_off), 5824 * 8) as *f64, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(m.w_expert, @ptr_add(@ptr_add(b, p_off), 6848 * 8) as *f64, E2E_L * E2E_E * E2E_D * E2E_D)
+    let before = pretrain_eval_loss(&m, val, 128, 8)
+    // After: trained weights from the GPU.
+    ge_copy_f64(m.w_head, pb as *f64, E2E_V * E2E_D)
+    ge_copy_f64(m.w_read, @ptr_add(pb, 4800 * 8) as *f64, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(m.w_shared, @ptr_add(pb, 5824 * 8) as *f64, E2E_L * E2E_D * E2E_D)
+    ge_copy_f64(m.w_expert, @ptr_add(pb, 6848 * 8) as *f64, E2E_L * E2E_E * E2E_D * E2E_D)
+    let after = pretrain_eval_loss(&m, val, 128, 8)
+    print("gpu-eval: val_tail_tokens=128 val_before=") print(@float_to_string(before))
+    print(" val_after=") print(@float_to_string(after)) println("")
+    e2e_free(&m)
+    @free(val as *u8)
+    @free(pb)
+    @free(plen as *u8)
+    @free(b)
+    @free(blen as *u8)
+    return 0
+}
+
+fn main() -> i64 {
+    if @argc() < 2 { return 1 }
+    if @string_eq(@argv(1), "gpu-export") { return ge_run(2) }
+    if @string_eq(@argv(1), "gpu-eval") { return ge_eval(2) }
+    print("usage: lir run kineta/src/gpu_export.lir -- gpu-export <corpus> <out.bin> [steps] [batch] [seed] [seq_short] [seq_long]") println("")
+    return 1
+}

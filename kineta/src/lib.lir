@@ -1,0 +1,153 @@
+// KINETA shared math primitives in plain Lir.
+//
+// The PDF's kernels assume bf16/fp8 tensors and hardware transcendentals.
+// Lir has f32/f64 and no @exp, so the exponential here is the stable
+// range-reduced 14-term Horner polynomial from the NOEMA v3 math module
+// (ai/src/noema_v3/noema_v3_math.lir), which is the same series this repo
+// already ships and tests.
+
+const KINETA_LN2: f64 = 0.693147180559945309417232121458176568
+
+fn kineta_exp(x: f64) -> f64 {
+    if x <= -80.0 { return 0.0 }
+    if x >= 80.0 { return 5.54062238439351e34 }
+    let k = (x / KINETA_LN2) as i64
+    let r = x - (k as f64) * KINETA_LN2
+    var p: f64 = 1.0 / 87178291200.0
+    p = 1.0 / 6227020800.0 + r * p
+    p = 1.0 / 479001600.0 + r * p
+    p = 1.0 / 39916800.0 + r * p
+    p = 1.0 / 3628800.0 + r * p
+    p = 1.0 / 362880.0 + r * p
+    p = 1.0 / 40320.0 + r * p
+    p = 1.0 / 5040.0 + r * p
+    p = 1.0 / 720.0 + r * p
+    p = 1.0 / 120.0 + r * p
+    p = 1.0 / 24.0 + r * p
+    p = 1.0 / 6.0 + r * p
+    p = 0.5 + r * p
+    let sum = 1.0 + r * (1.0 + r * p)
+    let pow2 = @f64_from_bits((1023 + k) << 52)
+    return sum * pow2
+}
+
+// Numerically stable logistic: never exponentiates a positive argument.
+fn kineta_sigmoid(x: f64) -> f64 {
+    if x >= 40.0 { return 1.0 }
+    if x <= -40.0 { return 0.0 }
+    if x >= 0.0 {
+        let z = kineta_exp(0.0 - x)
+        return 1.0 / (1.0 + z)
+    }
+    let z = kineta_exp(x)
+    return z / (1.0 + z)
+}
+
+fn kineta_abs(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+// Natural logarithm for x > 0: range-reduce to m in [1, 2) by powers of two,
+// then log(m) = 2 atanh(z) with z = (m-1)/(m+1), |z| <= 1/3, where the odd
+// series converges in a few dozen terms. Non-positive input returns -1e308
+// (a documented sentinel, not a trap, so callers can test it).
+fn kineta_log(x: f64) -> f64 {
+    if x <= 0.0 { return -1e308 }
+    var m = x
+    var e: i64 = 0
+    while m >= 2.0 {
+        m = m * 0.5
+        e = e + 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        e = e - 1
+    }
+    let z = (m - 1.0) / (m + 1.0)
+    let z2 = z * z
+    var term = z
+    var sum = z
+    var k: i64 = 1
+    while k <= 30 {
+        term = term * z2
+        sum = sum + term / ((2 * k + 1) as f64)
+        k = k + 1
+    }
+    return 2.0 * sum + (e as f64) * KINETA_LN2
+}
+
+// SplitMix64 constants composed from 32-bit halves: Lir integer literals
+// type-check against the i64 range, so a full 64-bit literal is written as
+// (hi << 32) | lo with each half in range.
+const KINETA_SP_GOLDEN: u64 = (0x9E3779B9 as u64 << 32) | 0x7F4A7C15
+const KINETA_SP_MIX1: u64 = (0xBF58476D as u64 << 32) | 0x1CE4E5B9
+const KINETA_SP_MIX2: u64 = (0x94D049BB as u64 << 32) | 0x133111EB
+
+// Deterministic SplitMix64 PRNG returning a non-negative 63-bit value.
+// SplitMix64 passes BigCrush and, unlike a raw xorshift, has no weak low
+// bits, which matters for the modulo sampling below.
+fn kineta_rng_next(state: *i64) -> i64 {
+    var s: u64 = state[0] as u64
+    s = s + KINETA_SP_GOLDEN
+    state[0] = s as i64
+    var z: u64 = s
+    z = (z ^ (z >> 30)) * KINETA_SP_MIX1
+    z = (z ^ (z >> 27)) * KINETA_SP_MIX2
+    z = z ^ (z >> 31)
+    return (z >> 1) as i64
+}
+
+// Uniform in [0, 1): 63 random bits over 2^63.
+fn kineta_rng_unit(state: *i64) -> f64 {
+    return (kineta_rng_next(state) as f64) / 9223372036854775808.0
+}
+
+// Integer in [0, n) by rejection-free modulo (bias is negligible for the
+// reference-scale n used here and documented rather than hidden).
+fn kineta_rng_below(state: *i64, n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return kineta_rng_next(state) % n
+}
+
+#[test]
+fn kineta_log_matches_reference_values_and_inverts_exp() {
+    @assert(kineta_abs(kineta_log(1.0) - 0.0) < 1e-15)
+    @assert(kineta_abs(kineta_log(2.0) - 0.6931471805599453) < 1e-15)
+    @assert(kineta_abs(kineta_log(10.0) - 2.302585092994046) < 1e-14)
+    @assert(kineta_abs(kineta_log(0.5) + 0.6931471805599453) < 1e-15)
+    @assert(kineta_abs(kineta_log(1024.0) - 10.0 * 0.6931471805599453) < 1e-13)
+    // exp(log(x)) == x for values spanning many exponents.
+    var x = 0.125
+    var i: i64 = 0
+    while i < 20 {
+        @assert(kineta_abs(kineta_exp(kineta_log(x)) - x) < 1e-12 * x)
+        x = x * 3.7
+        i = i + 1
+    }
+    // Non-positive input returns the documented sentinel.
+    @assert_eq(kineta_log(0.0), -1e308)
+    @assert_eq(kineta_log(-2.0), -1e308)
+}
+
+#[test]
+fn kineta_rng_is_deterministic_and_unit_interval() {
+    // Two generators with the same seed produce the same stream, every
+    // draw is in [0, 1), and below(n) stays in [0, n).
+    var a: i64 = 12345
+    var b: i64 = 12345
+    var i: i64 = 0
+    while i < 200 {
+        let ua = kineta_rng_unit(&a)
+        let ub = kineta_rng_unit(&b)
+        @assert(ua >= 0.0 and ua < 1.0)
+        @assert(ua == ub)
+        i = i + 1
+    }
+    i = 0
+    while i < 500 {
+        let v = kineta_rng_below(&a, 7)
+        @assert(v >= 0 and v < 7)
+        i = i + 1
+    }
+}

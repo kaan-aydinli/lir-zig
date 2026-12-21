@@ -1,0 +1,180 @@
+// Adaptive Latent Reasoning: latent step, fixed-point anchor, halting head
+// (PDF Ch. 11.1-11.2, Eq. 23-26), reference scale.
+//
+// * The latent step reuses the nGPT SLERP update: it never touches the
+//   vocabulary, and the LM head is conceptually called once at the end
+//   (the test counts commits, not bytes).
+// * The anchor term pulls each intermediate state toward the unit direction
+//   of the answer embedding; with lambda = 0 it is exactly the plain CE.
+// * The halting head is a sigmoid over w_h . h + b; the loop stops at the
+//   first step with p_halt >= tau (tau = 0.90), and the probe is skipped on
+//   the last allowed step, exactly like ops_alr.zig.
+
+fn alr_probe_halt(h: *f64, w: *f64, b: f64, D: i64) -> f64 {
+    let dot = dotv(h, w, D) + b
+    let clamped = if (dot > 20.0) { 20.0 } else if (dot < -20.0) { -20.0 } else { dot }
+    return kineta_sigmoid(clamped)
+}
+
+// One latent step on the sqrt(D) sphere (same update as nGPT SLERP with a
+// per-step think rate).
+fn alr_latent_step(h: *f64, f: *f64, alpha_think: f64, D: i64) -> i64 {
+    let alpha = @malloc(8 * D) as *f64
+    defer @free(alpha as *u8)
+    var i: i64 = 0
+    while i < D {
+        alpha[i] = alpha_think
+        i = i + 1
+    }
+    return ngpt_slerp_step(h, f, alpha, D, h)
+}
+
+// Runs the think loop: returns the number of steps taken (>= 1) and writes
+// the number of LM-head commits to commits_out (always 1: only the final
+// answer goes through the head).
+fn alr_run(h: *f64, w_halt: *f64, b_halt: f64, max_steps: i64, tau: f64, D: i64, commits_out: *i64) -> i64 {
+    var steps: i64 = 0
+    var k: i64 = 0
+    while (k < max_steps) {
+        // Each step's "backbone" output is the current state itself here;
+        // the loop's job in this reference is the halting policy.
+        steps = steps + 1
+        if (k + 1 < max_steps) {
+            let p = alr_probe_halt(h, w_halt, b_halt, D)
+            if (p >= tau) { break }
+        }
+        k = k + 1
+    }
+    commits_out[0] = 1
+    return steps
+}
+
+// Anchor-regularized local loss: CE + lambda * ||h - sqrt(D) E/||E||||^2.
+fn alr_anchor_loss(h: *f64, answer_emb: *f64, ce_loss: f64, lambda: f64, D: i64) -> f64 {
+    let ne = norm2(answer_emb, D)
+    if (ne <= 0.0) { return ce_loss }
+    let scale = @sqrt(D as f64)
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < D {
+        let target = scale * answer_emb[i] / ne
+        let d = h[i] - target
+        acc = acc + d * d
+        i = i + 1
+    }
+    return ce_loss + lambda * acc
+}
+
+#[test]
+fn alr_halts_at_the_first_confident_step_and_commits_once() {
+    const D: i64 = 4
+    let h = @malloc(8 * D) as *f64
+    let w = @malloc(8 * D) as *f64
+    let commits = @malloc(8) as *i64
+    var i: i64 = 0
+    while i < D {
+        h[i] = 1.0
+        w[i] = 0.0
+        i = i + 1
+    }
+    // b = 3 -> sigmoid(3) ~= 0.953 >= 0.90: halts after the first step.
+    @assert_eq(alr_run(h, w, 3.0, 6, 0.90, D, commits), 1)
+    @assert_eq(commits[0], 1)
+    // b = -3 -> sigmoid(-3) ~= 0.047: never halts early, takes every step.
+    @assert_eq(alr_run(h, w, -3.0, 6, 0.90, D, commits), 6)
+    @assert_eq(commits[0], 1)
+    @free(h as *u8) @free(w as *u8) @free(commits as *u8)
+}
+
+#[test]
+fn alr_anchor_is_zero_at_lambda_zero_and_minimized_on_the_embedding_ray() {
+    const D: i64 = 3
+    let h = @malloc(8 * D) as *f64
+    let emb = @malloc(8 * D) as *f64
+    h[0] = -3.0
+    h[1] = 4.0
+    h[2] = 0.0
+    emb[0] = 0.0
+    emb[1] = 2.0
+    emb[2] = 0.0
+    // lambda = 0 -> plain CE.
+    @assert_eq(alr_anchor_loss(h, emb, 1.25, 0.0, D), 1.25)
+    // Move h onto the embedding ray: the anchor term vanishes.
+    h[0] = 0.0
+    h[1] = @sqrt(D as f64)
+    h[2] = 0.0
+    @assert(kineta_abs(alr_anchor_loss(h, emb, 0.0, 0.12, D)) < 1e-12)
+    // Off the ray the penalty is positive.
+    h[0] = 1.0
+    @assert(alr_anchor_loss(h, emb, 0.0, 0.12, D) > 0.0)
+    @free(h as *u8) @free(emb as *u8)
+}
+
+#[test]
+fn alr_latent_step_stays_on_the_sphere() {
+    const D: i64 = 5
+    let h = @malloc(8 * D) as *f64
+    let f = @malloc(8 * D) as *f64
+    var i: i64 = 0
+    while i < D {
+        h[i] = 0.3 * (i as f64) - 0.5
+        f[i] = 1.0 - 0.2 * (i as f64)
+        i = i + 1
+    }
+    @assert_eq(alr_latent_step(h, f, 0.4, D), 0)
+    @assert(kineta_abs(norm2(h, D) - @sqrt(D as f64)) < 1e-12)
+    @free(h as *u8) @free(f as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// Table 9 DRAM model (MB per query). A discrete CoT step reads the full
+// 40.1 MB (16 MB LM head + 24.1 MB backbone) and calls the head every step;
+// a latent step skips the head (24.1 MB) and the answer commits the 16 MB
+// head exactly once. These are the monograph's own accounting numbers,
+// checked as arithmetic rather than measured bytes.
+// ---------------------------------------------------------------------------
+
+fn alr_dram_discrete(steps: f64) -> f64 {
+    return steps * 40.1
+}
+
+fn alr_dram_hidden(steps: f64) -> f64 {
+    return 16.0 + steps * 24.1
+}
+
+fn alr_dram_alr(steps: f64) -> f64 {
+    return 16.0 + steps * 24.1
+}
+
+// 2.15 average ALR steps vs 4 fixed discrete steps.
+fn alr_dram_savings(steps_alr: f64, steps_discrete: f64) -> f64 {
+    return 1.0 - alr_dram_alr(steps_alr) / alr_dram_discrete(steps_discrete)
+}
+
+// Amortized cost when the first latent steps run on the 22L LayerSkip
+// draft (16.8 MB per step instead of 24.1).
+fn alr_dram_layerskip(steps: f64) -> f64 {
+    return 16.0 + steps * 16.8
+}
+
+fn alr_lmhead_reduction(steps_discrete: f64) -> f64 {
+    return 1.0 - 1.0 / steps_discrete
+}
+
+fn alr_step_reduction(steps_alr: f64, steps_discrete: f64) -> f64 {
+    return 1.0 - steps_alr / steps_discrete
+}
+
+#[test]
+fn alr_dram_model_reproduces_table_9() {
+    // Table 9: discrete 160,4 MB; hidden CoT 112,4 MB; ALR 67,8 MB.
+    @assert(kineta_abs(alr_dram_discrete(4.0) - 160.4) < 1e-9)
+    @assert(kineta_abs(alr_dram_hidden(4.0) - 112.4) < 1e-9)
+    @assert(kineta_abs(alr_dram_alr(2.15) - 67.815) < 1e-9)
+    // Savings, LM-head calls and step reduction match the figure's labels.
+    @assert(kineta_abs(alr_dram_savings(2.15, 4.0) - 0.577) < 0.001)
+    @assert(kineta_abs(alr_lmhead_reduction(4.0) - 0.75) < 1e-12)
+    @assert(kineta_abs(alr_step_reduction(2.15, 4.0) - 0.4625) < 1e-9)
+    // 22L LayerSkip amortization: 52.1 MB per query.
+    @assert(kineta_abs(alr_dram_layerskip(2.15) - 52.12) < 1e-9)
+}

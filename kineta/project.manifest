@@ -1,0 +1,7 @@
+{
+  "name": "kineta",
+  "version": "0.9.0",
+  "source_dir": "src",
+  "entry": "main.lir",
+  "test_entry": "tests.lir"
+}

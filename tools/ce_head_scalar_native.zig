@@ -15,7 +15,7 @@ pub export fn lir_ce_head_f64(
     dh2: [*]f64,
     n_pos_in: i64,
     meta: u64,
-) callconv(.C) f64 {
+) callconv(.c) f64 {
     return core.entry(entryScalar, h2, head, targets, dhead, dh2, n_pos_in, meta);
 }
 

@@ -1,5 +1,6 @@
 //! Safe starter-project creation. Existing directories are never modified.
 const std = @import("std");
+const util = @import("util.zig");
 
 pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > 128 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
@@ -86,14 +87,14 @@ pub const agent_manifest =
     \\
 ;
 
-pub fn create(parent: std.fs.Dir, name: []const u8) !void {
+pub fn create(parent: std.Io.Dir, name: []const u8) !void {
     if (!validName(name)) return error.InvalidProjectName;
     // Unlike makePath, makeDir fails if the destination already exists.
-    try parent.makeDir(name);
-    errdefer parent.deleteTree(name) catch {};
-    var dir = try parent.openDir(name, .{});
-    defer dir.close();
-    try dir.makeDir("src");
+    try parent.createDir(util.io(), name, .default_dir);
+    errdefer parent.deleteTree(util.io(), name) catch {};
+    var dir = try parent.openDir(util.io(), name, .{});
+    defer dir.close(util.io());
+    try dir.createDir(util.io(), "src", .default_dir);
     var manifest_buf: [512]u8 = undefined;
     const manifest = try std.fmt.bufPrint(&manifest_buf,
         \\{{
@@ -105,12 +106,12 @@ pub fn create(parent: std.fs.Dir, name: []const u8) !void {
         \\}}
         \\
     , .{name});
-    const manifest_file = try dir.createFile("project.manifest", .{ .exclusive = true });
-    defer manifest_file.close();
-    try manifest_file.writeAll(manifest);
-    const source_file = try dir.createFile("src/main.lir", .{ .exclusive = true });
-    defer source_file.close();
-    try source_file.writeAll(
+    const manifest_file = try dir.createFile(util.io(), "project.manifest", .{ .exclusive = true });
+    defer manifest_file.close(util.io());
+    try manifest_file.writeStreamingAll(util.io(), manifest);
+    const source_file = try dir.createFile(util.io(), "src/main.lir", .{ .exclusive = true });
+    defer source_file.close(util.io());
+    try source_file.writeStreamingAll(util.io(),
         \\// Main entry point
         \\import core
         \\import "lib.lir"
@@ -121,12 +122,12 @@ pub fn create(parent: std.fs.Dir, name: []const u8) !void {
         \\}
         \\
     );
-    const library_file = try dir.createFile("src/lib.lir", .{ .exclusive = true });
-    defer library_file.close();
-    try library_file.writeAll("fn greeting() -> string { return \"Hello from LIR!\" }\n");
-    const tests_file = try dir.createFile("src/tests.lir", .{ .exclusive = true });
-    defer tests_file.close();
-    try tests_file.writeAll(
+    const library_file = try dir.createFile(util.io(), "src/lib.lir", .{ .exclusive = true });
+    defer library_file.close(util.io());
+    try library_file.writeStreamingAll(util.io(), "fn greeting() -> string { return \"Hello from LIR!\" }\n");
+    const tests_file = try dir.createFile(util.io(), "src/tests.lir", .{ .exclusive = true });
+    defer tests_file.close(util.io());
+    try tests_file.writeStreamingAll(util.io(),
         \\import "lib.lir"
         \\#[test]
         \\fn greeting_test() {
@@ -134,22 +135,22 @@ pub fn create(parent: std.fs.Dir, name: []const u8) !void {
         \\}
         \\ 
     );
-    const ignore_file = try dir.createFile(".gitignore", .{ .exclusive = true });
-    defer ignore_file.close();
-    try ignore_file.writeAll("*.out\n*.out.exe\n*.out.wasm\n");
+    const ignore_file = try dir.createFile(util.io(), ".gitignore", .{ .exclusive = true });
+    defer ignore_file.close(util.io());
+    try ignore_file.writeStreamingAll(util.io(), "*.out\n*.out.exe\n*.out.wasm\n");
 }
 
 /// Adds AI-facing scaffolding (AGENTS.md + lir.agent.json) to a project that
 /// was just created. Kept separate so plain `lir init` stays minimal.
-pub fn addAgentScaffold(parent: std.fs.Dir, name: []const u8) !void {
-    var dir = try parent.openDir(name, .{});
-    defer dir.close();
-    const agents = try dir.createFile("AGENTS.md", .{ .exclusive = true });
-    defer agents.close();
-    try agents.writeAll(agent_guide);
-    const manifest = try dir.createFile("lir.agent.json", .{ .exclusive = true });
-    defer manifest.close();
-    try manifest.writeAll(agent_manifest);
+pub fn addAgentScaffold(parent: std.Io.Dir, name: []const u8) !void {
+    var dir = try parent.openDir(util.io(), name, .{});
+    defer dir.close(util.io());
+    const agents = try dir.createFile(util.io(), "AGENTS.md", .{ .exclusive = true });
+    defer agents.close(util.io());
+    try agents.writeStreamingAll(util.io(), agent_guide);
+    const manifest = try dir.createFile(util.io(), "lir.agent.json", .{ .exclusive = true });
+    defer manifest.close(util.io());
+    try manifest.writeStreamingAll(util.io(), agent_manifest);
 }
 
 test "project names reject traversal and unsafe paths" {
@@ -157,25 +158,25 @@ test "project names reject traversal and unsafe paths" {
         try std.testing.expect(!validName(name));
     }
     try std.testing.expect(validName("hello-world_2.0"));
-    try std.testing.expect(!validName(&([_]u8{'a'} ** 129)));
+    try std.testing.expect(!validName(&@as([129]u8, @splat('a'))));
 }
 
 test "project creation is isolated and never overwrites existing work" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try create(tmp.dir, "demo");
-    const source = try tmp.dir.readFileAlloc(std.testing.allocator, "demo/src/main.lir", 4096);
+    const source = try tmp.dir.readFileAlloc(util.io(), "demo/src/main.lir", std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(source);
     try std.testing.expect(std.mem.indexOf(u8, source, "fn main()") != null);
-    const manifest = try tmp.dir.readFileAlloc(std.testing.allocator, "demo/project.manifest", 4096);
+    const manifest = try tmp.dir.readFileAlloc(util.io(), "demo/project.manifest", std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(manifest);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, manifest, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("demo", parsed.value.object.get("name").?.string);
     try std.testing.expectError(error.PathAlreadyExists, create(tmp.dir, "demo"));
-    const after = try tmp.dir.readFileAlloc(std.testing.allocator, "demo/src/main.lir", 4096);
+    const after = try tmp.dir.readFileAlloc(util.io(), "demo/src/main.lir", std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings(source, after);
     try std.testing.expectError(error.InvalidProjectName, create(tmp.dir, ".."));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile("project.manifest", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(util.io(), "project.manifest", .{}));
 }

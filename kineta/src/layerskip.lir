@@ -1,0 +1,178 @@
+// LayerSkip self-speculative rollback and MTP-4 policy (PDF Ch. 5.3,
+// 10.3-10.4).
+//
+// ARH state S_t is recurrent: a rejected draft token cannot be undone by
+// inverting the step (that is numerically noisy and protocol-heavy). The
+// monograph's fix is the shadow buffer: run the K = 4 draft steps on a
+// copy, then commit the snapshot of the accepted prefix by pointer copy
+// -- zero matrix inversion, zero numerical drift. This module checks the
+// bit-exactness of that protocol with a deterministic, information-losing
+// recurrence, and pins the MTP-4 policy: it is enabled only in the
+// memory-bound batch 1-4 regime where the verification cost hides, and
+// disabled at prefill-scale batches where the FMA roof is already reached.
+
+const LS_DRAFT_STEPS: i64 = 4
+
+struct ArhShadow {
+    dh: i64
+    committed: *f64
+    shadow: *f64 // LS_DRAFT_STEPS snapshots, each dh x dh
+}
+
+// One ARH-ish step: contract by 0.98 and add a position-dependent write.
+// The contraction makes the update non-trivially lossy, so "undoing" it is
+// exactly the case the shadow buffer exists for.
+fn ls_state_step(s: *f64, dh: i64, t: i64) {
+    var r: i64 = 0
+    while r < dh {
+        var c: i64 = 0
+        while c < dh {
+            let write = ((r * 7 + c * 13 + t * 3) % 11) as f64 * 0.01
+            s[r * dh + c] = s[r * dh + c] * 0.98 + write
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+fn ls_copy(dst: *f64, src: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        dst[i] = src[i]
+        i = i + 1
+    }
+}
+
+fn ls_snapshot_index(k: i64, dh: i64) -> i64 {
+    return (k - 1) * dh * dh
+}
+
+// Runs the four draft steps on the shadow copies, never touching committed.
+// Shadow slot k-1 holds the state after k draft steps.
+fn ls_draft(sh: *ArhShadow, t0: i64) {
+    var k: i64 = 1
+    while k <= LS_DRAFT_STEPS {
+        let slot = @ptr_add(sh.shadow as *u8, ls_snapshot_index(k, sh.dh) * 8) as *f64
+        if k == 1 {
+            ls_copy(slot, sh.committed, sh.dh * sh.dh)
+        } else {
+            let prev = @ptr_add(sh.shadow as *u8, ls_snapshot_index(k - 1, sh.dh) * 8) as *f64
+            ls_copy(slot, prev, sh.dh * sh.dh)
+        }
+        ls_state_step(slot, sh.dh, t0 + k)
+        k = k + 1
+    }
+}
+
+// Commits the state after k accepted draft steps. k = 0 means every draft
+// was rejected and the committed state is already the correct one: the
+// protocol copies nothing (zero inversion, zero drift).
+fn ls_commit(sh: *ArhShadow, k: i64) {
+    if k <= 0 { return }
+    let slot = @ptr_add(sh.shadow as *u8, ls_snapshot_index(k, sh.dh) * 8) as *f64
+    ls_copy(sh.committed, slot, sh.dh * sh.dh)
+}
+
+// One S_t slot in BF16 bytes: n_layers x n_heads x dh x dh x 2.
+fn ls_state_bytes(n_layers: i64, n_heads: i64, dh: i64) -> i64 {
+    return n_layers * n_heads * dh * dh * 2
+}
+
+// MTP-4 speculation is only profitable while decode is memory-bound,
+// i.e. batch 1-4; at batch >= 16 the kernel is compute-bound and the
+// extra verification FLOPs cannot be hidden (PDF Ch. 10.4).
+fn ls_mtp_enabled(batch: i64) -> bool {
+    return batch >= 1 and batch <= 4
+}
+
+// Expected accepted tokens per verification round for K drafts with
+// per-step acceptance alpha (the verified token is always counted):
+// 1 + alpha + ... + alpha^K.
+fn ls_expected_accepted(alpha: f64, K: i64) -> f64 {
+    if alpha >= 1.0 { return (K + 1) as f64 }
+    if alpha <= 0.0 { return 1.0 }
+    return (1.0 - opt_pow_int(alpha, K + 1)) / (1.0 - alpha)
+}
+
+#[test]
+fn ls_shadow_commit_is_bit_exact_for_every_accepted_prefix() {
+    const DH: i64 = 8
+    let committed = @malloc(8 * DH * DH) as *f64
+    let shadow = @malloc(8 * LS_DRAFT_STEPS * DH * DH) as *f64
+    let expected = @malloc(8 * DH * DH) as *f64
+    var sh = ArhShadow { dh: DH, committed: committed, shadow: shadow }
+    var k: i64 = 1
+    while k <= LS_DRAFT_STEPS {
+        // Fresh committed state with a deterministic pattern.
+        var i: i64 = 0
+        while i < DH * DH {
+            committed[i] = ((i * 17) % 23) as f64 * 0.1 - 1.0
+            i = i + 1
+        }
+        ls_copy(expected, committed, DH * DH)
+        ls_draft(&sh, 100)
+        ls_commit(&sh, k)
+        // Independent reference: k plain steps from the same start.
+        var j: i64 = 0
+        while j < k {
+            ls_state_step(expected, DH, 101 + j)
+            j = j + 1
+        }
+        i = 0
+        while i < DH * DH {
+            @assert(committed[i] == expected[i]) // bit-exact, not approximate
+            i = i + 1
+        }
+        k = k + 1
+    }
+    @free(committed as *u8) @free(shadow as *u8) @free(expected as *u8)
+}
+
+#[test]
+fn ls_rejected_draft_leaves_the_committed_state_untouched() {
+    const DH: i64 = 8
+    let committed = @malloc(8 * DH * DH) as *f64
+    let shadow = @malloc(8 * LS_DRAFT_STEPS * DH * DH) as *f64
+    let before = @malloc(8 * DH * DH) as *f64
+    var sh = ArhShadow { dh: DH, committed: committed, shadow: shadow }
+    var i: i64 = 0
+    while i < DH * DH {
+        committed[i] = (i as f64) * 0.25 - 3.0
+        i = i + 1
+    }
+    ls_copy(before, committed, DH * DH)
+    ls_draft(&sh, 7)
+    ls_commit(&sh, 0) // all four drafts rejected
+    i = 0
+    while i < DH * DH {
+        @assert(committed[i] == before[i])
+        i = i + 1
+    }
+    // The committed state must not alias the draft snapshots.
+    ls_commit(&sh, 2)
+    @assert(committed[0] != before[0])
+    @free(committed as *u8) @free(shadow as *u8) @free(before as *u8)
+}
+
+#[test]
+fn ls_mtp_policy_is_memory_bound_only_and_acceptance_is_arithmetic() {
+    // One S_t slot for the a-lite profile: 24 layers * 16 heads * 64 * 64 * 2.
+    @assert_eq(ls_state_bytes(24, 16, 64), 3145728)
+    // MTP-4 on for batch 1..4, off from 16 upward (and for batch 0).
+    @assert(ls_mtp_enabled(1))
+    @assert(ls_mtp_enabled(4))
+    @assert(!ls_mtp_enabled(5))
+    @assert(!ls_mtp_enabled(16))
+    @assert(!ls_mtp_enabled(0))
+    // Expected accepted tokens is monotone in alpha and bounded by K+1.
+    let e40 = ls_expected_accepted(0.40, 4)
+    let e65 = ls_expected_accepted(0.65, 4)
+    let e72 = ls_expected_accepted(0.72, 4)
+    let e80 = ls_expected_accepted(0.80, 4)
+    @assert(e40 < e65 and e65 < e72 and e72 < e80)
+    @assert(e80 < 5.0)
+    // alpha = 0.25 (untrained draft) barely pays for itself; the LayerSkip
+    // band 0.65-0.80 does (the PDF's 2.4x-3.1x net speedup at c_verify~1.05).
+    @assert(ls_expected_accepted(0.25, 4) < 1.4)
+    @assert(e72 > 2.4)
+}

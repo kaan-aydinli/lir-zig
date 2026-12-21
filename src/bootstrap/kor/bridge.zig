@@ -26,10 +26,83 @@ pub const CBackendError = error{
     CCompileFailed,
 };
 
+/// C type for one extern parameter/return tag (raw parser.TypeTag ordinal,
+/// see ir.Tag). Null means the C11 bridge refuses the signature: aggregate
+/// and function types have no single-register C representation here, and
+/// inventing one would silently miscompile the call. Pointers map to
+/// `void *` (the caller owns the cast) and Lir strings to `const char *`
+/// pointing at the data bytes only — no length travels with an extern call.
+fn externCType(tag: u8, elem: u8) ?[]const u8 {
+    return switch (tag) {
+        ir.Tag.none, ir.Tag.i64_t, ir.Tag.isize_t => "int64_t",
+        ir.Tag.u64_t, ir.Tag.usize_t => "uint64_t",
+        ir.Tag.i8_t => "int8_t",
+        ir.Tag.i16_t => "int16_t",
+        ir.Tag.i32_t => "int32_t",
+        ir.Tag.u8_t => "uint8_t",
+        ir.Tag.u16_t => "uint16_t",
+        ir.Tag.u32_t => "uint32_t",
+        ir.Tag.bool_ => "int",
+        ir.Tag.f32_t => "float",
+        ir.Tag.f64_t => "double",
+        ir.Tag.ptr => switch (elem) {
+            ir.Tag.u8_t => "uint8_t *",
+            ir.Tag.i8_t => "int8_t *",
+            ir.Tag.i16_t => "int16_t *",
+            ir.Tag.u16_t => "uint16_t *",
+            ir.Tag.i32_t => "int32_t *",
+            ir.Tag.u32_t => "uint32_t *",
+            ir.Tag.i64_t, ir.Tag.isize_t => "int64_t *",
+            ir.Tag.u64_t, ir.Tag.usize_t => "uint64_t *",
+            ir.Tag.f32_t => "float *",
+            ir.Tag.f64_t => "double *",
+            else => "void *",
+        },
+        ir.Tag.string => "const char *",
+        ir.Tag.void_t => "void",
+        else => null,
+    };
+}
+
+/// Conversion from a Lir uint64 vreg (pN) to the C argument type for `tag`.
+fn externArgCast(w: anytype, tag: u8, elem: u8, param_idx: u32) !void {
+    switch (tag) {
+        ir.Tag.f64_t => try w.print("lir_u2d(p{d})", .{param_idx}),
+        ir.Tag.f32_t => try w.print("lir_u2f(p{d})", .{param_idx}),
+        ir.Tag.bool_ => try w.print("(int)(p{d} != 0)", .{param_idx}),
+        ir.Tag.ptr => {
+            const ty = externCType(tag, elem) orelse "void *";
+            try w.print("({s})(uintptr_t)p{d}", .{ ty, param_idx });
+        },
+        ir.Tag.string => try w.print("(const char *)(uintptr_t)p{d}", .{param_idx}),
+        ir.Tag.u8_t, ir.Tag.u16_t, ir.Tag.u32_t, ir.Tag.u64_t, ir.Tag.usize_t => try w.print("(uint64_t)p{d}", .{param_idx}),
+        else => try w.print("(int64_t)p{d}", .{param_idx}),
+    }
+}
+
+/// Conversion from a C return value in `_r` back to the uint64 vreg bits.
+/// Narrow signed types sign-extend so the Lir value matches the declared
+/// type exactly; floats go through the bit reinterpretation helpers.
+fn externRetCast(w: anytype, tag: u8) !void {
+    switch (tag) {
+        ir.Tag.f64_t => try w.writeAll("lir_d2u(_r)"),
+        ir.Tag.f32_t => try w.writeAll("lir_f2u(_r)"),
+        ir.Tag.i8_t => try w.writeAll("(uint64_t)(int64_t)(int8_t)_r"),
+        ir.Tag.i16_t => try w.writeAll("(uint64_t)(int64_t)(int16_t)_r"),
+        ir.Tag.i32_t => try w.writeAll("(uint64_t)(int64_t)(int32_t)_r"),
+        ir.Tag.u8_t => try w.writeAll("(uint64_t)(uint8_t)_r"),
+        ir.Tag.u16_t => try w.writeAll("(uint64_t)(uint16_t)_r"),
+        ir.Tag.u32_t => try w.writeAll("(uint64_t)(uint32_t)_r"),
+        ir.Tag.bool_ => try w.writeAll("(uint64_t)(_r != 0)"),
+        ir.Tag.ptr, ir.Tag.string => try w.writeAll("(uint64_t)(uintptr_t)_r"),
+        else => try w.writeAll("(uint64_t)_r"),
+    }
+}
+
 fn scanCapabilities(module: *const IRModule) struct { has_net: bool, has_threads: bool, fn_addr_taken: [ir.MAX_FNS]bool } {
     var has_net = false;
     var has_threads = false;
-    var fn_addr_taken: [ir.MAX_FNS]bool = .{false} ** ir.MAX_FNS;
+    var fn_addr_taken: [ir.MAX_FNS]bool = @splat(false);
     for (module.fns[0..module.fn_count]) |*f| {
         for (f.blocks[0..f.block_count]) |*b| {
             for (b.insts[0..b.inst_count]) |inst| {
@@ -69,9 +142,9 @@ fn emitEdgePhis(w: anytype, f: *const IRFn, from_blk: u16, to_blk: u16) !void {
 }
 
 pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const u8, target: Target) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8){};
-    errdefer out.deinit(alloc);
-    const w = out.writer(alloc);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    const w = &aw.writer;
 
     const caps = scanCapabilities(module);
 
@@ -541,6 +614,16 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\        }
         \\    }
         \\    return 0;
+        \\}
+        \\
+        \\// @vnni_dot_u8_i8: exact i32 wrapping sum of (u8)x[i] * (i8)w[i], the
+        \\// reference every other backend is checked against. n < 0 traps;
+        \\// the spans are checked by the caller-side lir_chk_ptr_n below.
+        \\static int64_t lir_vnni_dot_u8_i8(const uint8_t *x, const int8_t *w, int64_t n) {
+        \\    if (n < 0) { fflush(stdout); abort(); }
+        \\    int32_t acc = 0;
+        \\    for (int64_t i = 0; i < n; i++) acc = (int32_t)((uint32_t)acc + (uint32_t)((int32_t)x[i] * (int32_t)w[i]));
+        \\    return (int64_t)acc;
         \\}
         \\
         \\// @ce_head_f64: fused cross-entropy head. Same validation, traps and
@@ -1619,6 +1702,23 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         else
             "";
         if (util.eql(fname, "main")) main_fi = @intCast(fi);
+        if (f.accel.is_extern) {
+            // Real C prototype for the linker; the uint64 wrapper below is
+            // what every Lir call site (direct, indirect, threaded) uses.
+            const ret_ty = externCType(f.ret_tag, f.ret_elem_tag) orelse return error.UnsupportedExternSig;
+            try w.print("extern {s} {s}(", .{ ret_ty, fname });
+            if (f.param_count == 0) {
+                try w.writeAll("void");
+            } else {
+                for (0..f.param_count) |pi| {
+                    if (pi > 0) try w.writeAll(", ");
+                    const pty = externCType(if (pi < f.param_tags.len) f.param_tags[pi] else ir.Tag.i64_t, if (pi < f.param_elem_tags.len) f.param_elem_tags[pi] else ir.Tag.none) orelse return error.UnsupportedExternSig;
+                    if (std.mem.eql(u8, pty, "void")) return error.UnsupportedExternSig;
+                    try w.writeAll(pty);
+                }
+            }
+            try w.writeAll(");\n");
+        }
         try w.print("static uint64_t lir_fn_{d}(", .{fi});
         if (f.param_count == 0) {
             try w.writeAll("void");
@@ -1662,6 +1762,45 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
 
     // Emit function bodies
     for (module.fns[0..module.fn_count], 0..) |*f, fi| {
+        if (f.accel.is_extern) {
+            // Wrapper with the uniform uint64 signature every call site
+            // already uses; converts per declared tags at the boundary.
+            const fsrc = module.sourceFor(f.source_id, source);
+            const fname = if (@as(usize, f.name_start) + @as(usize, f.name_len) <= fsrc.len)
+                fsrc[f.name_start..][0..f.name_len]
+            else
+                return error.UnsupportedExternSig;
+            try w.print("static uint64_t lir_fn_{d}(", .{fi});
+            if (f.param_count == 0) {
+                try w.writeAll("void");
+            } else {
+                for (0..f.param_count) |pi| {
+                    if (pi > 0) try w.writeAll(", ");
+                    try w.print("uint64_t p{d}", .{pi});
+                }
+            }
+            try w.writeAll(") {\n");
+            if (f.ret_tag == ir.Tag.void_t or f.ret_tag == ir.Tag.none) {
+                try w.print("    {s}(", .{fname});
+            } else {
+                const ret_ty_name = externCType(f.ret_tag, f.ret_elem_tag) orelse return error.UnsupportedExternSig;
+                try w.print("    {s} _r = {s}(", .{ ret_ty_name, fname });
+            }
+            for (0..f.param_count) |pi| {
+                if (pi > 0) try w.writeAll(", ");
+                try externArgCast(w, if (pi < f.param_tags.len) f.param_tags[pi] else ir.Tag.i64_t, if (pi < f.param_elem_tags.len) f.param_elem_tags[pi] else ir.Tag.none, @intCast(pi));
+            }
+            try w.writeAll(");\n");
+            if (f.ret_tag == ir.Tag.void_t or f.ret_tag == ir.Tag.none) {
+                try w.writeAll("    return 0;\n");
+            } else {
+                try w.writeAll("    return ");
+                try externRetCast(w, f.ret_tag);
+                try w.writeAll(";\n");
+            }
+            try w.writeAll("}\n");
+            continue;
+        }
         try w.print("static uint64_t lir_fn_{d}(", .{fi});
         if (f.param_count == 0) {
             try w.writeAll("void");
@@ -1742,6 +1881,18 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                         "    v{d} = lir_gemm_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
                         .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
                     ),
+                    // @vnni_dot_u8_i8: span-check both n-byte inputs, then the
+                    // shared reference helper (portable C11; the host C
+                    // compiler may or may not vectorize it to VNNI — the
+                    // i32 wrapping result is identical either way).
+                    .call_vnni_dot => try w.print(
+                        "    {{ const uint8_t *x_ = (const uint8_t*)(uintptr_t)v{d}; const int8_t *w_ = (const int8_t*)(uintptr_t)v{d}; int64_t n_ = (int64_t)v{d}; if (n_ < 0) lir_trap(); if (n_ > 0) {{ lir_chk_ptr_n((uint64_t)(uintptr_t)x_, (size_t)n_); lir_chk_ptr_n((uint64_t)(uintptr_t)w_, (size_t)n_); }} v{d} = (uint64_t)lir_vnni_dot_u8_i8(x_, w_, n_); }}\n",
+                        .{ inst.args[0], inst.args[1], inst.args[2], inst.dest },
+                    ),
+                    // @wgmma exists only as PTX; emitting a fabricated host
+                    // fragment computation would be worse than refusing.
+                    .call_wgmma_mma => return error.UnsupportedWgmma,
+                    .call_cluster_sync, .call_dsmem_map, .call_dsmem_store_f32, .call_dsmem_load_f32 => return error.UnsupportedDsemem,
                     .ce_head_f64 => try w.print(
                         "    v{d} = lir_ce_head_f64_checked((const double*)(uintptr_t)v{d}, (const double*)(uintptr_t)v{d}, (const int64_t*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (double*)(uintptr_t)v{d}, (int64_t)v{d}, (uint64_t)v{d});\n",
                         .{ inst.dest, inst.args[0], inst.args[1], inst.args[2], inst.args[3], inst.args[4], inst.args[5], inst.args[6] },
@@ -2033,6 +2184,10 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
                     .call_getenv => try w.print("    do {{ size_t _kl = (size_t)lir_str_len(v{d}); const char *_ev = NULL; if (_kl > 0) {{ (void)lir_chk_cstr(v{d}); _ev = getenv((const char *)(uintptr_t)v{d}); }} v{d} = _ev ? lir_str_alloc_bytes(_ev, strlen(_ev)) : lir_str_alloc_bytes(\"\", 0); }} while (0);\n", .{ inst.args[0], inst.args[0], inst.args[0], inst.dest }),
                     .call_sleep_ms => try w.print("    lir_sleep_ms((int64_t)v{d}); v{d} = 0ULL;\n", .{ inst.args[0], inst.dest }),
                     .call_time_ns => try w.print("    v{d} = lir_time_ns();\n", .{inst.dest}),
+                    .call_work_item_id => try w.print("    v{d} = 0UL;\n", .{inst.dest}),
+                    .call_local_id => try w.print("    v{d} = 0UL;\n", .{inst.dest}),
+                    .call_group_id => try w.print("    v{d} = 0UL;\n", .{inst.dest}),
+                    .call_barrier => try w.print("    v{d} = 0UL;\n", .{inst.dest}),
                     .call_open => try w.print("    v{d} = (uint64_t)lir_open(v{d}, (int64_t)v{d}, (int64_t)v{d});\n", .{ inst.dest, inst.args[0], inst.args[1], if (inst.arg_count >= 3) inst.args[2] else 0 }),
                     .call_read => try w.print("    v{d} = (uint64_t)lir_read_fd((int64_t)v{d}, v{d}, (int64_t)v{d});\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] }),
                     .call_write => try w.print("    v{d} = (uint64_t)lir_write_fd((int64_t)v{d}, v{d}, (int64_t)v{d});\n", .{ inst.dest, inst.args[0], inst.args[1], inst.args[2] }),
@@ -2077,16 +2232,22 @@ pub fn emitC(alloc: std.mem.Allocator, module: *const IRModule, source: []const 
         \\
     , .{mfi});
     _ = target;
-    return try out.toOwnedSlice(alloc);
+    return try aw.toOwnedSlice();
 }
 
 fn findZigExe(alloc: std.mem.Allocator) ?[]const u8 {
-    if (std.process.getEnvVarOwned(alloc, "LIR_ZIG")) |z| {
-        if (z.len > 0) return z;
-        alloc.free(z);
-    } else |_| {}
+    if (util.getEnv("LIR_ZIG")) |z| {
+        if (z.len > 0) {
+            const copy = alloc.dupe(u8, z) catch return null;
+            return copy;
+        }
+    }
+    // No environment map (unit-test builds never run main): let the OS
+    // resolve "zig" against the real process environment.
+    if (util.getEnv("PATH") == null) return alloc.dupe(u8, "zig") catch null;
     // Check PATH for "zig"
-    if (std.process.getEnvVarOwned(alloc, "PATH")) |path_env| {
+    if (util.getEnv("PATH")) |path_env0| {
+        const path_env: []u8 = alloc.dupe(u8, path_env0) catch return null;
         defer alloc.free(path_env);
         const sep: u8 = if (@import("builtin").os.tag == .windows) ';' else ':';
         var it = std.mem.splitScalar(u8, path_env, sep);
@@ -2094,22 +2255,26 @@ fn findZigExe(alloc: std.mem.Allocator) ?[]const u8 {
             if (dir.len == 0) continue;
             const exe_name = if (@import("builtin").os.tag == .windows) "zig.exe" else "zig";
             const full = std.fs.path.join(alloc, &.{ dir, exe_name }) catch continue;
-            std.fs.cwd().access(full, .{}) catch {
+            std.Io.Dir.cwd().access(util.io(), full, .{}) catch {
                 alloc.free(full);
                 continue;
             };
             return full;
         }
-    } else |_| {}
+    }
     return null;
 }
 
 fn findHostCC(alloc: std.mem.Allocator) ?[]const u8 {
-    if (std.process.getEnvVarOwned(alloc, "CC")) |cc_env| {
-        if (cc_env.len > 0) return cc_env;
-        alloc.free(cc_env);
-    } else |_| {}
-    const path_env = std.process.getEnvVarOwned(alloc, "PATH") catch return null;
+    if (util.getEnv("CC")) |cc_env| {
+        if (cc_env.len > 0) {
+            const copy = alloc.dupe(u8, cc_env) catch return null;
+            return copy;
+        }
+    }
+    // No environment map (unit-test builds never run main): let the OS
+    // resolve the standard name against the real process environment.
+    const path_env = alloc.dupe(u8, util.getEnv("PATH") orelse return alloc.dupe(u8, "cc") catch null) catch return null;
     defer alloc.free(path_env);
     const sep: u8 = if (@import("builtin").os.tag == .windows) ';' else ':';
     const candidates = if (@import("builtin").os.tag == .windows)
@@ -2121,7 +2286,7 @@ fn findHostCC(alloc: std.mem.Allocator) ?[]const u8 {
         while (it.next()) |dir| {
             if (dir.len == 0) continue;
             const full = std.fs.path.join(alloc, &.{ dir, cand }) catch continue;
-            std.fs.cwd().access(full, .{}) catch {
+            std.Io.Dir.cwd().access(util.io(), full, .{}) catch {
                 alloc.free(full);
                 continue;
             };
@@ -2145,18 +2310,18 @@ pub fn compileCWithToolchain(
 
     const c_path = try std.fmt.allocPrint(alloc, "{s}/lir_c_{d}_{x}.c", .{ tdir, pid, id });
     defer {
-        std.fs.cwd().deleteFile(c_path) catch {};
+        std.Io.Dir.cwd().deleteFile(util.io(), c_path) catch {};
         alloc.free(c_path);
     }
     const bin_path = try std.fmt.allocPrint(alloc, "{s}/lir_c_{d}_{x}{s}", .{ tdir, pid, id, target.exeSuffix() });
     defer {
-        std.fs.cwd().deleteFile(bin_path) catch {};
+        std.Io.Dir.cwd().deleteFile(util.io(), bin_path) catch {};
         alloc.free(bin_path);
     }
 
     if (!util.writeFileAtomic(c_path, c_source, 0o600)) return error.CCompileFailed;
 
-    var argv = std.ArrayListUnmanaged([]const u8){};
+    var argv = std.ArrayListUnmanaged([]const u8).empty;
     defer argv.deinit(alloc);
 
     // For host targets, prefer the platform C compiler: it links against the system libc directly
@@ -2213,22 +2378,22 @@ pub fn compileCWithToolchain(
         try argv.append(alloc, "-lws2_32");
     }
 
-    const run_res = std.process.Child.run(.{
-        .allocator = alloc,
+    const run_res = std.process.run(alloc, util.io(), .{
         .argv = argv.items,
+        .environ_map = util.environRef(),
     }) catch return error.CCompilerNotFound;
     defer alloc.free(run_res.stdout);
     defer alloc.free(run_res.stderr);
 
     switch (run_res.term) {
-        .Exited => |code| if (code != 0) {
+        .exited => |code| if (code != 0) {
             if (run_res.stderr.len > 0) util.printErr(run_res.stderr);
             return error.CCompileFailed;
         },
         else => return error.CCompileFailed,
     }
 
-    return std.fs.cwd().readFileAlloc(alloc, bin_path, 64 * 1024 * 1024) catch return error.CCompileFailed;
+    return std.Io.Dir.cwd().readFileAlloc(util.io(), bin_path, alloc, .limited(64 * 1024 * 1024)) catch return error.CCompileFailed;
 }
 
 pub fn compileToBinary(alloc: std.mem.Allocator, module: *const IRModule, source: []const u8, target: Target) ![]u8 {

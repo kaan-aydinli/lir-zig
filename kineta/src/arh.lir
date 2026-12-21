@@ -1,0 +1,476 @@
+// ARH-DeltaProduct state step with n_h = 2 Householder reflections
+// (PDF Ch. 5.1-5.2), reference scale.
+//
+// The PDF's kernel keeps S in L1d (64x64). Here the reference uses DH = 16
+// so the whole state fits a few KiB of stack, but the update is the same:
+// each row of S applies the two reflections in place, then the output is
+// o = S^T q.
+//
+// The PDF's pseudo-code adds a scalar `lambda` to every row element inside
+// the loop; that is a rank-1 shift, not a decay, so it is kept exactly as
+// written (tests run with lambda = 0 where the step is a pure orthogonal
+// right-multiplication of S).
+//
+// With v = S k the row update
+//     row <- row + beta (v[r] - row.k) k
+// is row <- row (I - beta k k^T). For beta = 2 (the Householder value) and
+// ||k|| = 1 each factor is an involution and det = -1, so the two-factor
+// product is orthogonal with det = +1: ||S|| is preserved and the state stays
+// bounded, which is the stability property the monograph claims.
+
+const KINETA_ARH_DH: i64 = 16
+
+fn arh_zero_state(s: *f64) {
+    var i: i64 = 0
+    while i < KINETA_ARH_DH * KINETA_ARH_DH {
+        s[i] = 0.0
+        i = i + 1
+    }
+}
+
+fn arh_identity_state(s: *f64) {
+    arh_zero_state(s)
+    var i: i64 = 0
+    while i < KINETA_ARH_DH {
+        s[i * KINETA_ARH_DH + i] = 1.0
+        i = i + 1
+    }
+}
+
+// Reflect (8 parameters: the language's per-function maximum).
+fn arh_head_reflect(
+    s: *f64,
+    k1: *f64,
+    v1: *f64,
+    beta1: f64,
+    k2: *f64,
+    v2: *f64,
+    beta2: f64,
+    lambda: f64,
+) {
+    const dh = KINETA_ARH_DH
+    var r: i64 = 0
+    while r < dh {
+        let row = @ptr_add(s, r * dh * 8) // @ptr_add takes a BYTE offset
+        if (lambda != 0.0) {
+            var c: i64 = 0
+            while c < dh {
+                row[c] = row[c] + lambda
+                c = c + 1
+            }
+        }
+        let dot1 = @vec_dot(row, k1, dh)
+        let diff1 = beta1 * (v1[r] - dot1)
+        @vec_axpy(row, diff1, k1, dh)
+        let dot2 = @vec_dot(row, k2, dh)
+        let diff2 = beta2 * (v2[r] - dot2)
+        @vec_axpy(row, diff2, k2, dh)
+        r = r + 1
+    }
+}
+
+// o = S^T q
+fn arh_head_out(s: *f64, q: *f64, out: *f64) {
+    const dh = KINETA_ARH_DH
+    var c: i64 = 0
+    while c < dh {
+        out[c] = 0.0
+        c = c + 1
+    }
+    var r: i64 = 0
+    while r < dh {
+        let row = @ptr_add(s, r * dh * 8) // @ptr_add takes a BYTE offset
+        @vec_axpy(out, q[r], row, dh)
+        r = r + 1
+    }
+}
+
+// v = S k for the two reflections' value vectors.
+fn arh_matvec(s: *f64, k: *f64, out: *f64) {
+    const dh = KINETA_ARH_DH
+    var r: i64 = 0
+    while r < dh {
+        var acc: f64 = 0.0
+        var c: i64 = 0
+        while c < dh {
+            acc = acc + s[r * dh + c] * k[c]
+            c = c + 1
+        }
+        out[r] = acc
+        r = r + 1
+    }
+}
+
+fn arh_frobenius_sq(s: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < KINETA_ARH_DH * KINETA_ARH_DH {
+        acc = acc + s[i] * s[i]
+        i = i + 1
+    }
+    return acc
+}
+
+#[test]
+fn arh_double_householder_is_orthogonal_without_writes() {
+    let s = @malloc(8 * KINETA_ARH_DH * KINETA_ARH_DH) as *f64
+    let k1 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let k2 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let v1 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let v2 = @malloc(8 * KINETA_ARH_DH) as *f64
+    arh_identity_state(s)
+    var i: i64 = 0
+    while i < KINETA_ARH_DH {
+        k1[i] = 0.0
+        k2[i] = 0.0
+        v1[i] = 0.0
+        v2[i] = 0.0
+        i = i + 1
+    }
+    k1[0] = 1.0
+    k2[1] = 1.0
+    let before = arh_frobenius_sq(s)
+    arh_head_reflect(s, k1, v1, 2.0, k2, v2, 2.0, 0.0)
+    let after = arh_frobenius_sq(s)
+    // With zero writes the step is S <- S H1 H2, an orthogonal right factor.
+    @assert(kineta_abs(before - after) < 1e-9)
+    @assert(s[0] == -1.0)
+    @assert(s[KINETA_ARH_DH + 1] == -1.0)
+    @assert(s[2 * KINETA_ARH_DH + 2] == 1.0)
+    @free(s as *u8) @free(k1 as *u8) @free(k2 as *u8) @free(v1 as *u8) @free(v2 as *u8)
+}
+
+#[test]
+fn arh_delta_write_matches_the_closed_form_and_outputs_s_transpose_q() {
+    let s = @malloc(8 * KINETA_ARH_DH * KINETA_ARH_DH) as *f64
+    let k1 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let k2 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let v1 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let v2 = @malloc(8 * KINETA_ARH_DH) as *f64
+    let q = @malloc(8 * KINETA_ARH_DH) as *f64
+    let out = @malloc(8 * KINETA_ARH_DH) as *f64
+    arh_identity_state(s)
+    var i: i64 = 0
+    while i < KINETA_ARH_DH {
+        k1[i] = 0.0
+        k2[i] = 0.0
+        v1[i] = i as f64 * 0.5
+        v2[i] = 1.0 - i as f64 * 0.25
+        q[i] = (i % 3) as f64 - 1.0
+        i = i + 1
+    }
+    k1[0] = 1.0
+    k2[1] = 1.0
+    arh_head_reflect(s, k1, v1, 2.0, k2, v2, 2.0, 0.0)
+    // Closed form for S = I, k1 = e0, k2 = e1, beta = 2:
+    //   row r <- ((e_r H1) + 2 v1[r] e0) H2 + 2 v2[r] e1
+    // Spot checks pin every case of that derivation.
+    const dh = KINETA_ARH_DH
+    @assert(kineta_abs(s[0] - (0.0 - 1.0 + 2.0 * v1[0])) < 1e-12)
+    @assert(kineta_abs(s[1] - 2.0 * v2[0]) < 1e-12)
+    @assert(kineta_abs(s[dh] - 2.0 * v1[1]) < 1e-12)
+    @assert(kineta_abs(s[dh + 1] - (0.0 - 1.0 + 2.0 * v2[1])) < 1e-12)
+    @assert(kineta_abs(s[2 * dh + 2] - 1.0) < 1e-12)
+    @assert(kineta_abs(s[2 * dh + 1] - 2.0 * v2[2]) < 1e-12)
+    arh_head_out(s, q, out)
+    var c: i64 = 0
+    while c < dh {
+        var acc: f64 = 0.0
+        var r: i64 = 0
+        while r < dh {
+            acc = acc + s[r * dh + c] * q[r]
+            r = r + 1
+        }
+        @assert(kineta_abs(acc - out[c]) < 1e-9)
+        c = c + 1
+    }
+    @free(s as *u8) @free(k1 as *u8) @free(k2 as *u8) @free(v1 as *u8) @free(v2 as *u8)
+    @free(q as *u8) @free(out as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// Chunkwise WY representation (PDF Ch. 5.2): a chunk of C tokens applies
+// M = n_h * C reflections; instead of M sequential rank-1 updates, build
+// P = H_1 H_2 ... H_M = I - W Y^T (compact WY) and apply it as two small
+// GEMMs. At C = 64, M = 128, so P is represented by 128 x dh factors.
+// The reference below runs M = 8 on dh = 8.
+// ---------------------------------------------------------------------------
+
+// Builds Y = [k_1..k_M] and W such that P = I - W Y^T.
+//   w_j = beta_j * (I - W_{j-1} Y_{j-1}^T) k_j,   y_j = k_j.
+fn arh_wy_build(k_all: *f64, beta: *f64, m: i64, dh: i64, W: *f64, Y: *f64) {
+    var j: i64 = 0
+    while j < m {
+        var i: i64 = 0
+        while i < dh {
+            Y[j * dh + i] = k_all[j * dh + i]
+            W[j * dh + i] = k_all[j * dh + i]
+            i = i + 1
+        }
+        // w_j = k_j - sum_{s<j} <y_s, k_j> w_s
+        var s: i64 = 0
+        while s < j {
+            var coeff: f64 = 0.0
+            i = 0
+            while i < dh {
+                coeff = coeff + Y[s * dh + i] * k_all[j * dh + i]
+                i = i + 1
+            }
+            i = 0
+            while i < dh {
+                W[j * dh + i] = W[j * dh + i] - coeff * W[s * dh + i]
+                i = i + 1
+            }
+            s = s + 1
+        }
+        i = 0
+        while i < dh {
+            W[j * dh + i] = beta[j] * W[j * dh + i]
+            i = i + 1
+        }
+        j = j + 1
+    }
+}
+
+// out = S (I - W Y^T) = S - (S W) Y^T.
+fn arh_wy_apply(S: *f64, m: i64, dh: i64, W: *f64, Y: *f64, out: *f64) {
+    let u = @malloc(8 * m) as *f64
+    defer @free(u as *u8)
+    var r: i64 = 0
+    while r < dh {
+        var j: i64 = 0
+        while j < m {
+            var acc: f64 = 0.0
+            var c: i64 = 0
+            while c < dh {
+                acc = acc + S[r * dh + c] * W[j * dh + c]
+                c = c + 1
+            }
+            u[j] = acc
+            j = j + 1
+        }
+        var c2: i64 = 0
+        while c2 < dh {
+            var acc2: f64 = S[r * dh + c2]
+            j = 0
+            while j < m {
+                acc2 = acc2 - u[j] * Y[j * dh + c2]
+                j = j + 1
+            }
+            out[r * dh + c2] = acc2
+            c2 = c2 + 1
+        }
+        r = r + 1
+    }
+}
+
+// Reference sequential application: for each reflection, row <- row (I - b k k^T).
+fn arh_apply_sequential(S: *f64, k_all: *f64, beta: *f64, m: i64, dh: i64, out: *f64) {
+    var i: i64 = 0
+    while i < dh * dh {
+        out[i] = S[i]
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < m {
+        var r: i64 = 0
+        while r < dh {
+            var dotk: f64 = 0.0
+            var c: i64 = 0
+            while c < dh {
+                dotk = dotk + out[r * dh + c] * k_all[j * dh + c]
+                c = c + 1
+            }
+            c = 0
+            while c < dh {
+                out[r * dh + c] = out[r * dh + c] - beta[j] * dotk * k_all[j * dh + c]
+                c = c + 1
+            }
+            r = r + 1
+        }
+        j = j + 1
+    }
+}
+
+#[test]
+fn arh_chunkwise_wy_matches_sequential_reflections() {
+    const M: i64 = 8
+    const DH: i64 = 8
+    let S = @malloc(8 * DH * DH) as *f64
+    let k_all = @malloc(8 * M * DH) as *f64
+    let beta = @malloc(8 * M) as *f64
+    let W = @malloc(8 * M * DH) as *f64
+    let Y = @malloc(8 * M * DH) as *f64
+    let wy = @malloc(8 * DH * DH) as *f64
+    let seq = @malloc(8 * DH * DH) as *f64
+    var rng: i64 = 4242
+    var i: i64 = 0
+    while i < DH * DH {
+        S[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < M {
+        var norm: f64 = 0.0
+        i = 0
+        while i < DH {
+            k_all[j * DH + i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+            norm = norm + k_all[j * DH + i] * k_all[j * DH + i]
+            i = i + 1
+        }
+        norm = @sqrt(norm)
+        i = 0
+        while i < DH {
+            k_all[j * DH + i] = k_all[j * DH + i] / norm
+            i = i + 1
+        }
+        beta[j] = 2.0
+        j = j + 1
+    }
+    arh_wy_build(k_all, beta, M, DH, W, Y)
+    arh_wy_apply(S, M, DH, W, Y, wy)
+    arh_apply_sequential(S, k_all, beta, M, DH, seq)
+    var max_diff: f64 = 0.0
+    i = 0
+    while i < DH * DH {
+        let d = kineta_abs(wy[i] - seq[i])
+        if d > max_diff { max_diff = d }
+        i = i + 1
+    }
+    // The monograph's WY gate is < 1e-5; f64 reference does much better.
+    @assert(max_diff < 1e-9)
+    // P = I - W Y^T is orthogonal: P P^T = I.
+    let P = @malloc(8 * DH * DH) as *f64
+    i = 0
+    while i < DH * DH {
+        P[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < DH {
+        P[i * DH + i] = 1.0
+        i = i + 1
+    }
+    arh_wy_apply(P, M, DH, W, Y, wy) // P * (I - W Y^T)
+    var a: i64 = 0
+    while a < DH {
+        var b: i64 = 0
+        while b < DH {
+            var acc: f64 = 0.0
+            var t: i64 = 0
+            while t < DH {
+                acc = acc + wy[a * DH + t] * wy[b * DH + t]
+                t = t + 1
+            }
+            let want = if a == b { 1.0 } else { 0.0 }
+            @assert(kineta_abs(acc - want) < 1e-9)
+            b = b + 1
+        }
+        a = a + 1
+    }
+    @free(S as *u8) @free(k_all as *u8) @free(beta as *u8) @free(W as *u8)
+    @free(Y as *u8) @free(wy as *u8) @free(seq as *u8) @free(P as *u8)
+}
+
+// v0.9-Velocity D2 (PDF Ch. 13.3): C = 128 tokens with n_h = 2 reflections
+// is a 256-row WY product. The same algebra as above is exercised at the
+// full chunk length M = 256 (dh = 8 at reference scale).
+#[test]
+fn arh_double_block_wy_at_c128_matches_sequential_reflections() {
+    const M: i64 = 256
+    const DH: i64 = 8
+    let S = @malloc(8 * DH * DH) as *f64
+    let k_all = @malloc(8 * M * DH) as *f64
+    let beta = @malloc(8 * M) as *f64
+    let W = @malloc(8 * M * DH) as *f64
+    let Y = @malloc(8 * M * DH) as *f64
+    let wy = @malloc(8 * DH * DH) as *f64
+    let seq = @malloc(8 * DH * DH) as *f64
+    var rng: i64 = 1281
+    var i: i64 = 0
+    while i < DH * DH {
+        S[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < M {
+        var norm: f64 = 0.0
+        i = 0
+        while i < DH {
+            k_all[j * DH + i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+            norm = norm + k_all[j * DH + i] * k_all[j * DH + i]
+            i = i + 1
+        }
+        norm = @sqrt(norm)
+        i = 0
+        while i < DH {
+            k_all[j * DH + i] = k_all[j * DH + i] / norm
+            i = i + 1
+        }
+        beta[j] = 2.0
+        j = j + 1
+    }
+    arh_wy_build(k_all, beta, M, DH, W, Y)
+    arh_wy_apply(S, M, DH, W, Y, wy)
+    arh_apply_sequential(S, k_all, beta, M, DH, seq)
+    var max_diff: f64 = 0.0
+    i = 0
+    while i < DH * DH {
+        let d = kineta_abs(wy[i] - seq[i])
+        if d > max_diff { max_diff = d }
+        i = i + 1
+    }
+    @assert(max_diff < 1e-9)
+    @free(S as *u8) @free(k_all as *u8) @free(beta as *u8) @free(W as *u8)
+    @free(Y as *u8) @free(wy as *u8) @free(seq as *u8)
+}
+
+// Deterministic WY-vs-sequential max error, exposed as the Gate 2 metric.
+// Same algebra as the test above; no RNG so the value is reproducible.
+fn arh_wy_bench_diff() -> f64 {
+    const M: i64 = 6
+    const DH: i64 = 8
+    let S = @malloc(8 * DH * DH) as *f64
+    let k_all = @malloc(8 * M * DH) as *f64
+    let beta = @malloc(8 * M) as *f64
+    let W = @malloc(8 * M * DH) as *f64
+    let Y = @malloc(8 * M * DH) as *f64
+    let wy = @malloc(8 * DH * DH) as *f64
+    let seq = @malloc(8 * DH * DH) as *f64
+    var i: i64 = 0
+    while i < DH * DH {
+        S[i] = ((i * 19) % 17) as f64 * 0.1 - 0.8
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < M {
+        var norm: f64 = 0.0
+        i = 0
+        while i < DH {
+            k_all[j * DH + i] = ((j * 31 + i * 17) % 13) as f64 - 6.0
+            norm = norm + k_all[j * DH + i] * k_all[j * DH + i]
+            i = i + 1
+        }
+        norm = @sqrt(norm)
+        i = 0
+        while i < DH {
+            k_all[j * DH + i] = k_all[j * DH + i] / norm
+            i = i + 1
+        }
+        beta[j] = 2.0
+        j = j + 1
+    }
+    arh_wy_build(k_all, beta, M, DH, W, Y)
+    arh_wy_apply(S, M, DH, W, Y, wy)
+    arh_apply_sequential(S, k_all, beta, M, DH, seq)
+    var max_diff: f64 = 0.0
+    i = 0
+    while i < DH * DH {
+        let d = kineta_abs(wy[i] - seq[i])
+        if d > max_diff { max_diff = d }
+        i = i + 1
+    }
+    @free(S as *u8) @free(k_all as *u8) @free(beta as *u8) @free(W as *u8)
+    @free(Y as *u8) @free(wy as *u8) @free(seq as *u8)
+    return max_diff
+}

@@ -163,7 +163,7 @@ const RODATA_BASE: i32 = 0x1200;
 
 const Buf = struct {
     alloc: std.mem.Allocator,
-    data: std.ArrayListUnmanaged(u8) = .{},
+    data: std.ArrayListUnmanaged(u8) = .empty,
 
     fn deinit(self: *Buf) void {
         self.data.deinit(self.alloc);
@@ -410,7 +410,7 @@ pub fn emitWasm(alloc: std.mem.Allocator, module: *const IRModule, source: []con
     // 1. Build rodata blob starting at RODATA_BASE (0x1000)
     var rodata = Buf{ .alloc = alloc };
     defer rodata.deinit();
-    var str_vaddrs: [512]i64 = .{0} ** 512;
+    var str_vaddrs: [512]i64 = @splat(0);
     for (0..module.string_count) |si| {
         const off = module.string_offsets[si];
         const len = module.string_lens[si];
@@ -771,7 +771,10 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
     // same sized scratch window (a 40-local union of the three shapes).
     const aux_scratch_base: u32 = ce_scratch_base + n_ce_scratch;
     const n_aux_scratch: u32 = 40;
-    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch + n_ce_scratch + n_aux_scratch;
+    // @vnni_dot_u8_i8 scratch: i, acc, xv, wv.
+    const vnni_scratch_base: u32 = aux_scratch_base + n_aux_scratch;
+    const n_vnni_scratch: u32 = 4;
+    const total_extra_i64: u32 = n_locs + n_vregs + n_phi_tmps + n_gemm_scratch + n_ce_scratch + n_aux_scratch + n_vnni_scratch;
 
     const i32_base: u32 = pcount + total_extra_i64;
     const l_pc: u32 = i32_base + 0;
@@ -942,7 +945,7 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                 .mul => try emitBinOp(&b, vreg_base, inst, OP_I64_MUL),
                 .div => try emitBinCall(&b, vreg_base, inst, RT_DIV_I64),
                 .udiv => try emitBinOp(&b, vreg_base, inst, OP_I64_DIV_U),
-                .@"mod" => try emitBinCall(&b, vreg_base, inst, RT_MOD_I64),
+                .mod => try emitBinCall(&b, vreg_base, inst, RT_MOD_I64),
                 .umod => try emitBinOp(&b, vreg_base, inst, OP_I64_REM_U),
                 .shl => try emitBinCall(&b, vreg_base, inst, RT_SHL_I64),
                 .shr => try emitBinCall(&b, vreg_base, inst, RT_SHR_I64),
@@ -1573,6 +1576,14 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                     try b.i64c(1);
                     try b.lset(vreg_base + inst.dest);
                 },
+                .call_work_item_id => {
+                    try b.i64c(0);
+                    try b.lset(vreg_base + inst.dest);
+                },
+                .call_local_id, .call_group_id, .call_barrier => {
+                    try b.i64c(0);
+                    try b.lset(vreg_base + inst.dest);
+                },
                 .call_term_size => {
                     try b.i64c(1572944);
                     try b.lset(vreg_base + inst.dest);
@@ -1641,6 +1652,7 @@ fn emitUserFn(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModule, sour
                 .dwconv1d_bwd_f64 => try emitDwconv1dBwdF64(&b, vreg_base, inst, aux_scratch_base),
                 .win_attn_fwd_f64 => try emitWinAttnFwdF64(&b, vreg_base, inst, aux_scratch_base),
                 .win_attn_bwd_f64 => try emitWinAttnBwdF64(&b, vreg_base, inst, aux_scratch_base),
+                .call_vnni_dot => try emitVnniDot(&b, vreg_base, inst, vnni_scratch_base),
                 else => try b.b(OP_UNREACHABLE),
             }
         }
@@ -1979,7 +1991,6 @@ inline fn wf64Store(b: *Buf, addr_l: u32, val_bits: u32) !void {
     try b.b(OP_F64_REINTERPRET_I64);
     try b.memop(OP_F64_STORE, 3, 0);
 }
-
 
 /// Convert an i64 value already on the stack into an i32 condition
 /// (i64.ne 0), which is what Wasm `if` and `br_if` require.
@@ -3633,6 +3644,87 @@ fn emitWinAttnBwdF64(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
     try b.b(OP_END);
     try b.b(OP_END);
     try b.i64c(0);
+    try b.lset(vbase + inst.dest);
+}
+
+/// @vnni_dot_u8_i8 for Wasm: the scalar reference loop the VM and C backends
+/// run. Loads are byte loads against linear memory (bounds-checked by the
+/// engine); the w lane is interpreted as i8 by sign-adjusting values >= 128.
+/// The accumulator is kept in i64 and sign-extended from 32 bits at the end
+/// (`i64.extend32_s`), which is bit-identical to the i32-wrapping hardware
+/// accumulator for every n that fits in memory: the true sum's low 32 bits
+/// are the same either way. n < 0 traps with `unreachable`.
+fn emitVnniDot(b: *Buf, vbase: u32, inst: IRInst, sc: u32) !void {
+    const x_p = vbase + inst.args[0];
+    const w_p = vbase + inst.args[1];
+    const n = vbase + inst.args[2];
+    // scratch: 0=i, 1=acc, 2=xv, 3=wv
+    try b.b(OP_BLOCK);
+    try b.b(T_VOID);
+    // n < 0 -> trap
+    try b.lget(n);
+    try b.i64c(0);
+    try b.b(OP_I64_LT_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.b(OP_UNREACHABLE);
+    try b.b(OP_END);
+
+    try b.i64c(0);
+    try b.lset(sc + 0);
+    try b.i64c(0);
+    try b.lset(sc + 1);
+    try b.b(OP_LOOP);
+    try b.b(T_VOID);
+    try b.lget(sc + 0);
+    try b.lget(n);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_BR_IF);
+    try b.u32Leb(1);
+
+    // xv = load8_u(x[i])
+    try b.lget(x_p);
+    try b.lget(sc + 0);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD8_U, 0, 0);
+    try b.lset(sc + 2);
+    // wv = load8_u(w[i]); if wv >= 128 { wv -= 256 }  (i8 reinterpretation)
+    try b.lget(w_p);
+    try b.lget(sc + 0);
+    try b.b(OP_I64_ADD);
+    try b.b(OP_I32_WRAP_I64);
+    try b.memop(OP_I64_LOAD8_U, 0, 0);
+    try b.lset(sc + 3);
+    try b.lget(sc + 3);
+    try b.i64c(128);
+    try b.b(OP_I64_GE_S);
+    try b.b(OP_IF);
+    try b.b(T_VOID);
+    try b.lget(sc + 3);
+    try b.i64c(256);
+    try b.b(OP_I64_SUB);
+    try b.lset(sc + 3);
+    try b.b(OP_END);
+    // acc += xv * wv
+    try b.lget(sc + 1);
+    try b.lget(sc + 2);
+    try b.lget(sc + 3);
+    try b.b(OP_I64_MUL);
+    try b.b(OP_I64_ADD);
+    try b.lset(sc + 1);
+    // i += 1; br 0 (loop backedge)
+    try b.lget(sc + 0);
+    try b.i64c(1);
+    try b.b(OP_I64_ADD);
+    try b.lset(sc + 0);
+    try b.b(OP_BR);
+    try b.u32Leb(0);
+    try b.b(OP_END); // loop
+    try b.b(OP_END); // block
+
+    try b.lget(sc + 1);
+    try b.b(OP_I64_EXTEND32_S);
     try b.lset(vbase + inst.dest);
 }
 
@@ -6845,7 +6937,7 @@ fn emitRuntimeHelpers(sec: *Buf, alloc: std.mem.Allocator, module: *const IRModu
 
     // 49: call_indirect(0=handle, 1..8=args) -> i64
     {
-        var fn_addr_taken: [ir.MAX_FNS]bool = .{false} ** ir.MAX_FNS;
+        var fn_addr_taken: [ir.MAX_FNS]bool = @splat(false);
         for (module.fns[0..module.fn_count]) |*mf| {
             for (mf.blocks[0..mf.block_count]) |*mb| {
                 for (mb.insts[0..mb.inst_count]) |mi| {

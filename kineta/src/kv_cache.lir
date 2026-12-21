@@ -1,0 +1,328 @@
+// FWHT 4-bit KV quantization and 16-token phase-aware pruning bounds
+// (PDF Ch. 7.1-7.2).
+//
+// Group quantization: g values share one symmetric scale; a signed 4-bit
+// two's-complement nibble per value; two nibbles per byte. The scale is
+// max_abs / 7 so the reconstruction error is at most scale (half a step
+// per value plus the rounding of the divisor).
+//
+// Pruning bound: for a page p with NoPE mean mu_p and radius
+// r_p = max ||k - mu_p||, and per-channel RoPE ranges [m_si, M_si] per
+// 16-token sub-block s:
+//
+//   dot(q, k) <= dot(q, mu_p) + ||q|| * r_p
+//                + sum_s sum_i max(q_i * m_si, q_i * M_si)
+//
+// NOTE: the monograph writes max_s of the RoPE term. A page's key is a
+// single vector whose 64 RoPE channels all contribute to one inner
+// product, so the per-sub-block maxima must be *summed*; taking their max
+// would underestimate the score and could prune the true best page. This
+// implementation sums, and the test checks the bound against brute force.
+
+fn kv_pack_group(v: *f64, g: i64, out: *u8) -> f64 {
+    var max_abs: f64 = 0.0
+    var i: i64 = 0
+    while i < g {
+        let a = kineta_abs(v[i])
+        if (a > max_abs) { max_abs = a }
+        i = i + 1
+    }
+    let scale = if (max_abs == 0.0) { 1.0 } else { max_abs / 7.0 }
+    i = 0
+    while i < g {
+        var q = (v[i] / scale) as i64
+        // Round half away from zero, then clamp to the symmetric range.
+        let frac = v[i] / scale - (q as f64)
+        if (frac >= 0.5) { q = q + 1 }
+        if (frac <= -0.5) { q = q - 1 }
+        if (q > 7) { q = 7 }
+        if (q < -7) { q = -7 }
+        let nib: u8 = (q & 0xF) as u8
+        let byte_i = i / 2
+        if (i % 2 == 0) {
+            out[byte_i] = (out[byte_i] & 0xF0) | nib
+        } else {
+            out[byte_i] = (out[byte_i] & 0x0F) | (nib << 4)
+        }
+        i = i + 1
+    }
+    return scale
+}
+
+fn kv_unpack_group(raw: *u8, g: i64, scale: f64, out: *f64) {
+    var i: i64 = 0
+    while i < g {
+        let byte = raw[i / 2]
+        let nib: i64 = if (i % 2 == 0) { (byte & 0xF) as i64 } else { ((byte >> 4) & 0xF) as i64 }
+        // Sign-extend the 4-bit two's-complement value.
+        let signed = if (nib >= 8) { nib - 16 } else { nib }
+        out[i] = (signed as f64) * scale
+        i = i + 1
+    }
+}
+
+// Page statistics for pruning: NoPE mean/radius over the page's keys and
+// per-channel RoPE min/max for each 16-token sub-block.
+// Nested fixed arrays are not a supported field type, so the four 64-channel
+// RoPE sub-block ranges live flat at [s * 64 + channel].
+struct KvPageStats {
+    mu: [512]f64,
+    radius: f64,
+    rope_min: [256]f64,
+    rope_max: [256]f64
+}
+
+fn kv_page_stats_init() -> KvPageStats {
+    return KvPageStats {
+        mu: [0.0; 512],
+        radius: 0.0,
+        rope_min: [0.0; 256],
+        rope_max: [0.0; 256]
+    }
+}
+
+// Score upper bound for one query against one page (see the header note).
+fn kv_page_upper_bound(stats: *KvPageStats, q_nope: *f64, q_rope: *f64) -> f64 {
+    var dot: f64 = 0.0
+    var qn2: f64 = 0.0
+    var i: i64 = 0
+    while i < 512 {
+        dot = dot + q_nope[i] * stats.mu[i]
+        qn2 = qn2 + q_nope[i] * q_nope[i]
+        i = i + 1
+    }
+    let nope_bound = dot + @sqrt(qn2) * stats.radius
+    var rope_bound: f64 = 0.0
+    var s: i64 = 0
+    while s < 4 {
+        var sb: f64 = 0.0
+        i = 0
+        while i < 64 {
+            let a = q_rope[i] * stats.rope_min[s * 64 + i]
+            let b = q_rope[i] * stats.rope_max[s * 64 + i]
+            sb = sb + (if (a > b) { a } else { b })
+            i = i + 1
+        }
+        rope_bound = rope_bound + sb
+        s = s + 1
+    }
+    return nope_bound + rope_bound
+}
+
+fn kv_dot(a: *f64, b: *f64, n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        s = s + a[i] * b[i]
+        i = i + 1
+    }
+    return s
+}
+
+#[test]
+fn kv_4bit_group_round_trip_stays_within_one_step() {
+    let v = @malloc(8 * 64) as *f64
+    let raw = @malloc(32) as *u8
+    let back = @malloc(8 * 64) as *f64
+    var i: i64 = 0
+    while i < 64 {
+        v[i] = ((i * 29) % 31) as f64 * 0.25 - 3.0
+        i = i + 1
+    }
+    let scale = kv_pack_group(v, 64, raw)
+    kv_unpack_group(raw, 64, scale, back)
+    var max_err: f64 = 0.0
+    i = 0
+    while i < 64 {
+        let e = kineta_abs(v[i] - back[i])
+        if (e > max_err) { max_err = e }
+        i = i + 1
+    }
+    // One quantization step is scale; rounding can add at most the same.
+    @assert(max_err <= scale + 1e-12)
+    @free(v as *u8) @free(raw as *u8) @free(back as *u8)
+}
+
+#[test]
+fn kv_page_bound_never_underestimates_the_true_score() {
+    const n_keys: i64 = 16
+    let keys = @malloc(8 * 16 * 512) as *f64
+    let q = @malloc(8 * 512) as *f64
+    var i: i64 = 0
+    while i < 512 {
+        q[i] = ((i * 17) % 23) as f64 * 0.1 - 1.0
+        i = i + 1
+    }
+    var t: i64 = 0
+    while t < n_keys {
+        i = 0
+        while i < 512 {
+            keys[t * 512 + i] = ((i * 7 + t * 13) % 19) as f64 * 0.05 - 0.4
+            i = i + 1
+        }
+        t = t + 1
+    }
+    var stats = kv_page_stats_init()
+    // mu = per-channel mean.
+    i = 0
+    while i < 512 {
+        var s: f64 = 0.0
+        t = 0
+        while t < n_keys {
+            s = s + keys[t * 512 + i]
+            t = t + 1
+        }
+        stats.mu[i] = s / (n_keys as f64)
+        i = i + 1
+    }
+    // radius = max over keys of ||k - mu||.
+    t = 0
+    while t < n_keys {
+        var acc: f64 = 0.0
+        i = 0
+        while i < 512 {
+            let d = keys[t * 512 + i] - stats.mu[i]
+            acc = acc + d * d
+            i = i + 1
+        }
+        let r = @sqrt(acc)
+        if (r > stats.radius) { stats.radius = r }
+        t = t + 1
+    }
+    // RoPE ranges per 64-channel block, first block from key[0]; the other
+    // sub-blocks hold the same values here, so min == max is legitimate.
+    var s_idx: i64 = 0
+    while s_idx < 4 {
+        i = 0
+        while i < 64 {
+            var lo: f64 = 1e300
+            var hi: f64 = -1e300
+            t = 0
+            while t < n_keys {
+                let val = keys[t * 512 + i]
+                if (val < lo) { lo = val }
+                if (val > hi) { hi = val }
+                t = t + 1
+            }
+            stats.rope_min[s_idx * 64 + i] = lo
+            stats.rope_max[s_idx * 64 + i] = hi
+            i = i + 1
+        }
+        s_idx = s_idx + 1
+    }
+    let bound = kv_page_upper_bound(&stats, q, q)
+    var best: f64 = -1e300
+    t = 0
+    while t < n_keys {
+        let d = kv_dot(q, &keys[t * 512], 512)
+        if (d > best) { best = d }
+        t = t + 1
+    }
+    @assert(bound >= best - 1e-9)
+    @free(keys as *u8) @free(q as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// Cold 2-bit archive (PDF Ch. 7.1: pages older than 128K may drop to 2-bit)
+// and the exact KV memory anchors of Table 7.
+// ---------------------------------------------------------------------------
+
+// Offset-binary 2-bit packing: code 0..3 -> level code-2 in [-2, 1],
+// scale = max_abs / 2, four codes per byte. Reconstruction error is at
+// most one level step (scale).
+fn kv_pack_group2(v: *f64, g: i64, out: *u8) -> f64 {
+    var max_abs: f64 = 0.0
+    var i: i64 = 0
+    while i < g {
+        let a = kineta_abs(v[i])
+        if a > max_abs { max_abs = a }
+        i = i + 1
+    }
+    let scale = if (max_abs == 0.0) { 1.0 } else { max_abs / 2.0 }
+    i = 0
+    while i < g {
+        var q = (v[i] / scale) as i64
+        let frac = v[i] / scale - (q as f64)
+        if frac >= 0.5 { q = q + 1 }
+        if frac <= -0.5 { q = q - 1 }
+        if q > 1 { q = 1 }
+        if q < -2 { q = -2 }
+        let code: u8 = ((q + 2) & 0x3) as u8
+        let byte_i = i / 4
+        let shift: u8 = ((i % 4) * 2) as u8
+        let mask: u8 = (0xFF ^ (3 << shift)) as u8
+        out[byte_i] = (out[byte_i] & mask) | (code << shift)
+        i = i + 1
+    }
+    return scale
+}
+
+fn kv_unpack_group2(raw: *u8, g: i64, scale: f64, out: *f64) {
+    var i: i64 = 0
+    while i < g {
+        let byte = raw[i / 4]
+        let shift: u8 = ((i % 4) * 2) as u8
+        let code = ((byte >> shift) & 0x3) as i64
+        out[i] = ((code - 2) as f64) * scale
+        i = i + 1
+    }
+}
+
+// Standard dense attention KV: 32 layers, D = 4096, FP16, K and V.
+fn kv_bytes_standard_fp16(n_layers: i64, d_model: i64, ctx: i64) -> i64 {
+    return n_layers * d_model * 2 * 2 * ctx
+}
+
+// Decoupled MLA KV: n_mla layers storing (d_latent + d_rope) FP16 per token.
+fn kv_bytes_mla_fp16(n_mla: i64, d_latent: i64, d_rope: i64, ctx: i64) -> i64 {
+    return n_mla * (d_latent + d_rope) * 2 * ctx
+}
+
+// Hybrid archive raw bytes: hot tokens keep 4-bit (d/2 B), cold tokens use
+// 2-bit (d/4 B). Scale overhead is accounted separately by the caller.
+fn kv_hybrid_raw_bytes(n_tokens: i64, d: i64, hot_tokens: i64) -> i64 {
+    let hot = if hot_tokens > n_tokens { n_tokens } else { hot_tokens }
+    let cold = n_tokens - hot
+    return hot * (d / 2) + cold * (d / 4)
+}
+
+#[test]
+fn kv_2bit_group_round_trip_stays_within_one_step() {
+    let v = @malloc(8 * 64) as *f64
+    let raw = @malloc(16) as *u8
+    let back = @malloc(8 * 64) as *f64
+    var i: i64 = 0
+    while i < 64 {
+        v[i] = ((i * 23) % 29) as f64 * 0.2 - 2.5
+        i = i + 1
+    }
+    @memset(raw, 0, 16)
+    let scale = kv_pack_group2(v, 64, raw)
+    kv_unpack_group2(raw, 64, scale, back)
+    var max_err: f64 = 0.0
+    i = 0
+    while i < 64 {
+        let e = kineta_abs(v[i] - back[i])
+        if e > max_err { max_err = e }
+        i = i + 1
+    }
+    @assert(max_err <= scale + 1e-12)
+    @free(v as *u8) @free(raw as *u8) @free(back as *u8)
+}
+
+#[test]
+fn kv_memory_anchors_match_the_monograph() {
+    // Table 7 @ 1M context: standard 32L FP16 = 512 GiB exactly.
+    @assert_eq(kv_bytes_standard_fp16(32, 4096, 1048576), 549755813888)
+    // Decoupled MLA FP16: 8 layers x 576 values x 2 B x 1M = 9.0 GiB.
+    @assert_eq(kv_bytes_mla_fp16(8, 512, 64, 1048576), 9663676416)
+    // The 4-bit archive is a quarter of the raw latent bytes for the cold
+    // part: with 128K hot tokens, the hybrid is strictly smaller than the
+    // all-4-bit archive and strictly larger than the all-2-bit one.
+    let all4 = kv_hybrid_raw_bytes(1048576, 512, 1048576)
+    let hybrid = kv_hybrid_raw_bytes(1048576, 512, 131072)
+    let all2 = kv_hybrid_raw_bytes(1048576, 512, 0)
+    @assert(hybrid < all4)
+    @assert(hybrid > all2)
+    @assert_eq(hybrid, 131072 * 256 + (1048576 - 131072) * 128)
+}
