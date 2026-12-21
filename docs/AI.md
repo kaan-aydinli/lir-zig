@@ -78,11 +78,11 @@ cause of wasted generation attempts — see
 `lir explain limitations` and `--status=unsupported`:
 
 `async/await`, `unsafe { }`, `asm(...)`, `mod x`, `i128`, `char`,
-nested `fn`, `fn(x){}` closures, labelled loops, `for i, v in arr`,
-`a[..]` slicing, `{x:#x}` format specs, struct-typed struct fields, nested
-indexing such as `a[1][0]` without an intermediate binding, `not x`,
-implicit numeric widening,
-`pure fn`/`requires`/`ensures`, and same-scope shadowing.
+nested `fn`, `fn(x){}` closures, `{x:#x}` format specs, struct-typed struct
+fields, implicit runtime numeric widening (compile-time-constant integers
+do coerce to float), `pure fn`/`requires`/`ensures`, and same-scope
+shadowing. (Labelled loops, `for i, v in arr`, `a[..]` slicing, nested
+indexing `a[1][0]`, and `not x` are all supported.)
 
 ---
 

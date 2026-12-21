@@ -26,8 +26,8 @@ see the known gaps below.
 | Area | Supported | Partial / limits |
 |---|---|---|
 | Declarations | `fn`, `const`, `struct`, `enum`, `union`, `impl`, `trait` + `dyn`, `type` alias incl. `i64 range lo..hi`, `import`, generics on functions/structs including nested type arguments (`Option<Option<T>>`) | struct fields cannot be struct/function types |
-| Statements | `let`, `let mut`, assignment, `op=` (`+= -= *= /= %= &= \|= ^= <<= >>= **=`), `if/elif/else`, `unless`, `while`, `loop`, `until`, `for a..b` / `..=`, `for v in array\|string`, `break`, `continue`, `return`, `defer`, `guard … else`, `match`, `unreachable` | no labelled loops; no `for i, v in arr` |
-| Expressions | arithmetic incl. `**` right-assoc, comparison, `and`/`or`/`!` (+`&&`/`||`), ternary `?:`, `as` casts, string concat/interp, char literal as `i64`, array literals `[..]`/`[v; n]`, tuples ≤8, `Option`/`Result` + `?`/`??`, pointers `*T`/`*mut T`, `fn` values, closures `\|x\| …`, method calls, named args + defaults (free fns), comprehensions | `[]T` slice type is partial; free functions only for named/default args |
+| Statements | `let`, `let mut`, assignment, `op=` (`+= -= *= /= %= &= \|= ^= <<= >>= **=`), `if/elif/else`, `unless`, `while`, `loop`, `until`, `for a..b` / `..=`, `for v in array\|string`, `for i, v in …` (index+value), labelled loops (`name: while/for/loop/until`), `break`, `continue`, `break label`, `continue label`, `return`, `defer`, `guard … else`, `match`, `unreachable` | comptime evaluation of the `for i, v` pair form |
+| Expressions | arithmetic incl. `**` right-assoc, comparison, `and`/`or`/`!`/`not` (+`&&`/`||`), ternary `?:`, `as` casts, const-int→float coercion, string concat/interp, char literal as `i64`, array literals `[..]`/`[v; n]`, slicing `a[lo..hi]`/`a[..hi]`/`a[lo..]`/`a[..]` (arrays and strings), nested fixed arrays `[N][M]T` (depth two), tuples ≤8, `Option`/`Result` + `?`/`??`, pointers `*T`/`*mut T`, `fn` values, closures `\|x\| …`, method calls, named args + defaults (free fns), comprehensions | generic functions cannot infer fixed-array shapes (rejected with a type mismatch); free functions only for named/default args |
 | Memory | `@malloc`/`@free`/`@realloc`, `@array_*`, `@map_*`, `@memcpy`/`@memset`, bounds traps | no GC, no `no_std`, no allocator interface |
 | Concurrency | `spawn { }`, `@thread_create`/`@thread_join`, `@chan_new/send/recv/close`, `@mutex_*`, `@atomic_*`, `@async_stream(N) expr` + `handle.wait()` (thread-backed stream, let-initializer position only); compile-time structured lock discipline (one mutex at a time, never held across spawn/join, blocking channel ops, branches, loops, or return) | not on wasm32-wasi (`LIR-E7004`); no async/await, no scheduler beyond OS threads; channel rendezvous deadlocks are not statically decidable; the pointer-check inline cache is shared process-wide (no TLS), so memory-heavy thread work can run slower than one thread - measured 6.8x slower for a 4-thread sum touching several heap objects, 1.35x faster once the loop touches one chunk; prefer independent processes for parallel throughput |
 | Comptime | `comptime` blocks and `fn`, `@size_of`, `@align_of`, `@type_name`, `@target_os/arch/ptr_bits` | no arbitrary comptime execution of syscalls |
@@ -76,7 +76,7 @@ see the known gaps below.
 ## Known gaps (tracked, not hidden)
 
 1. Full borrow/lifetime checking — only the conservative subset above.
-2. Nested indexing such as `a[1][0]` needs an intermediate local binding. Generic inference remains intentionally explicit in many contexts; nested generic type syntax is supported.
+2. Generic inference for fixed-array arguments is not supported: `first<T>(x: T)` rejects fixed-array arguments (including two differently-shaped flat arrays) with a type mismatch instead of guessing. Depth-two nested fixed arrays otherwise work directly (`a[1][0]`, row bindings, `for row in m`). Generic inference remains intentionally explicit in many contexts; nested generic type syntax is supported.
 3. Contract verification is constant-only; runtime checks are not emitted.
 4. No DWARF, no package manager, no LSP.
 5. Threads/channels are unavailable on wasm32-wasi by design (`LIR-E7004`).
@@ -97,3 +97,10 @@ see the known gaps below.
    `shr` instructions the matcher does not accept. Fixing it means teaching the
    matcher the rotated single-block form (or re-splitting the header) and
    re-validating every accepted pattern against the scalar tail.
+9. The native backend's fp XMM cache miscompiles some int-to-float-heavy
+   sequences at `-O1`/`-O2`: two fixed-array literals with converted elements
+   (explicit `as f64` casts or coerced constants) in one function can segfault,
+   and some single-array comparisons fold wrong at `-O2`. The VM, C11, and
+   wasm32-wasi backends are unaffected; `LIR_NO_FP_XMM=1` avoids the native
+   bug. Pre-existing with explicit casts; tracked separately from the
+   const-int-to-float coercion that made it easier to reach.

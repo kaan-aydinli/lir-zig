@@ -14,7 +14,7 @@ names. The list comes from the lexer (`lir lang --keywords --json`,
 schema `lir.keywords.v1`) and includes words that are reserved but not
 implemented (`async`, `await`, `unsafe`, `asm`, `extern`, `mod`, `i128`, …).
 
-`fn`, `let`, `var`, `mut`, `const`, `struct`, `enum`, `trait`, `impl`, `loop`, `match`, `if`, `else`, `while`, `for`, `unless`, `until`, `guard`, `proc`, `in`, `return`, `break`, `continue`, `defer`, `pub`, `mod`, `use`, `import`, `type`, `extern`, `self`, `true`, `false`, `null`, `comptime`, `try`, `panic`, `elif`, `and`, `or`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `bool`, `string`, `void`, `unsafe`, `volatile`, `asm`, `align`, `packed`, `union`, `unreachable`, `as`, `isize`, `usize`, `i128`, `u128`, `never`, `dyn`, `spawn`, `async`, `await`, `where`
+`fn`, `let`, `var`, `mut`, `const`, `struct`, `enum`, `trait`, `impl`, `loop`, `match`, `if`, `else`, `while`, `for`, `unless`, `until`, `guard`, `proc`, `in`, `return`, `break`, `continue`, `defer`, `pub`, `mod`, `use`, `import`, `type`, `extern`, `self`, `true`, `false`, `null`, `comptime`, `try`, `panic`, `elif`, `and`, `or`, `not`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `bool`, `string`, `void`, `unsafe`, `volatile`, `asm`, `align`, `packed`, `union`, `unreachable`, `as`, `isize`, `usize`, `i128`, `u128`, `never`, `dyn`, `spawn`, `async`, `await`, `where`
 
 ## Declarations
 
@@ -527,6 +527,7 @@ fn main() -> i64 {
 
 ```lir
 while cond { }
+name: while cond { }
 ```
 
 Pre-test loop. Provide loop progress: an infinite body that freezes its condition variables is rejected, and break/continue are not allowed inside 'defer'.
@@ -547,9 +548,9 @@ fn main() -> i64 {
 loop { ... break }
 ```
 
-Unconditional loop; exits only through break/return. There are no labels and no 'break value'.
+Unconditional loop; exits only through break/return. A label may prefix the loop ('name: loop { }') and 'break name'/'continue name' target it from nested loops; there is no 'break value'.
 
-**Avoid:** 'outer: loop { break 'outer }  (no labels)
+**Avoid:** 'outer: loop { break inner }  (unknown label 'inner' is rejected)
 
 ```lir
 fn main() -> i64 {
@@ -610,12 +611,11 @@ fn main() -> i64 {
 
 ```lir
 for v in array { }
+for i, v in array { }
 for c in text { }
 ```
 
-Iterates a dynamic array (@array_new) or a string byte by byte. The loop variable is the element value. There is no index/value pair form.
-
-**Avoid:** for i, v in items  (index is not supported)
+Iterates a dynamic array (@array_new), a fixed array, or a string byte by byte. The one-variable form binds the element value; the two-variable form 'for i, v in xs' also binds the zero-based index.
 
 ```lir
 fn main() -> i64 {
@@ -635,9 +635,11 @@ fn main() -> i64 {
 ```lir
 break
 continue
+break label
+continue label
 ```
 
-Only inside loops, never inside a 'defer' block, and there are no labelled variants.
+Only inside loops, never inside a 'defer' block. Loops may carry a label ('name: while ...', 'name: for ...', 'name: loop ...'); 'break name'/'continue name' target that loop from any nesting depth. Unknown labels are rejected.
 
 ```lir
 fn main() -> i64 {
@@ -874,12 +876,10 @@ fn main() -> i64 {
 ### `boolean_operators` — supported
 
 ```lir
-a and b   a or b   a && b   a || b   !a
+a and b   a or b   a && b   a || b   !a   not a
 ```
 
-'and'/'or' are the documented spellings; '&&' and '||' are exact synonyms. 'not' is NOT a keyword.
-
-**Avoid:** not x  (use !x)
+'and'/'or' are the documented spellings; '&&' and '||' are exact synonyms, and 'not' is a synonym for '!'.
 
 ```lir
 fn main() -> i64 {
@@ -1003,12 +1003,12 @@ fn main() -> i64 {
 ### `array_literal` — supported
 
 ```lir
-[1, 2, 3]   [value; count]
+[1, 2, 3]   [value; count]   [[1, 2], [3, 4]]
 ```
 
-Fixed-size array on the stack; index with a[i] (runtime bounds-checked, out of range traps). Use @array_new/@array_push for growable arrays.
+Fixed-size array on the stack; index with a[i] (runtime bounds-checked, out of range traps). Nested fixed arrays [N][M]T are supported to depth two: literal [[1, 2], [3, 4]], index m[i][j], iterate rows with 'for row in m'. Use @array_new/@array_push for growable arrays.
 
-**Avoid:** [[1,2],[3,4]]  (nested array literals do not type-check)
+**Avoid:** [2][2][2]i64  (fixed-array nesting is limited to two levels)
 
 ```lir
 fn main() -> i64 {
@@ -1478,15 +1478,16 @@ fn main() -> i64 {
 }
 ```
 
-### `slice_type` — partial
+### `slice_type` — supported
 
 ```lir
 fn first(items: []i64) -> i64
+a[lo..hi]   a[..hi]   a[lo..]   a[..]
 ```
 
-The '[]T' spelling parses and type-checks, and a dynamic array can be passed to it, but there is no slice-of-slice slicing operator and no '.len' on slices (use @array_len on the array).
+The '[]T' spelling works for parameters ('.len' included), and arrays and strings support the slicing operator a[lo..hi], a[..hi], a[lo..] and a[..] (plus [lo..=hi]). A slice is a fresh copy, not a view; out-of-range or reversed ranges trap at runtime.
 
-**Avoid:** s[a..b]  (no slice ranges)
+**Avoid:** a[3..1]  (reversed ranges trap at runtime)
 
 ```lir
 fn first(items: []i64) -> i64 {
@@ -1571,9 +1572,9 @@ fn main() -> i64 {
 f64   f32
 ```
 
-Arithmetic, comparisons and casting work; float literal values are stored as binary64 and 'f32' annotations accept float literals only through arithmetic contexts (a bare integer literal is not a float). Floats print with printFloat/printlnFloat.
+Arithmetic, comparisons and casting work; float literal values are stored as binary64. A compile-time-constant integer coerces to float where a float is expected (annotations, assignments, returns, arguments, array elements, if/ternary/match branches): 'let f: f64 = 1' is 1.0. Runtime integer variables do not coerce implicitly, and 'f32' values are carried as binary64, so annotation coercion does not round to f32 precision (cast with 'as f32' to round). Floats print with printFloat/printlnFloat.
 
-**Avoid:** let a: f64 = 1   (use 1.0)
+**Avoid:** let f: f64 = i   (runtime integer variables do not coerce; write 'i as f64')
 
 ```lir
 fn main() -> i64 {

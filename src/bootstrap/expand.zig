@@ -51,6 +51,11 @@ const ComptimeEval = struct {
         ret_val: CtValue = .{ .int = 0 },
         breaking: bool = false,
         continuing: bool = false,
+        /// Target loop label for a labelled break/continue ("" = innermost).
+        /// A loop evaluator only consumes the signal when the label is empty
+        /// or names that loop; otherwise it propagates to the enclosing loop.
+        breaking_label: []const u8 = "",
+        continuing_label: []const u8 = "",
 
         fn get(self: *const Env, name: []const u8) ?CtValue {
             var i = self.count;
@@ -91,6 +96,18 @@ const ComptimeEval = struct {
             return false;
         }
         return true;
+    }
+
+    /// Label of a loop node being evaluated ("" when unlabelled).
+    fn loopLabel(self: *const ComptimeEval, idx: u32) []const u8 {
+        if (idx == 0 or idx >= self.ast.count) return "";
+        const n = self.ast.nodes[idx];
+        if ((n.flags & 8) == 0 or n.extra_text_len == 0) return "";
+        return self.ast.nodeTextSrcFrom(n.extra_text_start, n.extra_text_len, n.source_id);
+    }
+
+    fn targetsThisLoop(label: []const u8, mine: []const u8) bool {
+        return label.len == 0 or std.mem.eql(u8, label, mine);
     }
 
     fn findTopConst(self: *const ComptimeEval, name: []const u8) ?u32 {
@@ -392,6 +409,7 @@ const ComptimeEval = struct {
                     if (env.returning or env.breaking or env.continuing) return last_val;
                 },
                 .while_stmt => {
+                    const my_label = self.loopLabel(st);
                     while (!self.failed) {
                         const cv = self.evalExpr(node.child0, env) orelse return null;
                         const cond = switch (cv) {
@@ -402,10 +420,16 @@ const ComptimeEval = struct {
                         _ = self.evalBlock(node.child1, env);
                         if (env.returning) return env.ret_val;
                         if (env.breaking) {
+                            if (!targetsThisLoop(env.breaking_label, my_label)) break;
                             env.breaking = false;
+                            env.breaking_label = "";
                             break;
                         }
-                        if (env.continuing) env.continuing = false;
+                        if (env.continuing) {
+                            if (!targetsThisLoop(env.continuing_label, my_label)) break;
+                            env.continuing = false;
+                            env.continuing_label = "";
+                        }
                     }
                 },
                 .for_stmt => {
@@ -435,6 +459,9 @@ const ComptimeEval = struct {
                 },
             }
             if (env.returning) return env.ret_val;
+            // A labelled break/continue aimed at an outer loop propagates:
+            // stop this block so the enclosing loop evaluator can consume it.
+            if (env.breaking or env.continuing) return last_val;
         }
         return last_val;
     }
@@ -620,7 +647,11 @@ fn evalComptimeAll(ast: *AST, diag: *DiagList) void {
             }
             if (!sd.is_union) {
                 f.offset = offset;
-                const flen: u32 = if (f.type_tag == .fixed_array and (f.extra & 0x80000000) == 0) @max(f.extra, 1) else 1;
+                const flen: u32 = if (f.type_tag == .fixed_array and (f.extra & 0x80000000) == 0) blk: {
+                    var fv: u64 = @max(f.extra, 1);
+                    if (f.elem_type == .fixed_array and f.elem_extra > 0) fv *= f.elem_extra;
+                    break :blk @intCast(@min(fv, std.math.maxInt(u32)));
+                } else 1;
                 offset += if (f.type_tag == .fixed_array) flen * 8 else 8;
             }
         }
@@ -795,7 +826,7 @@ fn substParsedType(ast: *AST, t: ParsedType, args: []const ParsedType, gen_struc
     if (t.tag == .ptr and t.elem_type == .generic_param) {
         if (t.extra < args.len) {
             const inner = args[t.extra];
-            return .{ .tag = .ptr, .extra = inner.extra, .elem_type = inner.tag };
+            return .{ .tag = .ptr, .extra = inner.extra, .elem_type = inner.tag, .elem_extra = inner.elem_extra, .elem_elem = inner.elem_elem };
         }
     }
     if (t.tag == .generic_inst and t.extra > 0 and t.extra < ast.type_desc_count) {
@@ -837,21 +868,27 @@ fn substNodeTypes(ast: *AST, root: u32, args: []const ParsedType, gen_struct_idx
             var p = old_n.child0;
             while (p != 0) : (p = ast.nodes[p].child1) {
                 const pn = &ast.nodes[p];
-                const ppt = substParsedType(ast, .{ .tag = pn.type_tag, .extra = pn.child0, .elem_type = pn.elem_type }, args, gen_struct_idx, conc_struct_idx);
+                const ppt = substParsedType(ast, .{ .tag = pn.type_tag, .extra = pn.child0, .elem_type = pn.elem_type, .elem_extra = pn.elem_extra, .elem_elem = pn.elem_elem }, args, gen_struct_idx, conc_struct_idx);
                 pn.type_tag = ppt.tag;
                 pn.elem_type = ppt.elem_type;
+                pn.elem_extra = ppt.elem_extra;
+                pn.elem_elem = ppt.elem_elem;
                 pn.child0 = ppt.extra;
             }
-            const rpt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.child1, .elem_type = old_n.elem_type }, args, gen_struct_idx, conc_struct_idx);
+            const rpt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.child1, .elem_type = old_n.elem_type, .elem_extra = old_n.elem_extra, .elem_elem = old_n.elem_elem }, args, gen_struct_idx, conc_struct_idx);
             ast.nodes[root].type_tag = rpt.tag;
             ast.nodes[root].elem_type = rpt.elem_type;
+            ast.nodes[root].elem_extra = rpt.elem_extra;
+            ast.nodes[root].elem_elem = rpt.elem_elem;
             ast.nodes[root].child1 = rpt.extra;
             if (old_n.child2 != 0) substNodeTypes(ast, old_n.child2, args, gen_struct_idx, conc_struct_idx);
         },
         .let_stmt => {
-            const lpt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.extra, .elem_type = old_n.elem_type }, args, gen_struct_idx, conc_struct_idx);
+            const lpt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.extra, .elem_type = old_n.elem_type, .elem_extra = old_n.elem_extra, .elem_elem = old_n.elem_elem }, args, gen_struct_idx, conc_struct_idx);
             ast.nodes[root].type_tag = lpt.tag;
             ast.nodes[root].elem_type = lpt.elem_type;
+            ast.nodes[root].elem_extra = lpt.elem_extra;
+            ast.nodes[root].elem_elem = lpt.elem_elem;
             ast.nodes[root].extra = lpt.extra;
             ast.nodes[root].child1 = lpt.extra;
             if (old_n.child0 != 0) substNodeTypes(ast, old_n.child0, args, gen_struct_idx, conc_struct_idx);
@@ -863,12 +900,16 @@ fn substNodeTypes(ast: *AST, root: u32, args: []const ParsedType, gen_struct_idx
                 if (idx < args.len) {
                     ast.nodes[root].type_tag = args[idx].tag;
                     ast.nodes[root].elem_type = args[idx].elem_type;
+                    ast.nodes[root].elem_extra = args[idx].elem_extra;
+                    ast.nodes[root].elem_elem = args[idx].elem_elem;
                     ast.nodes[root].child0 = args[idx].extra;
                 }
             } else {
-                const pt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.extra, .elem_type = old_n.elem_type }, args, gen_struct_idx, conc_struct_idx);
+                const pt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.extra, .elem_type = old_n.elem_type, .elem_extra = old_n.elem_extra, .elem_elem = old_n.elem_elem }, args, gen_struct_idx, conc_struct_idx);
                 ast.nodes[root].type_tag = pt.tag;
                 ast.nodes[root].elem_type = pt.elem_type;
+                ast.nodes[root].elem_extra = pt.elem_extra;
+                ast.nodes[root].elem_elem = pt.elem_elem;
                 ast.nodes[root].extra = pt.extra;
             }
         },
@@ -886,9 +927,11 @@ fn substNodeTypes(ast: *AST, root: u32, args: []const ParsedType, gen_struct_idx
             if (old_n.extra != 0) substNodeTypes(ast, old_n.extra, args, gen_struct_idx, conc_struct_idx);
         },
         else => {
-            const pt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.extra, .elem_type = old_n.elem_type }, args, gen_struct_idx, conc_struct_idx);
+            const pt = substParsedType(ast, .{ .tag = old_n.type_tag, .extra = old_n.extra, .elem_type = old_n.elem_type, .elem_extra = old_n.elem_extra, .elem_elem = old_n.elem_elem }, args, gen_struct_idx, conc_struct_idx);
             ast.nodes[root].type_tag = pt.tag;
             ast.nodes[root].elem_type = pt.elem_type;
+                ast.nodes[root].elem_extra = pt.elem_extra;
+                ast.nodes[root].elem_elem = pt.elem_elem;
             ast.nodes[root].extra = pt.extra;
             if (old_n.child0 != 0) substNodeTypes(ast, old_n.child0, args, gen_struct_idx, conc_struct_idx);
             if (old_n.child1 != 0) substNodeTypes(ast, old_n.child1, args, gen_struct_idx, conc_struct_idx);
@@ -940,13 +983,19 @@ fn instantiateGenericType(ast: *AST, base_name: []const u8, args: []const Parsed
                 f.name_start = fsp.start;
                 f.name_len = fsp.len;
             }
-            const ft = substParsedType(ast, .{ .tag = f.type_tag, .extra = f.extra, .elem_type = f.elem_type }, args, gen_si, new_si);
+            const ft = substParsedType(ast, .{ .tag = f.type_tag, .extra = f.extra, .elem_type = f.elem_type, .elem_extra = f.elem_extra, .elem_elem = f.elem_elem }, args, gen_si, new_si);
             f.type_tag = ft.tag;
             f.extra = ft.extra;
             f.elem_type = ft.elem_type;
+            f.elem_extra = ft.elem_extra;
+            f.elem_elem = ft.elem_elem;
             if (!ast.struct_defs[new_si].is_union) {
                 f.offset = offset;
-                const flen: u32 = if (f.type_tag == .fixed_array) @max(f.extra, 1) else 1;
+                const flen: u32 = if (f.type_tag == .fixed_array) blk: {
+                    var fv: u64 = @max(f.extra, 1);
+                    if (f.elem_type == .fixed_array and f.elem_extra > 0) fv *= f.elem_extra;
+                    break :blk @intCast(@min(fv, std.math.maxInt(u32)));
+                } else 1;
                 offset += if (f.type_tag == .fixed_array) flen * 8 else 8;
             }
         }
@@ -978,14 +1027,18 @@ fn instantiateGenericType(ast: *AST, base_name: []const u8, args: []const Parsed
                     var p = ast.nodes[cloned].child0;
                     while (p != 0) : (p = ast.nodes[p].child1) {
                         const pn = &ast.nodes[p];
-                        const pt = substParsedType(ast, .{ .tag = pn.type_tag, .extra = pn.child0, .elem_type = pn.elem_type }, args, gen_si, new_si);
+                        const pt = substParsedType(ast, .{ .tag = pn.type_tag, .extra = pn.child0, .elem_type = pn.elem_type, .elem_extra = pn.elem_extra, .elem_elem = pn.elem_elem }, args, gen_si, new_si);
                         pn.type_tag = pt.tag;
                         pn.elem_type = pt.elem_type;
+                        pn.elem_extra = pt.elem_extra;
+                        pn.elem_elem = pt.elem_elem;
                         pn.child0 = pt.extra;
                     }
-                    const rt = substParsedType(ast, .{ .tag = ast.nodes[cloned].type_tag, .extra = ast.nodes[cloned].child1, .elem_type = ast.nodes[cloned].elem_type }, args, gen_si, new_si);
+                    const rt = substParsedType(ast, .{ .tag = ast.nodes[cloned].type_tag, .extra = ast.nodes[cloned].child1, .elem_type = ast.nodes[cloned].elem_type, .elem_extra = ast.nodes[cloned].elem_extra, .elem_elem = ast.nodes[cloned].elem_elem }, args, gen_si, new_si);
                     ast.nodes[cloned].type_tag = rt.tag;
                     ast.nodes[cloned].elem_type = rt.elem_type;
+                    ast.nodes[cloned].elem_extra = rt.elem_extra;
+                    ast.nodes[cloned].elem_elem = rt.elem_elem;
                     if (rt.tag == .struct_type or rt.tag == .enum_type or rt.tag == .tuple or rt.tag == .fn_ptr or rt.tag == .generic_inst or rt.tag == .dyn_trait or rt.tag == .map or rt.tag == .slice) {
                         ast.nodes[cloned].child1 = rt.extra;
                     }
@@ -1107,14 +1160,18 @@ fn instantiateGenericFn(ast: *AST, gen_fn_node: u32, args: []const ParsedType) ?
     var p = ast.nodes[cloned].child0;
     while (p != 0) : (p = ast.nodes[p].child1) {
         const pn = &ast.nodes[p];
-        const pt = substParsedType(ast, .{ .tag = pn.type_tag, .extra = pn.child0, .elem_type = pn.elem_type }, args, null, null);
+        const pt = substParsedType(ast, .{ .tag = pn.type_tag, .extra = pn.child0, .elem_type = pn.elem_type, .elem_extra = pn.elem_extra, .elem_elem = pn.elem_elem }, args, null, null);
         pn.type_tag = pt.tag;
         pn.elem_type = pt.elem_type;
+                        pn.elem_extra = pt.elem_extra;
+                        pn.elem_elem = pt.elem_elem;
         pn.child0 = pt.extra;
     }
-    const rt = substParsedType(ast, .{ .tag = ast.nodes[cloned].type_tag, .extra = ast.nodes[cloned].child1, .elem_type = ast.nodes[cloned].elem_type }, args, null, null);
+    const rt = substParsedType(ast, .{ .tag = ast.nodes[cloned].type_tag, .extra = ast.nodes[cloned].child1, .elem_type = ast.nodes[cloned].elem_type, .elem_extra = ast.nodes[cloned].elem_extra, .elem_elem = ast.nodes[cloned].elem_elem }, args, null, null);
     ast.nodes[cloned].type_tag = rt.tag;
     ast.nodes[cloned].elem_type = rt.elem_type;
+                    ast.nodes[cloned].elem_extra = rt.elem_extra;
+                    ast.nodes[cloned].elem_elem = rt.elem_elem;
     if (rt.tag == .struct_type or rt.tag == .enum_type) ast.nodes[cloned].child1 = rt.extra;
     substNodeTypes(ast, ast.nodes[cloned].child2, args, null, null);
     return mangled_sp;

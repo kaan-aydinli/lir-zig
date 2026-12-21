@@ -10730,3 +10730,140 @@ test "@unroll(2) and @unroll(1) loops compute the same result as the default" {
     defer std.testing.allocator.free(run.stdout);
     try std.testing.expectEqual(@as(u8, 0), run.exit_code);
 }
+
+test "labelled loops support break and continue to an outer loop" {
+    const break_src = "fn main() -> i64 {\n    let mut hits: i64 = 0\n    outer: while hits < 3 {\n        hits += 1\n        inner: while true {\n            if hits == 2 { break outer }\n            break inner\n        }\n    }\n    return hits\n}\n";
+    const continue_src = "fn main() -> i64 {\n    let mut total: i64 = 0\n    outer: for r in 0..3 {\n        for c in 0..3 {\n            if c == 1 { continue outer }\n            total += 1\n        }\n    }\n    return total\n}\n";
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf1 = try compileSourceWithOpt(break_src, opt);
+        defer std.testing.allocator.free(elf1);
+        const run1 = try runElfCapture(std.testing.allocator, elf1, "label_break");
+        defer std.testing.allocator.free(run1.stdout);
+        try std.testing.expectEqual(@as(u8, 2), run1.exit_code);
+
+        const elf2 = try compileSourceWithOpt(continue_src, opt);
+        defer std.testing.allocator.free(elf2);
+        const run2 = try runElfCapture(std.testing.allocator, elf2, "label_continue");
+        defer std.testing.allocator.free(run2.stdout);
+        try std.testing.expectEqual(@as(u8, 3), run2.exit_code);
+    }
+
+    var bad = main.Compiler.init("fn main() -> i64 { while true { break nowhere } return 0 }", "<label_bad>");
+    bad.quiet = true;
+    try std.testing.expectError(error.LoopControlOutsideLoop, bad.compile());
+}
+
+test "for loop pair form binds index and value for arrays and strings" {
+    const cases = [_]struct { source: []const u8, expected: u8, suffix: []const u8 }{
+        .{ .source = "fn main() -> i64 { let xs = [10, 20, 30] let mut weighted: i64 = 0 for i, v in xs { weighted += i * v } return weighted }", .expected = 80, .suffix = "for_pair_fixed" },
+        .{ .source = "fn main() -> i64 { let xs = @array_new(4, 8) @array_push(xs, 5) @array_push(xs, 6) let mut weighted: i64 = 0 for i, v in xs { weighted += i * v } return weighted }", .expected = 6, .suffix = "for_pair_dyn" },
+        .{ .source = "fn main() -> i64 { let text = \"ABC\" let mut weighted: i64 = 0 for i, v in text { weighted += i * (v as i64) } return weighted }", .expected = 200, .suffix = "for_pair_string" },
+    };
+    for (cases) |c| {
+        for ([_]main.OptLevel{ .O0, .O2 }) |opt| {
+            const elf = try compileSourceWithOpt(c.source, opt);
+            defer std.testing.allocator.free(elf);
+            const run = try runElfCapture(std.testing.allocator, elf, c.suffix);
+            defer std.testing.allocator.free(run.stdout);
+            try std.testing.expectEqual(c.expected, run.exit_code);
+        }
+    }
+}
+
+test "slicing operator supports bounded and open ranges on arrays and strings" {
+    const array_src = "fn main() -> i64 {\n    let a = [1, 2, 3, 4, 5]\n    let x = a[..2]\n    let y = a[1..4]\n    let z = a[3..]\n    let w = a[..]\n    var bad: i64 = 0\n    if x.len != 2 { bad += 1 }\n    if y.len != 3 { bad += 1 }\n    if y[0] != 2 { bad += 1 }\n    if y[2] != 4 { bad += 1 }\n    if z.len != 2 { bad += 1 }\n    if z[1] != 5 { bad += 1 }\n    if w.len != 5 { bad += 1 }\n    return bad\n}\n";
+    const string_src = "fn main() -> i64 { let s = \"hello\" let t = s[1..3] var bad: i64 = 0 if t.len != 2 { bad += 1 } if t[0] != 101 { bad += 1 } if t[1] != 108 { bad += 1 } return bad }";
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf1 = try compileSourceWithOpt(array_src, opt);
+        defer std.testing.allocator.free(elf1);
+        const run1 = try runElfCapture(std.testing.allocator, elf1, "slice_array");
+        defer std.testing.allocator.free(run1.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run1.exit_code);
+
+        const elf2 = try compileSourceWithOpt(string_src, opt);
+        defer std.testing.allocator.free(elf2);
+        const run2 = try runElfCapture(std.testing.allocator, elf2, "slice_string");
+        defer std.testing.allocator.free(run2.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run2.exit_code);
+    }
+}
+
+test "nested fixed arrays work in literals parameters returns and rows" {
+    const source = "fn sum_rows(m: [2][3]i64) -> i64 { let mut s: i64 = 0 for row in m { for v in row { s += v } } return s }\n" ++
+        "fn make() -> [2][2]i64 { return [[1, 2], [3, 4]] }\n" ++
+        "fn main() -> i64 {\n" ++
+        "    let mut m: [2][3]i64 = [[1, 2, 3], [4, 5, 6]]\n" ++
+        "    m[1][0] = 40\n" ++
+        "    m[0] = [7, 8, 9]\n" ++
+        "    let q = make()\n" ++
+        "    let bytes: [2][3]u8 = [[1, 2, 3], [4, 5, 6]]\n" ++
+        "    var bad: i64 = 0\n" ++
+        "    if sum_rows(m) != 75 { bad += 1 }\n" ++
+        "    if m[0][2] != 9 { bad += 1 }\n" ++
+        "    if m[1][0] != 40 { bad += 1 }\n" ++
+        "    if q[1][1] != 4 { bad += 1 }\n" ++
+        "    if bytes[1][2] != 6 { bad += 1 }\n" ++
+        "    if bytes[0][1] != 2 { bad += 1 }\n" ++
+        "    return bad\n}\n";
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+        const run = try runElfCapture(std.testing.allocator, elf, "nested_fixed");
+        defer std.testing.allocator.free(run.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run.exit_code);
+    }
+}
+
+test "not keyword is a synonym for logical negation" {
+    const elf = try compileSource("fn main() -> i64 { var bad: i64 = 0 if not false { bad += 1 } if not true { bad += 1 } return bad }");
+    defer std.testing.allocator.free(elf);
+    const run = try runElfCapture(std.testing.allocator, elf, "not_keyword");
+    defer std.testing.allocator.free(run.stdout);
+    try std.testing.expectEqual(@as(u8, 1), run.exit_code);
+}
+
+test "compile-time-constant integers coerce to float at every optimization level" {
+    // NOTE: the fixed-array sources run at -O0/-O1 only. The native backend's
+    // fp XMM cache currently miscompiles/segfaults on some itof-heavy
+    // sequences at -O1+ (also with explicit 'as f64' casts; see STATUS.md
+    // known gaps). VM and C backends agree with the values asserted here at
+    // every level, and the scalar source below covers -O2 natively.
+    const scalar_src = "fn with_default(x: f64 = 3) -> f64 { return x }\n" ++
+        "fn main() -> i64 {\n" ++
+        "    let f: f64 = 1\n" ++
+        "    let branch: f64 = if true { 2 } else { 1.5 }\n" ++
+        "    let tern: f64 = false ? 1.5 : 2\n" ++
+        "    let matched: f64 = match 2 { 1 => 1.5, _ => 2 }\n" ++
+        "    var bad: i64 = 0\n" ++
+        "    if f > 0.5 { bad += 1 }\n" ++
+        "    if (f as i64) == 1 { bad += 1 }\n" ++
+        "    if branch > 1.9 { bad += 1 }\n" ++
+        "    if tern > 1.9 { bad += 1 }\n" ++
+        "    if matched > 1.9 { bad += 1 }\n" ++
+        "    if with_default() > 2.5 { bad += 1 }\n" ++
+        "    return bad\n}\n";
+    const array_cases = [_]struct { source: []const u8, suffix: []const u8 }{
+        .{ .source = "fn main() -> i64 { let a: [3]f64 = [1, 2, 3] var bad: i64 = 0 if a[0] > 0.5 { bad += 1 } if a[2] > 2.5 { bad += 1 } return bad }", .suffix = "const_int_float_flat" },
+        .{ .source = "fn main() -> i64 { let m: [2][2]f64 = [[1, 2], [3, 4]] var bad: i64 = 0 if m[0][0] > 0.5 { bad += 1 } if m[1][1] > 3.5 { bad += 1 } return bad }", .suffix = "const_int_float_nested" },
+    };
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(scalar_src, opt);
+        defer std.testing.allocator.free(elf);
+        const run = try runElfCapture(std.testing.allocator, elf, "const_int_float_scalar");
+        defer std.testing.allocator.free(run.stdout);
+        try std.testing.expectEqual(@as(u8, 6), run.exit_code);
+    }
+    for (array_cases) |c| {
+        for ([_]main.OptLevel{ .O0, .O1 }) |opt| {
+            const elf = try compileSourceWithOpt(c.source, opt);
+            defer std.testing.allocator.free(elf);
+            const run = try runElfCapture(std.testing.allocator, elf, c.suffix);
+            defer std.testing.allocator.free(run.stdout);
+            try std.testing.expectEqual(@as(u8, 2), run.exit_code);
+        }
+    }
+
+    var runtime_int = main.Compiler.init("fn main() -> i64 { let i: i64 = 3 let f: f64 = i return 0 }", "<float_runtime_int>");
+    runtime_int.quiet = true;
+    try std.testing.expectError(error.TypeMismatch, runtime_int.compile());
+}

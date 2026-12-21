@@ -8795,8 +8795,18 @@ pub const IRCodegen = struct {
                 // ms/step against a 13 027 ms/step baseline on the pretrain
                 // barometer: a taken branch per element is what costs, not the
                 // compare.
-                _ = self.emitCmpOperands(.ucmp_lt, inst.src1, inst.src2);
-                const j_trap = self.emitJccReloc(0x3, .code_offset, 0, fi); // jae
+                //
+                // `emitCmpOperands` may swap the operands (constant idx on
+                // the left, non-constant len on the right), returning
+                // `.ucmp_gt` for the flipped compare `cmp len, idx`. The
+                // flags then describe the swapped relation, so the trap
+                // condition flips with it: trap when NOT(len > idx), i.e.
+                // `jbe .trap`. Ignoring the returned op here trapped on
+                // every *valid* access of that shape (const index into a
+                // runtime-length container).
+                const eff_op = self.emitCmpOperands(.ucmp_lt, inst.src1, inst.src2);
+                const trap_cc: u8 = if (eff_op == .ucmp_gt) 0x6 else 0x3; // jbe / jae
+                const j_trap = self.emitJccReloc(trap_cc, .code_offset, 0, fi);
                 if (self.deferred_bounds_count < self.deferred_bounds.len) {
                     self.deferred_bounds[self.deferred_bounds_count] = .{ .j_trap = j_trap };
                     self.deferred_bounds_count += 1;

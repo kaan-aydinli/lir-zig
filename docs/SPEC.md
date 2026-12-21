@@ -105,7 +105,8 @@ Not available: `i128`, `u128`, `char`, `f16`, `f128`.
 ```
 (T, U, ...)        tuple, up to 8 fields, accessed as t.0 … t.7
 [T; N]  [v; N]     fixed-size array / repeated element
-[]T                slice spelling (parses and type-checks; no slicing syntax)
+[]T                slice spelling; slicing operator a[lo..hi] / a[..hi] /
+                   a[lo..] / a[..] (fresh copy, bounds-trapped)
 *T  *mut T         pointer to a value; &x / &mut x borrow a local
 fn(A) -> R         function value
 Option<T>  ?T      optional value
@@ -129,7 +130,10 @@ let n = 2.9 as i64         // 2 — truncation toward zero
 * float → integer traps on `NaN` and out-of-range values;
 * integer → float preserves signedness (unsigned values stay non-negative);
 * `f32` casts round to binary32 precision before widening;
-* a bare integer literal is not a float: `let f: f64 = 1` is rejected.
+* a compile-time-constant integer coerces to a float where a float is
+  expected (`let f: f64 = 1` is `1.0`, likewise in assignments, returns,
+  arguments, array elements, and if/ternary/match branches); a runtime
+  integer variable does not coerce implicitly — write `i as f64`.
 
 ---
 
@@ -188,8 +192,11 @@ unreachable
 match value { … }         // expression, see §6
 ```
 
-There are no labelled loops, no `break value`, no `do/while`, no `for(;;)`, and
-no index/value pair form (`for i, v in arr` is rejected).
+Loops may be labelled (`name: while ...`, `name: for ...`, `name: loop ...`,
+`name: until ...`) and `break name` / `continue name` target that loop from
+any nesting depth; unknown labels are rejected. There is no `break value`,
+no `do/while`, and no `for(;;)`. The `for` pair form `for i, v in arr` binds
+the zero-based index and the element value.
 
 ---
 

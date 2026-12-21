@@ -658,7 +658,7 @@ pub const features = [_]Feature{
         .name = "while",
         .category = .statement,
         .status = .supported,
-        .syntax = "while cond { }",
+        .syntax = "while cond { }\nname: while cond { }",
         .notes = "Pre-test loop. Provide loop progress: an infinite body that freezes its condition variables is rejected, and break/continue are not allowed inside 'defer'.",
         .example =
         \\fn main() -> i64 {
@@ -675,7 +675,7 @@ pub const features = [_]Feature{
         .category = .statement,
         .status = .supported,
         .syntax = "loop { ... break }",
-        .notes = "Unconditional loop; exits only through break/return. There are no labels and no 'break value'.",
+        .notes = "Unconditional loop; exits only through break/return. A label may prefix the loop ('name: loop { }') and 'break name'/'continue name' target it from nested loops; there is no 'break value'.",
         .example =
         \\fn main() -> i64 {
         \\    let mut n = 0
@@ -688,7 +688,7 @@ pub const features = [_]Feature{
         \\    return n
         \\}
         ,
-        .avoid = "'outer: loop { break 'outer }  (no labels)",
+        .avoid = "'outer: loop { break inner }  (unknown label 'inner' is rejected)",
     },
     .{
         .name = "until",
@@ -730,8 +730,8 @@ pub const features = [_]Feature{
         .name = "for_in",
         .category = .statement,
         .status = .supported,
-        .syntax = "for v in array { }\nfor c in text { }",
-        .notes = "Iterates a dynamic array (@array_new) or a string byte by byte. The loop variable is the element value. There is no index/value pair form.",
+        .syntax = "for v in array { }\nfor i, v in array { }\nfor c in text { }",
+        .notes = "Iterates a dynamic array (@array_new), a fixed array, or a string byte by byte. The one-variable form binds the element value; the two-variable form 'for i, v in xs' also binds the zero-based index.",
         .example =
         \\fn main() -> i64 {
         \\    let items = @array_new(4, 8)
@@ -744,14 +744,13 @@ pub const features = [_]Feature{
         \\    return sum
         \\}
         ,
-        .avoid = "for i, v in items  (index is not supported)",
     },
     .{
         .name = "break_continue",
         .category = .statement,
         .status = .supported,
-        .syntax = "break\ncontinue",
-        .notes = "Only inside loops, never inside a 'defer' block, and there are no labelled variants.",
+        .syntax = "break\ncontinue\nbreak label\ncontinue label",
+        .notes = "Only inside loops, never inside a 'defer' block. Loops may carry a label ('name: while ...', 'name: for ...', 'name: loop ...'); 'break name'/'continue name' target that loop from any nesting depth. Unknown labels are rejected.",
         .example =
         \\fn main() -> i64 {
         \\    let mut sum = 0
@@ -894,8 +893,8 @@ pub const features = [_]Feature{
         .name = "boolean_operators",
         .category = .expression,
         .status = .supported,
-        .syntax = "a and b   a or b   a && b   a || b   !a",
-        .notes = "'and'/'or' are the documented spellings; '&&' and '||' are exact synonyms. 'not' is NOT a keyword.",
+        .syntax = "a and b   a or b   a && b   a || b   !a   not a",
+        .notes = "'and'/'or' are the documented spellings; '&&' and '||' are exact synonyms, and 'not' is a synonym for '!'.",
         .example =
         \\fn main() -> i64 {
         \\    if true and !false {
@@ -907,7 +906,6 @@ pub const features = [_]Feature{
         \\    return 0
         \\}
         ,
-        .avoid = "not x  (use !x)",
     },
     .{
         .name = "ternary",
@@ -1005,8 +1003,8 @@ pub const features = [_]Feature{
         .name = "array_literal",
         .category = .expression,
         .status = .supported,
-        .syntax = "[1, 2, 3]   [value; count]",
-        .notes = "Fixed-size array on the stack; index with a[i] (runtime bounds-checked, out of range traps). Use @array_new/@array_push for growable arrays.",
+        .syntax = "[1, 2, 3]   [value; count]   [[1, 2], [3, 4]]",
+        .notes = "Fixed-size array on the stack; index with a[i] (runtime bounds-checked, out of range traps). Nested fixed arrays [N][M]T are supported to depth two: literal [[1, 2], [3, 4]], index m[i][j], iterate rows with 'for row in m'. Use @array_new/@array_push for growable arrays.",
         .example =
         \\fn main() -> i64 {
         \\    let a = [10, 20, 30]
@@ -1014,7 +1012,7 @@ pub const features = [_]Feature{
         \\    return a[1] + zeros[0]
         \\}
         ,
-        .avoid = "[[1,2],[3,4]]  (nested array literals do not type-check)",
+        .avoid = "[2][2][2]i64  (fixed-array nesting is limited to two levels)",
     },
     .{
         .name = "float_storage_types",
@@ -1266,9 +1264,9 @@ pub const features = [_]Feature{
     .{
         .name = "slice_type",
         .category = .type_syntax,
-        .status = .partial,
-        .syntax = "fn first(items: []i64) -> i64",
-        .notes = "The '[]T' spelling parses and type-checks, and a dynamic array can be passed to it, but there is no slice-of-slice slicing operator and no '.len' on slices (use @array_len on the array).",
+        .status = .supported,
+        .syntax = "fn first(items: []i64) -> i64\na[lo..hi]   a[..hi]   a[lo..]   a[..]",
+        .notes = "The '[]T' spelling works for parameters ('.len' included), and arrays and strings support the slicing operator a[lo..hi], a[..hi], a[lo..] and a[..] (plus [lo..=hi]). A slice is a fresh copy, not a view; out-of-range or reversed ranges trap at runtime.",
         .example =
         \\fn first(items: []i64) -> i64 {
         \\    return items[0]
@@ -1280,7 +1278,7 @@ pub const features = [_]Feature{
         \\    return first(a)
         \\}
         ,
-        .avoid = "s[a..b]  (no slice ranges)",
+        .avoid = "a[3..1]  (reversed ranges trap at runtime)",
     },
     .{
         .name = "fn_pointer",
@@ -1523,7 +1521,7 @@ pub const features = [_]Feature{
         .category = .type_syntax,
         .status = .partial,
         .syntax = "f64   f32",
-        .notes = "Arithmetic, comparisons and casting work; float literal values are stored as binary64 and 'f32' annotations accept float literals only through arithmetic contexts (a bare integer literal is not a float). Floats print with printFloat/printlnFloat.",
+        .notes = "Arithmetic, comparisons and casting work; float literal values are stored as binary64. A compile-time-constant integer coerces to float where a float is expected (annotations, assignments, returns, arguments, array elements, if/ternary/match branches): 'let f: f64 = 1' is 1.0. Runtime integer variables do not coerce implicitly, and 'f32' values are carried as binary64, so annotation coercion does not round to f32 precision (cast with 'as f32' to round). Floats print with printFloat/printlnFloat.",
         .example =
         \\fn main() -> i64 {
         \\    let a = 1.5
@@ -1532,7 +1530,7 @@ pub const features = [_]Feature{
         \\    return 0
         \\}
         ,
-        .avoid = "let a: f64 = 1   (use 1.0)",
+        .avoid = "let f: f64 = i   (runtime integer variables do not coerce; write 'i as f64')",
     },
     .{
         .name = "void_never",

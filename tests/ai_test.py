@@ -89,10 +89,8 @@ class CatalogueTests(unittest.TestCase):
             "unsafe": "fn main() -> i64 { unsafe { } return 0 }",
             "asm": 'fn main() -> i64 { asm("nop") return 0 }',
             "i128": "fn main() -> i64 { let x: i128 = 5 return 0 }",
-            "not_kw": "fn main() -> i64 { if not false { return 1 } return 0 }",
             "nested_fn": "fn main() -> i64 { fn inner() -> i64 { return 1 } return inner() }",
             "labelled": "fn main() -> i64 { 'outer: for i in 0..3 { break } return 0 }",
-            "index_pair": "fn main() -> i64 { let a = [1,2] for i, v in a { } return 0 }",
             "pure_fn": "pure fn f(x: i64) -> i64 { return x }\nfn main() -> i64 { return 0 }",
             "requires": "fn f(a: i64) -> i64 requires a > 0 { return a }\nfn main() -> i64 { return 0 }",
             "println_num": "fn main() -> i64 { println(42) return 0 }",
@@ -389,7 +387,6 @@ class DocsClaimTests(unittest.TestCase):
 
             # Claims of the form "LIR rejects X".
             rejected = {
-                "range slicing": "fn main() -> i64 { let a = [1,2,3,4] let s = a[1..3] return 0 }",
                 "distinct types": "type C = distinct i64\nfn main() -> i64 { return 0 }",
                 "zero-init struct": "struct P { x: i64, y: i64 }\nfn main() -> i64 { let p: P = P { } return p.x }",
                 "for &x in xs": "fn main() -> i64 { let mut a = [1,2] for &x in a { } return 0 }",
@@ -421,6 +418,7 @@ class DocsClaimTests(unittest.TestCase):
                 "methods and impl blocks": "struct P { x: i64 }\nimpl P { fn get(self) -> i64 { return self.x } }\nfn main() -> i64 { let p = P { x: 3 } return p.get() }",
                 "traits with dyn dispatch": "trait A { fn a(self) -> i64 }\nstruct S { v: i64 }\nimpl A for S { fn a(self) -> i64 { return self.v } }\nfn f(x: dyn A) -> i64 { return x.a() }\nfn main() -> i64 { return f(S { v: 2 }) }",
                 "slices as a type": "fn sum(xs: []i64) -> i64 { return 0 }\nfn main() -> i64 { let a = [1,2,3] let s: []i64 = a let n = sum(s) return n }",
+                "range slicing": "fn main() -> i64 { let a = [1,2,3,4] let s = a[1..3] return s[0] }",
             }
             for claim, source in supported.items():
                 with self.subTest(claim=claim):
@@ -483,7 +481,8 @@ fn main() -> i64 { return not_pure(1) }
 
     def test_zero_copy_views_of_existing_arrays(self):
         """A slice/view is O(1) to create (no data copy) - the part of the
-        'algebraic lens' claim that is real today; range slicing is not."""
+        'algebraic lens' claim that is real today. Range slicing exists too,
+        but it copies."""
         source = """
 fn sum(xs: []i64) -> i64 { return 0 }
 

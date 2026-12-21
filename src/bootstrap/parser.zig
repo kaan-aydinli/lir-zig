@@ -62,6 +62,10 @@ pub const NodeKind = enum {
     // Iteration & advanced expressions
     for_stmt,
     index_expr,
+    // `base[lo..hi]` / `base[lo..]` / `base[..hi]` / `base[..]`:
+    // child0 = base, child1 = lo (0 if omitted), child2 = hi (0 if omitted);
+    // flags bit0 = lo present, bit1 = hi present.
+    slice_expr,
     ternary_expr,
     // Full-language additions
     const_decl,
@@ -236,12 +240,29 @@ pub const ASTNode = struct {
     // bit 3 (8): #[inline]
     // bit 4 (16): comptime_fn / #[cold]
     // bit 5 (32): has_range_pat / pre_unescaped
+    // Per-kind reuse: for_stmt bit2 = index/value pair form, bit3 = has loop
+    // label (while_stmt bit3 = has loop label); break/continue bit0 = has
+    // label (text_start/text_len then hold the label name); slice_expr
+    // bit0 = lo present, bit1 = hi present.
     flags: u8 = 0,
     type_tag: TypeTag = .none,
     elem_type: TypeTag = .none,
     int_val: i64 = 0,
     text_start: u32 = 0,
     text_len: u32 = 0,
+    /// Secondary name span (same source as the node). Used by:
+    ///   - `for_stmt` with flags bit2 set (`for i, v in xs`): the value
+    ///     variable's name (text_start/text_len then hold the index name);
+    ///   - `while_stmt`/`for_stmt` with flags bit3 set: the loop label
+    ///     (`'outer: while ...` / `outer: for ...` — see parseSingleStatement).
+    extra_text_start: u32 = 0,
+    extra_text_len: u32 = 0,
+    /// Nested fixed-array element info mirroring ParsedType.elem_extra /
+    /// .elem_elem, for nodes carrying a type annotation (let, params,
+    /// returns, casts): the inner length / innermost element tag when
+    /// type_tag == .fixed_array and elem_type == .fixed_array.
+    elem_extra: u32 = 0,
+    elem_elem: TypeTag = .none,
 };
 
 pub const StructField = struct {
@@ -251,6 +272,10 @@ pub const StructField = struct {
     type_tag: TypeTag = .i64,
     extra: u32 = 0, // struct_idx+1 or enum_idx+1 or fixed_array_len or type_desc_idx
     elem_type: TypeTag = .none,
+    /// Nested fixed array `[N][M]T` field: inner length / innermost tag
+    /// (see ParsedType.elem_extra).
+    elem_extra: u32 = 0,
+    elem_elem: TypeTag = .none,
 };
 
 pub const StructDef = struct {
@@ -301,6 +326,9 @@ pub const TypeAliasDef = struct {
     target_tag: TypeTag,
     target_extra: u32 = 0,
     target_elem: TypeTag = .none,
+    /// Nested fixed array alias target `[N][M]T` inner length / tag.
+    target_elem_extra: u32 = 0,
+    target_elem_elem: TypeTag = .none,
     has_range: bool = false,
     min_val: i64 = 0,
     max_val: i64 = 0,
@@ -651,6 +679,13 @@ pub const ParsedType = struct {
     alias_idx: u32 = 0, // alias_idx + 1 if from a type alias
     /// `*mut T` (as opposed to `*T` / `*const T`).
     is_mut: bool = false,
+    /// Nested fixed array `[N][M]T` (tag == .fixed_array, elem_type ==
+    /// .fixed_array): elem_extra is the INNER length M and elem_elem is
+    /// the innermost element tag. Only depth-2 nesting with literal inner
+    /// lengths is represented; deeper or computed forms are rejected by
+    /// parseTypeSpec with a diagnostic.
+    elem_extra: u32 = 0,
+    elem_elem: TypeTag = .none,
 };
 
 pub const Parser = struct {
@@ -1247,6 +1282,20 @@ pub const Parser = struct {
         return null;
     }
 
+    /// Byte size of a parsed type in the slot layout: every value occupies
+    /// at least one 8-byte slot; a fixed array occupies len slots (times
+    /// the inner length for `[N][M]T`). Symbolic-length arrays keep the
+    /// historical one-slot fallback here (their real size is resolved in
+    /// sema); nested literal arrays are exact.
+    fn parsedTypeByteSize(pt: ParsedType) u32 {
+        if (pt.tag != .fixed_array) return 8;
+        if ((pt.extra & 0x80000000) != 0) return 8;
+        var slots: u64 = @max(pt.extra, 1);
+        if (pt.elem_type == .fixed_array and pt.elem_extra > 0) slots *= pt.elem_extra;
+        const bytes = slots * 8;
+        return if (bytes > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(bytes);
+    }
+
     fn parseTypeSpec(self: *Parser, allow_void: bool) ParsedType {
         const tok = self.peek();
         if (tok.kind == .star) {
@@ -1348,12 +1397,30 @@ pub const Parser = struct {
                 _ = self.expect(.rbracket);
                 const elem = self.parseTypeSpec(false);
                 if (elem.tag == .none) return .{};
-                return .{ .tag = .fixed_array, .extra = @intCast(@max(len_val, 1)), .elem_type = elem.tag };
+                var res = ParsedType{ .tag = .fixed_array, .extra = @intCast(@max(len_val, 1)), .elem_type = elem.tag };
+                if (elem.tag == .fixed_array) {
+                    // `[N][M]T`: carry the inner length/tag. Deeper nesting
+                    // or a computed inner length cannot be represented in
+                    // this layer (see ParsedType.elem_extra) — fail loudly
+                    // at the spelling instead of silently dropping a level.
+                    if (elem.elem_type == .fixed_array) {
+                        self.reportErr(len_tok, "fixed arrays nested more than two levels are not supported", .{});
+                    } else if ((elem.extra & 0x80000000) != 0) {
+                        self.reportErr(len_tok, "the inner length of a nested fixed array must be a literal", .{});
+                    } else {
+                        res.elem_extra = elem.extra;
+                        res.elem_elem = elem.elem_type;
+                    }
+                }
+                return res;
             } else {
                 const len_expr = self.parseExpr();
                 _ = self.expect(.rbracket);
                 const elem = self.parseTypeSpec(false);
                 if (elem.tag == .none) return .{};
+                if (elem.tag == .fixed_array) {
+                    self.reportErr(tok, "a nested fixed array with a computed outer length is not supported; use literal lengths", .{});
+                }
                 const td = self.ast.addTypeDesc(.{
                     .kind = .fixed_array,
                     .const_expr_node = len_expr,
@@ -1544,7 +1611,7 @@ pub const Parser = struct {
             if (self.ast.findAliasBySlice(self.src, name)) |al| {
                 _ = self.advance();
                 const ai = self.ast.findAliasIdxBySlice(self.src, name) orelse 0;
-                return .{ .tag = al.target_tag, .extra = al.target_extra, .elem_type = al.target_elem, .alias_idx = ai + 1 };
+                return .{ .tag = al.target_tag, .extra = al.target_extra, .elem_type = al.target_elem, .alias_idx = ai + 1, .elem_extra = al.target_elem_extra, .elem_elem = al.target_elem_elem };
             }
         }
         self.reportCoded(.parse_unsupported_type, tok, "unsupported or unknown type '{s}'", .{self.lex.text(tok)});
@@ -1607,6 +1674,8 @@ pub const Parser = struct {
                 .target_tag = target.tag,
                 .target_extra = target.extra,
                 .target_elem = target.elem_type,
+                .target_elem_extra = target.elem_extra,
+                .target_elem_elem = target.elem_elem,
                 .has_range = has_range,
                 .min_val = min_val,
                 .max_val = max_val,
@@ -1778,10 +1847,12 @@ pub const Parser = struct {
                     .type_tag = ftype.tag,
                     .extra = ftype.extra,
                     .elem_type = ftype.elem_type,
+                    .elem_extra = ftype.elem_extra,
+                    .elem_elem = ftype.elem_elem,
                 };
                 sd.field_count += 1;
             }
-            const fsize: u32 = if (ftype.tag == .fixed_array) @max(ftype.extra, 1) * 8 else 8;
+            const fsize: u32 = parsedTypeByteSize(ftype);
             if (fsize > max_size) max_size = fsize;
             if (self.pos == loop_pos) _ = self.advance();
         }
@@ -2105,6 +2176,8 @@ pub const Parser = struct {
             self.ast.nodes[pnode].text_len = ptok.len;
             self.ast.nodes[pnode].type_tag = ptype.tag;
             self.ast.nodes[pnode].elem_type = ptype.elem_type;
+            self.ast.nodes[pnode].elem_extra = ptype.elem_extra;
+            self.ast.nodes[pnode].elem_elem = ptype.elem_elem;
             self.ast.nodes[pnode].child0 = ptype.extra;
             // `*mut T` carries its mutability in the type; fold it into the
             // parameter flags so `self: *mut S` marks a mutable receiver.
@@ -2159,6 +2232,8 @@ pub const Parser = struct {
         self.ast.nodes[node].int_val = @intCast(param_count);
         self.ast.nodes[node].type_tag = ret_type.tag;
         self.ast.nodes[node].elem_type = ret_type.elem_type;
+        self.ast.nodes[node].elem_extra = ret_type.elem_extra;
+        self.ast.nodes[node].elem_elem = ret_type.elem_elem;
         self.ast.nodes[node].extra = owner_struct_plus1;
         self.ast.nodes[node].flags |= self.pending_fn_flags;
         if (owner_struct_plus1 > 0) self.ast.nodes[node].flags |= 2;
@@ -2182,7 +2257,8 @@ pub const Parser = struct {
         }
         if (ret_type.tag == .struct_type or ret_type.tag == .enum_type or
             ret_type.tag == .tuple or ret_type.tag == .fn_ptr or ret_type.tag == .generic_inst or
-            ret_type.tag == .dyn_trait or ret_type.tag == .map or ret_type.tag == .slice)
+            ret_type.tag == .dyn_trait or ret_type.tag == .map or ret_type.tag == .slice or
+            ret_type.tag == .fixed_array)
         {
             self.ast.nodes[node].child1 = ret_type.extra;
         }
@@ -2309,6 +2385,8 @@ pub const Parser = struct {
             self.ast.nodes[stmt].child1 = ann_type.extra;
             self.ast.nodes[stmt].extra = ann_type.extra;
             self.ast.nodes[stmt].elem_type = ann_type.elem_type;
+            self.ast.nodes[stmt].elem_extra = ann_type.elem_extra;
+            self.ast.nodes[stmt].elem_elem = ann_type.elem_elem;
             self.ast.nodes[stmt].flags = is_mut;
             self.ast.nodes[stmt].type_tag = ann_type.tag;
             self.ast.nodes[stmt].int_val = ann_type.alias_idx;
@@ -2321,6 +2399,23 @@ pub const Parser = struct {
             stmt = self.newNode(.defer_stmt, dtok.line);
             self.ast.nodes[stmt].col = dtok.col;
             self.ast.nodes[stmt].child0 = body;
+        } else if (self.match(.identifier) and self.lex.get(self.pos + 1).kind == .colon and
+            (self.lex.get(self.pos + 2).kind == .kw_for or self.lex.get(self.pos + 2).kind == .kw_while or
+                self.lex.get(self.pos + 2).kind == .kw_loop or self.lex.get(self.pos + 2).kind == .kw_until))
+        {
+            // Labelled loop: `outer: for ...`, `outer: while ...`,
+            // `outer: loop { ... }`, `outer: until ...`. The label name is
+            // stored in the loop node's extra_text span (flags bit3) and is
+            // the target of `break outer` / `continue outer` in its body.
+            const label_tok = self.advance();
+            _ = self.advance(); // ':'
+            stmt = self.parseSingleStatement();
+            if (stmt != 0) {
+                const ln = &self.ast.nodes[stmt];
+                ln.extra_text_start = label_tok.start;
+                ln.extra_text_len = label_tok.len;
+                ln.flags |= 8;
+            }
         } else if (self.match(.identifier) and std.mem.eql(u8, self.lex.text(self.peek()), "inline") and self.lex.get(self.pos + 1).kind == .kw_for) {
             // `inline for i in a..b`: compile-time unrolled range loop.
             _ = self.advance(); // inline (parseFor consumes `for`)
@@ -2345,10 +2440,23 @@ pub const Parser = struct {
             const t = self.advance();
             stmt = self.newNode(.break_stmt, t.line);
             self.ast.nodes[stmt].col = t.col;
+            // `break outer`: a same-line identifier names the target loop.
+            if (self.match(.identifier) and self.peek().line == t.line) {
+                const lt = self.advance();
+                self.ast.nodes[stmt].text_start = lt.start;
+                self.ast.nodes[stmt].text_len = lt.len;
+                self.ast.nodes[stmt].flags = 1;
+            }
         } else if (self.match(.kw_continue)) {
             const t = self.advance();
             stmt = self.newNode(.continue_stmt, t.line);
             self.ast.nodes[stmt].col = t.col;
+            if (self.match(.identifier) and self.peek().line == t.line) {
+                const lt = self.advance();
+                self.ast.nodes[stmt].text_start = lt.start;
+                self.ast.nodes[stmt].text_len = lt.len;
+                self.ast.nodes[stmt].flags = 1;
+            }
         } else if (self.match(.kw_if)) {
             stmt = self.parseIf();
         } else if (self.match(.kw_unless)) {
@@ -3144,6 +3252,8 @@ pub const Parser = struct {
                 self.ast.nodes[pn].text_len = pt.len;
                 self.ast.nodes[pn].type_tag = ptype.tag;
                 self.ast.nodes[pn].elem_type = ptype.elem_type;
+                self.ast.nodes[pn].elem_extra = ptype.elem_extra;
+                self.ast.nodes[pn].elem_elem = ptype.elem_elem;
                 self.ast.nodes[pn].child0 = ptype.extra;
                 if (first_param == 0) first_param = pn else self.ast.nodes[last_param].child1 = pn;
                 last_param = pn;
@@ -3177,6 +3287,8 @@ pub const Parser = struct {
         self.ast.nodes[cn].int_val = param_count;
         self.ast.nodes[cn].type_tag = ret_type.tag;
         self.ast.nodes[cn].elem_type = ret_type.elem_type;
+        self.ast.nodes[cn].elem_extra = ret_type.elem_extra;
+        self.ast.nodes[cn].elem_elem = ret_type.elem_elem;
         return cn;
     }
 
@@ -3911,12 +4023,14 @@ pub const Parser = struct {
                     .type_tag = ftype.tag,
                     .extra = ftype.extra,
                     .elem_type = ftype.elem_type,
+                    .elem_extra = ftype.elem_extra,
+                    .elem_elem = ftype.elem_elem,
                 };
                 sd.field_count += 1;
             }
-            // Keep 8-byte aligned slots (fixed arrays occupy N*8 unless symbolic)
-            const fa_len: u32 = if (ftype.tag == .fixed_array and (ftype.extra & 0x80000000) == 0) @max(ftype.extra, 1) else 1;
-            field_offset += if (ftype.tag == .fixed_array) fa_len * 8 else 8;
+            // Keep 8-byte aligned slots (fixed arrays occupy N*8 unless symbolic;
+            // nested [N][M]T occupies N*M slots via parsedTypeByteSize).
+            field_offset += parsedTypeByteSize(ftype);
             if (self.pos == loop_pos) _ = self.advance();
         }
         const align_req = self.pending_struct_align;
@@ -3970,13 +4084,41 @@ pub const Parser = struct {
                 result = cn;
             } else if (self.match(.lbracket)) {
                 const lb = self.advance();
-                const idx_expr = self.parseExpr();
+                // `a[lo..hi]`, `a[lo..]`, `a[..hi]`, `a[..]` are slices, not
+                // indexes: a `..` inside the brackets builds a slice_expr
+                // (child1/child2 may be left 0 for an omitted bound).
+                var lo_expr: u32 = 0;
+                var hi_expr: u32 = 0;
+                var slice_flags: u8 = 0;
+                var is_slice = false;
+                if (!self.match(.dot_dot)) {
+                    lo_expr = self.parseExpr();
+                    slice_flags |= 1;
+                }
+                if (self.match(.dot_dot)) {
+                    _ = self.advance();
+                    is_slice = true;
+                    if (!self.match(.rbracket)) {
+                        hi_expr = self.parseExpr();
+                        slice_flags |= 2;
+                    }
+                }
                 _ = self.expect(.rbracket);
-                const n = self.newNode(.index_expr, lb.line);
-                self.ast.nodes[n].col = lb.col;
-                self.ast.nodes[n].child0 = result;
-                self.ast.nodes[n].child1 = idx_expr;
-                result = n;
+                if (is_slice) {
+                    const sn = self.newNode(.slice_expr, lb.line);
+                    self.ast.nodes[sn].col = lb.col;
+                    self.ast.nodes[sn].child0 = result;
+                    self.ast.nodes[sn].child1 = lo_expr;
+                    self.ast.nodes[sn].child2 = hi_expr;
+                    self.ast.nodes[sn].flags = slice_flags;
+                    result = sn;
+                } else {
+                    const n = self.newNode(.index_expr, lb.line);
+                    self.ast.nodes[n].col = lb.col;
+                    self.ast.nodes[n].child0 = result;
+                    self.ast.nodes[n].child1 = lo_expr;
+                    result = n;
+                }
             } else if (self.match(.colon_colon)) {
                 _ = self.advance();
                 const member = self.expect(.identifier);
@@ -4056,6 +4198,16 @@ pub const Parser = struct {
     fn parseFor(self: *Parser) u32 {
         const for_tok = self.advance();
         const var_tok = self.expect(.identifier);
+        // `for i, v in xs { ... }`: the indexed form. text_start keeps the
+        // first name (the index variable), extra_text_start holds the value
+        // variable, and flags bit2 marks the pair form. Only valid over an
+        // iterable (array/string/slice), never over a range — checked below
+        // once the header is known and again in sema.
+        var pair_var_tok: ?Token = null;
+        if (self.match(.comma)) {
+            _ = self.advance();
+            pair_var_tok = self.expect(.identifier);
+        }
         _ = self.expect(.kw_in);
         const saved = self.in_cond_header;
         self.in_cond_header = true;
@@ -4070,17 +4222,24 @@ pub const Parser = struct {
             is_range = 1;
         }
         self.in_cond_header = saved;
+        if (pair_var_tok != null and is_range == 1) {
+            self.reportErr(pair_var_tok.?, "the 'for i, v in ...' form needs an iterable (array, slice, or string), not a range; use 'for i in lo..hi' for a counted loop", .{});
+        }
         self.skipOnlyNewlines();
         const body = self.parseBlock();
         const n = self.newNode(.for_stmt, var_tok.line);
         self.ast.nodes[n].col = for_tok.col;
         self.ast.nodes[n].text_start = var_tok.start;
         self.ast.nodes[n].text_len = var_tok.len;
+        if (pair_var_tok) |pvt| {
+            self.ast.nodes[n].extra_text_start = pvt.start;
+            self.ast.nodes[n].extra_text_len = pvt.len;
+        }
         self.ast.nodes[n].child0 = first;
         self.ast.nodes[n].child1 = body;
         self.ast.nodes[n].child2 = second;
         self.ast.nodes[n].int_val = is_range;
-        self.ast.nodes[n].flags = inclusive;
+        self.ast.nodes[n].flags = inclusive | (if (pair_var_tok != null) @as(u8, 4) else @as(u8, 0));
         return n;
     }
 };

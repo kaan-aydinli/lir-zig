@@ -27,7 +27,13 @@ pub const SemaType = union(enum) {
     ptr_byte: bool,
     null_t,
     array: TypeTag,
-    fixed_array: struct { elem: TypeTag, len: u32 },
+    /// Fixed array. For nested `[N][M]T` (elem == .fixed_array), elem_extra
+    /// is the inner length M and elem_elem the innermost element tag; both
+    /// default to 0/.none for plain `[N]T` and for types reconstructed
+    /// without nested info (tuple/generic-descriptor paths), where
+    /// elemExtraKnown() is false and IR lowering fails loudly instead of
+    /// guessing a stride.
+    fixed_array: struct { elem: TypeTag, len: u32, elem_extra: u32 = 0, elem_elem: TypeTag = .none },
     struct_t: u32,
     enum_t: u32,
     fn_t: u32,
@@ -85,6 +91,59 @@ pub const SemaType = union(enum) {
             .slice => .{ .array = elem_type },
             else => .unknown,
         };
+    }
+
+    /// fromTypeTag plus the nested-fixed-array fields (see fixed_array).
+    pub fn fromTypeTagEx(tag: TypeTag, extra: u32, elem_type: TypeTag, elem_extra: u32, elem_elem: TypeTag) SemaType {
+        var ty = SemaType.fromTypeTag(tag, extra, elem_type);
+        if (ty == .fixed_array and tag == .fixed_array) {
+            ty.fixed_array.elem_extra = elem_extra;
+            ty.fixed_array.elem_elem = if (elem_type == .fixed_array) elem_elem else .none;
+        }
+        return ty;
+    }
+
+    /// True when this fixed array's element is itself a fixed array whose
+    /// inner length is known (`[N][M]T` with literal M, depth two).
+    pub fn nestedElemKnown(self: SemaType) bool {
+        return self == .fixed_array and self.fixed_array.elem == .fixed_array and
+            self.fixed_array.elem_extra > 0 and self.fixed_array.elem_elem != .fixed_array and
+            self.fixed_array.elem_elem != .none;
+    }
+
+    /// Element type of a fixed array: the inner `[M]T` for nested arrays,
+    /// otherwise the scalar/struct element via fromTypeTag.
+    pub fn fixedElemType(self: SemaType) SemaType {
+        if (self != .fixed_array) return .unknown;
+        const fa = self.fixed_array;
+        if (fa.elem == .fixed_array) {
+            return .{ .fixed_array = .{ .elem = fa.elem_elem, .len = fa.elem_extra } };
+        }
+        return SemaType.fromTypeTag(fa.elem, 0, .none);
+    }
+
+    /// Byte stride between consecutive elements of this fixed array in the
+    /// slot layout (8 per scalar slot, len*8 per nested row). 0 = unknown
+    /// (nested element whose inner length was lost); callers must fail
+    /// loudly rather than index with a guessed stride.
+    pub fn fixedElemBytes(self: SemaType) u64 {
+        if (self != .fixed_array) return 8;
+        const fa = self.fixed_array;
+        if (fa.elem != .fixed_array) {
+            if (fa.elem == .u8 or fa.elem == .i8) return 1;
+            return 8;
+        }
+        if (!self.nestedElemKnown()) return 0;
+        if (fa.elem_elem == .u8 or fa.elem_elem == .i8) return fa.elem_extra;
+        return @as(u64, fa.elem_extra) * 8;
+    }
+
+    /// Total byte size of a fixed-array value; 0 when nested-unknown.
+    pub fn fixedTotalBytes(self: SemaType) u64 {
+        if (self != .fixed_array) return 0;
+        const eb = self.fixedElemBytes();
+        if (eb == 0) return 0;
+        return @as(u64, self.fixed_array.len) * eb;
     }
 
     pub fn isInt(self: SemaType) bool {
@@ -164,7 +223,8 @@ pub const SemaType = union(enum) {
                 else => false,
             },
             .fixed_array => |fa| switch (b) {
-                .fixed_array => |fb| (fa.elem == fb.elem or fa.elem == .none or fb.elem == .none) and fa.len == fb.len,
+                .fixed_array => |fb| (fa.elem == fb.elem or fa.elem == .none or fb.elem == .none) and fa.len == fb.len and
+                    (fa.elem != .fixed_array or (fa.elem_extra == fb.elem_extra and fa.elem_elem == fb.elem_elem)),
                 else => false,
             },
             .void => b == .void,
@@ -592,6 +652,10 @@ pub const Sema = struct {
     var_count: u32 = 0,
     scope_depth: u32 = 0,
     loop_depth: u32 = 0,
+    /// Stack of enclosing loop labels, parallel to loop_depth ("" = the loop
+    /// is unlabelled). `break name` / `continue name` resolve against it.
+    loop_labels: [32][]const u8 = @splat(""),
+    loop_label_count: u32 = 0,
     defer_depth: u32 = 0,
     closure_var_base: u32 = 0,
     cur_closure_id: u16 = 0,
@@ -636,9 +700,81 @@ pub const Sema = struct {
         return self.ast.nodeTextSrcFrom(start, len, source_id);
     }
 
+    /// Name span of a loop node: its label when flags bit3 is set, else "".
+    fn loopLabelOf(self: *const Sema, idx: u32) []const u8 {
+        if (idx == 0 or idx >= self.ast.count) return "";
+        const n = self.ast.nodes[idx];
+        if ((n.flags & 8) == 0 or n.extra_text_len == 0) return "";
+        return self.srcText(n.extra_text_start, n.extra_text_len, n.source_id);
+    }
+
+    fn pushLoopLabel(self: *Sema, name: []const u8) void {
+        if (self.loop_label_count < self.loop_labels.len) {
+            self.loop_labels[self.loop_label_count] = name;
+            self.loop_label_count += 1;
+        }
+    }
+
+    fn popLoopLabel(self: *Sema) void {
+        if (self.loop_label_count > 0) self.loop_label_count -= 1;
+    }
+
+    /// Innermost enclosing loop index (0-based from the bottom of the stack)
+    /// carrying `name`, or null when no enclosing loop has that label.
+    fn findLoopLabel(self: *const Sema, name: []const u8) ?u32 {
+        var k = self.loop_label_count;
+        while (k > 0) {
+            k -= 1;
+            if (std.mem.eql(u8, self.loop_labels[k], name)) return k;
+        }
+        return null;
+    }
+
     /// Human- and machine-readable spelling of a semantic type. Used so that a
     /// type error names *both* sides ("expected i64, found string"), which is
     /// what a developer or an automated fixer needs to act on.
+    /// When an array literal is checked against an expected nested
+    /// fixed-array type whose scalar width differs from the literal's
+    /// inferred width (e.g. `[2][3]u8 = [[1, 2, 3], ...]` infers i64
+    /// rows), adopt the expected type for the literal node so IR
+    /// lowering uses one consistent element layout (byte vs slot).
+    fn adoptExpectedFixedType(self: *Sema, expected: SemaType, expr_idx: u32) void {
+        if (expected != .fixed_array) return;
+        if (expr_idx == 0 or expr_idx >= self.ast.count) return;
+        if (self.ast.nodes[expr_idx].kind != .array_lit) return;
+        const fa = expected.fixed_array;
+        const is_nested = fa.elem == .fixed_array;
+        if (is_nested) self.info.node_types[expr_idx] = expected;
+        // A float-element expected type coerces compile-time-constant
+        // integer leaves (`let a: [3]f64 = [1, 2, 3]`, `[[1, 2], [3, 4]]`
+        // against `[2][2]f64`): flag them so IR generation emits the
+        // int-to-float conversion instead of storing raw integer bits.
+        const elem_is_float = if (is_nested)
+            (fa.elem_elem == .f32 or fa.elem_elem == .f64)
+        else
+            (fa.elem == .f32 or fa.elem == .f64);
+        if (elem_is_float) self.flagFloatArrayLitLeaves(expr_idx);
+    }
+
+    fn flagFloatArrayLitLeaves(self: *Sema, idx: u32) void {
+        if (idx == 0 or idx >= self.ast.count) return;
+        const n = self.ast.nodes[idx];
+        if (n.kind != .array_lit) {
+            if (self.info.node_types[idx].isInt() and self.evalConstExpr(idx) != null) {
+                self.info.is_float_op[idx] = true;
+            }
+            return;
+        }
+        if ((n.flags & 1) != 0) {
+            self.flagFloatArrayLitLeaves(n.child0);
+            return;
+        }
+        var e = n.child0;
+        while (e != 0) : (e = self.ast.nodes[e].child1) {
+            self.flagFloatArrayLitLeaves(self.ast.nodes[e].child0);
+        }
+    }
+
     fn typeName(self: *const Sema, ty: SemaType) []const u8 {
         return switch (ty) {
             .int => |i| if (i.unsigned) switch (i.bits) {
@@ -1179,7 +1315,7 @@ pub const Sema = struct {
         if (actual == .never or actual == .unknown or expected == .unknown) return true;
         if (expected == .fixed_array and actual == .array and expr_idx != 0 and self.ast.nodes[expr_idx].kind == .array_lit) {
             const fa = expected.fixed_array;
-            const expected_elem = SemaType.fromTypeTag(fa.elem, 0, .none);
+            const expected_elem = expected.fixedElemType();
             var elem = self.ast.nodes[expr_idx].child0;
             var count: u32 = 0;
             while (elem != 0) : (elem = self.ast.nodes[elem].child1) {
@@ -1189,6 +1325,11 @@ pub const Sema = struct {
             }
             return count <= fa.len;
         }
+        // Integer literals (and other compile-time integer constants) may
+        // initialize a float: `let f: f64 = 1`. Runtime int values still
+        // require an explicit `as` cast. Accepting sites flag the node via
+        // markIntAsFloat so IR lowering converts it.
+        if (expected == .float and actual.isInt() and expr_idx != 0 and expr_idx < self.ast.count and self.evalConstExpr(expr_idx) != null) return true;
         if (!expected.compatibleWith(actual)) return false;
         if (expected == .dyn_trait and (actual == .struct_t or actual == .ptr_struct)) {
             const si = if (actual == .struct_t) actual.struct_t else actual.ptr_struct;
@@ -1784,7 +1925,7 @@ pub const Sema = struct {
                 .line = n.line,
                 .param_count = 0,
                 .param_types = @splat(SemaType.i64_t),
-                .ret_type = if (n.type_tag == .none) .unknown else SemaType.fromTypeTag(n.type_tag, n.child1, n.elem_type),
+                .ret_type = if (n.type_tag == .none) .unknown else SemaType.fromTypeTagEx(n.type_tag, n.child1, n.elem_type, n.elem_extra, n.elem_elem),
                 .has_explicit_ret = (n.type_tag != .none),
             };
             var p = n.child0;
@@ -1795,7 +1936,7 @@ pub const Sema = struct {
                     break;
                 }
                 const pn = self.ast.nodes[p];
-                const pty = if (pn.type_tag == .none) SemaType.i64_t else SemaType.fromTypeTag(pn.type_tag, pn.child0, pn.elem_type);
+                const pty = if (pn.type_tag == .none) SemaType.i64_t else SemaType.fromTypeTagEx(pn.type_tag, pn.child0, pn.elem_type, pn.elem_extra, pn.elem_elem);
                 sig.param_nodes[sig.param_count] = p;
                 if (pn.child2 != 0) {
                     seen_default = true;
@@ -1810,6 +1951,7 @@ pub const Sema = struct {
                     } else {
                         const actual = self.analyzeExpr(expr);
                         if (!self.isExprCompatible(pty, actual, expr)) self.failAt(error.TypeMismatch, dn.source_id, dn.line, dn.col, 1, "default argument type mismatches parameter", .{});
+                        self.markIntAsFloat(pty, expr);
                         if (dn.kind != .string_literal) {
                             self.info.is_const_val[expr] = true;
                             self.info.const_vals[expr] = if (float_value) |v| @bitCast(v) else int_value.?;
@@ -2346,6 +2488,7 @@ pub const Sema = struct {
         self.var_count = 0;
         self.scope_depth = 0;
         self.loop_depth = 0;
+        self.loop_label_count = 0;
         self.defer_depth = 0;
         self.closure_var_base = 0;
         self.cur_closure_id = 0;
@@ -2403,6 +2546,15 @@ pub const Sema = struct {
             self.failAt(error.TypeMismatch, fn_node.source_id, fn_node.line, fn_node.col, @max(fn_node.text_len, 1), "deadlock risk: function '{s}' may return while holding a mutex; call @mutex_unlock on every path", .{sig.name});
         }
         self.popScope();
+    }
+
+    fn blockTailValueIdx(self: *Sema, block_idx: u32) u32 {
+        if (block_idx == 0 or block_idx >= self.ast.count) return 0;
+        if (self.ast.nodes[block_idx].kind != .block) return 0;
+        var stmt = self.ast.nodes[block_idx].child0;
+        var last: u32 = 0;
+        while (stmt != 0) : (stmt = self.ast.stmt_chains[stmt]) last = stmt;
+        return last;
     }
 
     fn analyzeBlockValue(self: *Sema, block_idx: u32) SemaType {
@@ -2514,6 +2666,7 @@ pub const Sema = struct {
             .addr_of,
             .deref,
             .index_expr,
+            .slice_expr,
             .ternary_expr,
             .match_expr,
             .array_lit,
@@ -2530,6 +2683,16 @@ pub const Sema = struct {
             => true,
             else => false,
         };
+    }
+
+    /// Flag a compile-time integer expression adopted for a float slot so
+    /// IR lowering materializes it as a float (see IRGen.genExpr wrapper).
+    /// Only called at sites where isExprCompatible accepted the adoption,
+    /// i.e. the expression is a compile-time constant.
+    fn markIntAsFloat(self: *Sema, expected: SemaType, expr_idx: u32) void {
+        if (expected != .float) return;
+        if (expr_idx == 0 or expr_idx >= self.ast.count) return;
+        if (self.info.node_types[expr_idx].isInt()) self.info.is_float_op[expr_idx] = true;
     }
 
     fn tagTraitImplIfDyn(self: *Sema, expected: SemaType, actual: SemaType, expr_idx: u32) void {
@@ -2590,12 +2753,16 @@ pub const Sema = struct {
                     if (is_splat) {
                         // @splat(v) takes length and element type from the
                         // annotation; validate v against the element type.
-                        ty = SemaType.fromTypeTag(n.type_tag, n.extra, n.elem_type);
+                        ty = SemaType.fromTypeTagEx(n.type_tag, n.extra, n.elem_type, n.elem_extra, n.elem_elem);
                         self.info.node_types[n.child0] = ty;
                         if (init0.child2 != 0) {
                             const vnode = self.ast.nodes[init0.child2].child0;
                             const vty = self.analyzeExpr(vnode);
-                            const elem_ty = SemaType.fromTypeTag(n.elem_type, 0, .none);
+                            const elem_ty = blk: {
+                            const aty = SemaType.fromTypeTagEx(n.type_tag, n.extra, n.elem_type, n.elem_extra, n.elem_elem);
+                            if (aty == .fixed_array and aty.fixed_array.elem == .fixed_array) break :blk aty.fixedElemType();
+                            break :blk SemaType.fromTypeTag(n.elem_type, 0, .none);
+                        };
                             if (!self.isExprCompatible(elem_ty, vty, vnode)) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, @max(n.text_len, 1), "@splat value type does not match the vector element type", .{});
                             }
@@ -2605,7 +2772,7 @@ pub const Sema = struct {
                     }
                 }
                 if (n.type_tag != .none) {
-                    const ann = SemaType.fromTypeTag(n.type_tag, n.extra, n.elem_type);
+                    const ann = SemaType.fromTypeTagEx(n.type_tag, n.extra, n.elem_type, n.elem_extra, n.elem_elem);
                     if (n.child0 != 0 and !self.isExprCompatible(ann, ty, n.child0)) {
                         const want = self.typeName(ann);
                         const found = self.typeName(ty);
@@ -2616,6 +2783,8 @@ pub const Sema = struct {
                         if (self.first_error == null) self.first_error = error.TypeMismatch;
                     }
                     self.tagTraitImplIfDyn(ann, ty, n.child0);
+                    self.markIntAsFloat(ann, n.child0);
+                    self.adoptExpectedFixedType(ann, n.child0);
                     ty = ann;
                 } else if (ty == .null_t) {
                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, @max(n.text_len, 1), "cannot infer pointer type for 'null' initializer on '{s}'; add type annotation", .{var_name});
@@ -2838,10 +3007,12 @@ pub const Sema = struct {
                             if (!ve.ty.isScalar() or !rhs_ty.isScalar()) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "compound assignment requires scalar operands", .{});
                             }
+                            self.markIntAsFloat(ve.ty, n.child0);
                         } else if (!self.isExprCompatible(ve.ty, rhs_ty, n.child0)) {
                             self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "incompatible assignment to variable '{s}'", .{vname});
                         } else {
                             self.tagTraitImplIfDyn(ve.ty, rhs_ty, n.child0);
+                            self.markIntAsFloat(ve.ty, n.child0);
                             if (ve.res_state == .heap_alive and ve.alloc_loop_depth > 0 and !ve.has_deferred_free and !self.exprUsesVar(n.child0, vname)) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "overwriting unfreed heap allocation '{s}' inside loop leaks memory", .{vname});
                             } else if (ve.res_state == .fd_alive and ve.alloc_loop_depth > 0 and !self.exprUsesVar(n.child0, vname)) {
@@ -3022,10 +3193,12 @@ pub const Sema = struct {
                             if (!lhs_ty.isScalar() or !rhs_ty.isScalar()) {
                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "compound assignment requires scalar operands", .{});
                             }
+                            self.markIntAsFloat(lhs_ty, n.child1);
                         } else if (!self.isExprCompatible(lhs_ty, rhs_ty, n.child1)) {
                             self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "incompatible assignment to target", .{});
                         } else {
                             self.tagTraitImplIfDyn(lhs_ty, rhs_ty, n.child1);
+                            self.markIntAsFloat(lhs_ty, n.child1);
                         }
                     }
                 }
@@ -3047,6 +3220,8 @@ pub const Sema = struct {
                             self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 6, "return type mismatches function signature", .{});
                         } else {
                             self.tagTraitImplIfDyn(self.cur_ret_type, rty, n.child0);
+                            self.markIntAsFloat(self.cur_ret_type, n.child0);
+                            self.adoptExpectedFixedType(self.cur_ret_type, n.child0);
                         }
                     }
                     if (self.checkExprLocalRefOrigin(n.child0) != 0) {
@@ -3132,9 +3307,11 @@ pub const Sema = struct {
                 var pre_states: [512]ResState = undefined;
                 for (0..pre_vc) |vi| pre_states[vi] = self.vars[vi].res_state;
                 self.loop_depth += 1;
+                self.pushLoopLabel(self.loopLabelOf(stmt_idx));
                 const lock_pre = self.held_mutex;
                 const lock_defer_pre = self.held_by_defer;
                 if (n.child1 != 0) self.analyzeStmt(n.child1);
+                self.popLoopLabel();
                 self.loop_depth -= 1;
                 if (self.held_mutex != lock_pre) {
                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 5, "deadlock risk: mutex lock state must not change inside a loop; iterations would double-lock or unlock twice", .{});
@@ -3171,15 +3348,31 @@ pub const Sema = struct {
                 var pre_states: [512]ResState = undefined;
                 for (0..pre_vc) |vi| pre_states[vi] = self.vars[vi].res_state;
                 self.loop_depth += 1;
+                self.pushLoopLabel(self.loopLabelOf(stmt_idx));
                 self.pushScope();
+                const is_pair_form = (n.flags & 4) != 0;
+                // Pair form (`for i, v in xs`): text holds the index name and
+                // extra_text the value name; the single form keeps the value
+                // in text. A range with the pair form is rejected (the parser
+                // reports it too; this keeps hand-built ASTs honest).
                 const loop_var = self.text(stmt_idx);
                 const elem_ty: SemaType = switch (iter_ty) {
                     .string => .{ .int = .{ .bits = 8, .unsigned = true } },
-                    .fixed_array => |fa| SemaType.fromTypeTag(fa.elem, 0, .none),
+                    .fixed_array => iter_ty.fixedElemType(),
                     .array => |ea| if (ea != .none) SemaType.fromTypeTag(ea, 0, .none) else SemaType.i64_t,
                     else => SemaType.i64_t,
                 };
-                self.addVar(loop_var, elem_ty, false, n.source_id, n.line, n.col);
+                if (is_pair_form) {
+                    if (n.int_val == 1) {
+                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 3, "the 'for i, v in ...' form needs an iterable (array, slice, or string), not a range", .{});
+                        self.diag.helpAt(self.diag.count - 1, "use 'for i in lo..hi' for a counted loop, or iterate an array: 'for i, v in xs'");
+                    }
+                    const value_var = self.srcText(n.extra_text_start, n.extra_text_len, n.source_id);
+                    self.addVar(loop_var, SemaType.i64_t, false, n.source_id, n.line, n.col);
+                    self.addVar(value_var, elem_ty, false, n.source_id, n.line, n.col);
+                } else {
+                    self.addVar(loop_var, elem_ty, false, n.source_id, n.line, n.col);
+                }
                 if (n.child1 != 0) {
                     if (self.ast.nodes[n.child1].kind == .block) {
                         self.analyzeBlock(n.child1, false, false);
@@ -3188,6 +3381,7 @@ pub const Sema = struct {
                     }
                 }
                 self.popScope();
+                self.popLoopLabel();
                 self.loop_depth -= 1;
                 if (n.child1 != 0 and !self.stmtDefinitelyExitsBlock(n.child1)) {
                     for (0..pre_vc) |vi| {
@@ -3208,6 +3402,12 @@ pub const Sema = struct {
             .break_stmt => {
                 if (self.loop_depth == 0 or self.defer_depth > 0) {
                     self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, 5, "'break' used outside of a loop", .{});
+                } else if ((n.flags & 1) != 0) {
+                    const lname = self.text(stmt_idx);
+                    if (self.findLoopLabel(lname) == null) {
+                        self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, @max(n.text_len, 1), "no enclosing loop is labelled '{s}'", .{lname});
+                        self.diag.helpAt(self.diag.count - 1, "label the loop you mean: 'outer: while ... { break outer }'");
+                    }
                 }
                 if (self.held_mutex != 0 and !self.held_by_defer) {
                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 5, "deadlock risk: 'break' while holding a mutex leaks the lock", .{});
@@ -3216,6 +3416,12 @@ pub const Sema = struct {
             .continue_stmt => {
                 if (self.loop_depth == 0 or self.defer_depth > 0) {
                     self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, 8, "'continue' used outside of a loop", .{});
+                } else if ((n.flags & 1) != 0) {
+                    const lname = self.text(stmt_idx);
+                    if (self.findLoopLabel(lname) == null) {
+                        self.failAt(error.LoopControlOutsideLoop, n.source_id, n.line, n.col, @max(n.text_len, 1), "no enclosing loop is labelled '{s}'", .{lname});
+                        self.diag.helpAt(self.diag.count - 1, "label the loop you mean: 'outer: while ... { continue outer }'");
+                    }
                 }
                 if (self.held_mutex != 0 and !self.held_by_defer) {
                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 8, "deadlock risk: 'continue' while holding a mutex leaks the lock", .{});
@@ -3267,6 +3473,8 @@ pub const Sema = struct {
                     self.failAt(error.TypeMismatch, source_id, line, col, span_len, "argument {d} type mismatches parameter of '{s}'", .{ k + 1, mname });
                 } else {
                     self.tagTraitImplIfDyn(sig.param_types[k + start_k], arg_types[k], an);
+                    self.markIntAsFloat(sig.param_types[k + start_k], an);
+                    self.adoptExpectedFixedType(sig.param_types[k + start_k], an);
                 }
             }
         }
@@ -3277,6 +3485,38 @@ pub const Sema = struct {
             self.info.is_method_auto_ref[call_node_idx] = true;
         }
         return if (sig.ret_type == .unknown) SemaType.i64_t else sig.ret_type;
+    }
+
+    fn armTailIdx(self: *Sema, body_idx: u32) u32 {
+        if (body_idx == 0 or body_idx >= self.ast.count) return 0;
+        const bn = self.ast.nodes[body_idx];
+        if (bn.kind == .block) return self.blockTailValueIdx(body_idx);
+        if (bn.kind == .expr_stmt and bn.child0 != 0) return bn.child0;
+        return body_idx;
+    }
+
+    // Float/integer match-arm unification: a compile-time-constant integer
+    // arm coerces to a float result type (and vice versa all previous
+    // integer arms must be constant to upgrade the result to float).
+    // Flags the affected tail expressions for codegen conversion.
+    // Returns the unified type, or null when the mix is not coercible.
+    fn unifyArmFloatMix(self: *Sema, result_ty: SemaType, arm_ty: SemaType, tail: u32, prev_tails: []const u32, prev_overflowed: bool) ?SemaType {
+        if (result_ty == .float and arm_ty.isInt()) {
+            if (tail == 0 or self.evalConstExpr(tail) == null) return null;
+            if (self.info.node_types[tail].isInt()) self.info.is_float_op[tail] = true;
+            return result_ty;
+        }
+        if (arm_ty == .float and result_ty.isInt()) {
+            if (prev_overflowed or prev_tails.len == 0) return null;
+            for (prev_tails) |t2| {
+                if (t2 == 0 or self.evalConstExpr(t2) == null) return null;
+            }
+            for (prev_tails) |t2| {
+                if (self.info.node_types[t2].isInt()) self.info.is_float_op[t2] = true;
+            }
+            return arm_ty;
+        }
+        return result_ty;
     }
 
     fn analyzeArmBody(self: *Sema, body_idx: u32) SemaType {
@@ -3623,7 +3863,7 @@ pub const Sema = struct {
             },
             .cast_expr => blk: {
                 const src_ty = self.analyzeExpr(n.child0);
-                const dst_ty = SemaType.fromTypeTag(n.type_tag, n.extra, n.elem_type);
+                const dst_ty = SemaType.fromTypeTagEx(n.type_tag, n.extra, n.elem_type, n.elem_extra, n.elem_elem);
                 if (n.int_val > 0) {
                     const ai = @as(u32, @intCast(n.int_val)) - 1;
                     if (ai < self.ast.alias_count) {
@@ -3725,12 +3965,18 @@ pub const Sema = struct {
                 }
                 if (lhs == .float or rhs == .float) {
                     self.info.is_float_op[idx] = true;
-                    if ((lhs != .float and lhs != .unknown and lhs != .never) or
-                        (rhs != .float and rhs != .unknown and rhs != .never))
-                    {
+                    // A compile-time integer constant may mix with floats
+                    // (`f + 1`); runtime int values still require a cast.
+                    const lhs_ok = lhs == .float or lhs == .unknown or lhs == .never or self.evalConstExpr(n.child0) != null;
+                    const rhs_ok = rhs == .float or rhs == .unknown or rhs == .never or self.evalConstExpr(n.child1) != null;
+                    if (!lhs_ok or !rhs_ok) {
                         self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "cannot mix float and non-float operands; use explicit 'as' cast", .{});
-                    } else if (op == .amp or op == .pipe or op == .caret or op == .lshift or op == .rshift) {
-                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "bitwise operator is not valid on float operands", .{});
+                    } else {
+                        if (lhs != .float and lhs != .unknown and lhs != .never) self.info.is_float_op[n.child0] = true;
+                        if (rhs != .float and rhs != .unknown and rhs != .never) self.info.is_float_op[n.child1] = true;
+                        if (op == .amp or op == .pipe or op == .caret or op == .lshift or op == .rshift) {
+                            self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "bitwise operator is not valid on float operands", .{});
+                        }
                     }
                     break :blk switch (op) {
                         .eq, .ne, .lt, .gt, .le, .ge => SemaType.bool,
@@ -3828,12 +4074,18 @@ pub const Sema = struct {
                 if (!self.isExprCompatible(t, f, n.child2) and !self.isExprCompatible(f, t, n.child1)) {
                     self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "ternary branches have incompatible types", .{});
                 }
+                self.markIntAsFloat(t, n.child2);
+                self.markIntAsFloat(f, n.child1);
                 if (t == .never or t == .null_t) break :blk if (f != .unknown) f else t;
+                if (f == .float and t.isInt()) break :blk f;
                 break :blk if (t != .unknown) t else f;
             },
             .match_expr => blk: {
                 const scrut_ty = self.analyzeExpr(n.child0);
                 var result_ty: SemaType = .unknown;
+                var arm_tails: [32]u32 = @splat(0);
+                var arm_tail_count: usize = 0;
+                var arm_tails_overflowed = false;
                 var has_catch_all = (n.child2 != 0);
                 var covered: [64]bool = @splat(false);
                 var seen_false = false;
@@ -3903,9 +4155,26 @@ pub const Sema = struct {
                         }
                     }
                     if (!arm_exits and arm_ty != .never) {
-                        if (result_ty == .unknown) result_ty = arm_ty else if (!self.isExprCompatible(result_ty, arm_ty, arm_body)) {
+                        const tail = self.armTailIdx(arm_body);
+                        const float_mix = (result_ty == .float and arm_ty.isInt()) or (arm_ty == .float and result_ty.isInt());
+                        if (result_ty == .unknown) {
+                            result_ty = arm_ty;
+                        } else if (float_mix) {
+                            if (self.unifyArmFloatMix(result_ty, arm_ty, tail, arm_tails[0..arm_tail_count], arm_tails_overflowed)) |new_ty| {
+                                result_ty = new_ty;
+                            } else {
+                                self.failAt(error.TypeMismatch, n.source_id, self.ast.nodes[arm].line, self.ast.nodes[arm].col, 1, "match arms have incompatible result types", .{});
+                                self.diag.helpAt(self.diag.count - 1, "every arm must yield the same type; wrap differing arms with 'as' or return a tuple");
+                            }
+                        } else if (!self.isExprCompatible(result_ty, arm_ty, arm_body)) {
                             self.failAt(error.TypeMismatch, n.source_id, self.ast.nodes[arm].line, self.ast.nodes[arm].col, 1, "match arms have incompatible result types", .{});
                             self.diag.helpAt(self.diag.count - 1, "every arm must yield the same type; wrap differing arms with 'as' or return a tuple");
+                        }
+                        if (result_ty.isInt()) {
+                            if (arm_tail_count < arm_tails.len) {
+                                arm_tails[arm_tail_count] = tail;
+                                arm_tail_count += 1;
+                            } else arm_tails_overflowed = true;
                         }
                     }
                 }
@@ -3931,7 +4200,18 @@ pub const Sema = struct {
                         }
                     }
                     if (!def_exits and def_ty != .never) {
-                        if (result_ty == .unknown) result_ty = def_ty else if (!self.isExprCompatible(result_ty, def_ty, n.child2)) {
+                        const def_tail = self.armTailIdx(n.child2);
+                        const def_float_mix = (result_ty == .float and def_ty.isInt()) or (def_ty == .float and result_ty.isInt());
+                        if (result_ty == .unknown) {
+                            result_ty = def_ty;
+                        } else if (def_float_mix) {
+                            if (self.unifyArmFloatMix(result_ty, def_ty, def_tail, arm_tails[0..arm_tail_count], arm_tails_overflowed)) |new_ty| {
+                                result_ty = new_ty;
+                            } else {
+                                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 5, "match arms have incompatible result types", .{});
+                                self.diag.helpAt(self.diag.count - 1, "every arm must yield the same type; wrap differing arms with 'as' or return a tuple");
+                            }
+                        } else if (!self.isExprCompatible(result_ty, def_ty, n.child2)) {
                             self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 5, "match arms have incompatible result types", .{});
                             self.diag.helpAt(self.diag.count - 1, "every arm must yield the same type; wrap differing arms with 'as' or return a tuple");
                         }
@@ -3995,23 +4275,129 @@ pub const Sema = struct {
                         self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "repeat array count {d} must be between 1 and 4096", .{count});
                     }
                     self.info.const_vals[idx] = count;
+                    const clen: u32 = if (count > 0) @intCast(count) else 1;
+                    if (elem_ty == .fixed_array and elem_ty.fixed_array.elem != .fixed_array) {
+                        break :blk .{ .fixed_array = .{ .elem = .fixed_array, .len = clen, .elem_extra = elem_ty.fixed_array.len, .elem_elem = elem_ty.fixed_array.elem } };
+                    }
+                    const en_rep = self.ast.nodes[n.child0];
+                    if (en_rep.kind == .array_lit and (en_rep.flags & 1) == 0 and en_rep.child0 != 0) {
+                        var cnt: u32 = 0;
+                        var c = en_rep.child0;
+                        var ctag: TypeTag = .none;
+                        var cok = true;
+                        var chas_f = false;
+                        var call_ok = true;
+                        while (c != 0) : (c = self.ast.nodes[c].child1) {
+                            const ce = self.ast.nodes[c].child0;
+                            const cty = self.info.node_types[ce];
+                            const ct = SemaType.toTypeTag(cty);
+                            if (ct == .fixed_array) cok = false;
+                            if (cty == .float) chas_f = true;
+                            if (cty != .float and !(cty.isInt() and self.evalConstExpr(ce) != null)) call_ok = false;
+                            if (cnt == 0) ctag = ct else if (ctag != ct) cok = false;
+                            cnt += 1;
+                        }
+                        if (call_ok and chas_f and cnt > 0) {
+                            var c2 = en_rep.child0;
+                            while (c2 != 0) : (c2 = self.ast.nodes[c2].child1) {
+                                const ce2 = self.ast.nodes[c2].child0;
+                                if (self.info.node_types[ce2].isInt()) self.info.is_float_op[ce2] = true;
+                            }
+                            break :blk .{ .fixed_array = .{ .elem = .fixed_array, .len = clen, .elem_extra = cnt, .elem_elem = .f64 } };
+                        }
+                        if (cok and cnt > 0) {
+                            break :blk .{ .fixed_array = .{ .elem = .fixed_array, .len = clen, .elem_extra = cnt, .elem_elem = ctag } };
+                        }
+                    }
                     const etag = SemaType.toTypeTag(elem_ty);
-                    break :blk .{ .fixed_array = .{ .elem = etag, .len = if (count > 0) @intCast(count) else 1 } };
+                    break :blk .{ .fixed_array = .{ .elem = etag, .len = clen } };
                 }
                 var elem = n.child0;
                 var elem_tag: TypeTag = .none;
                 var first = true;
+                // Nested fixed-array literal: [[1, 2], [3, 4]] where every
+                // row is a non-repeat array literal (typed []T dynamically,
+                // so the row shape is recovered from the row node) or a
+                // fixed-array expression, all with the same length and
+                // scalar element type. Typed [rows][cols]T; ragged or
+                // non-uniform rows stay dynamic []T.
+                var row_len: u32 = 0;
+                var row_elem: TypeTag = .none;
+                var nested_ok = true;
+                var rows: u32 = 0;
+                var has_float = false;
+                var all_floatish = true;
                 while (elem != 0) : (elem = self.ast.nodes[elem].child1) {
                     const e = self.ast.nodes[elem].child0;
                     const ety = self.analyzeExpr(e);
                     self.markExprEscaped(e);
                     const etag = SemaType.toTypeTag(ety);
+                    if (ety == .float) has_float = true;
+                    if (ety != .float and !(ety.isInt() and self.evalConstExpr(e) != null)) all_floatish = false;
                     if (first) {
                         elem_tag = etag;
                         first = false;
                     } else if (elem_tag != etag) {
                         elem_tag = .none;
                     }
+                    rows += 1;
+                    var this_len: u32 = 0;
+                    var this_elem: TypeTag = .none;
+                    if (ety == .fixed_array and ety.fixed_array.elem != .fixed_array) {
+                        this_len = ety.fixed_array.len;
+                        this_elem = ety.fixed_array.elem;
+                    } else {
+                        const en = self.ast.nodes[e];
+                        if (en.kind == .array_lit and (en.flags & 1) == 0 and en.child0 != 0) {
+                            var cnt: u32 = 0;
+                            var c = en.child0;
+                            var ctag: TypeTag = .none;
+                            var cok = true;
+                            var chas_f = false;
+                            var call_ok = true;
+                            while (c != 0) : (c = self.ast.nodes[c].child1) {
+                                const ce = self.ast.nodes[c].child0;
+                                const cty = self.info.node_types[ce];
+                                const ct = SemaType.toTypeTag(cty);
+                                if (ct == .fixed_array) cok = false;
+                                if (cty == .float) chas_f = true;
+                                if (cty != .float and !(cty.isInt() and self.evalConstExpr(ce) != null)) call_ok = false;
+                                if (cnt == 0) ctag = ct else if (ctag != ct) cok = false;
+                                cnt += 1;
+                            }
+                            if (call_ok and chas_f and cnt > 0) {
+                                var c2 = en.child0;
+                                while (c2 != 0) : (c2 = self.ast.nodes[c2].child1) {
+                                    const ce2 = self.ast.nodes[c2].child0;
+                                    if (self.info.node_types[ce2].isInt()) self.info.is_float_op[ce2] = true;
+                                }
+                                this_len = cnt;
+                                this_elem = .f64;
+                            } else if (cok and cnt > 0) {
+                                this_len = cnt;
+                                this_elem = ctag;
+                            }
+                        }
+                    }
+                    if (this_len == 0 or this_elem == .fixed_array) {
+                        nested_ok = false;
+                    } else if (rows == 1) {
+                        row_len = this_len;
+                        row_elem = this_elem;
+                    } else if (this_len != row_len or this_elem != row_elem) {
+                        nested_ok = false;
+                    }
+                }
+                if (has_float and all_floatish) {
+                    var e3 = n.child0;
+                    while (e3 != 0) : (e3 = self.ast.nodes[e3].child1) {
+                        const ee = self.ast.nodes[e3].child0;
+                        if (self.info.node_types[ee].isInt()) self.info.is_float_op[ee] = true;
+                    }
+                    elem_tag = .f64;
+                }
+                if (nested_ok and rows > 0 and row_len > 0) {
+                    break :blk .{ .fixed_array = .{ .elem = .fixed_array, .len = rows, .elem_extra = row_len, .elem_elem = row_elem } };
                 }
                 break :blk .{ .array = elem_tag };
             },
@@ -4063,11 +4449,25 @@ pub const Sema = struct {
                         self.vars[vi].has_deferred_free = then_defers[vi] or self.vars[vi].has_deferred_free;
                     }
                 }
+                var unified_ty = then_ty;
                 if (then_ty != .unknown and else_ty != .unknown and !then_ty.compatibleWith(else_ty) and !else_ty.compatibleWith(then_ty)) {
-                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "if and else expression branches have incompatible types", .{});
+                    // A compile-time-constant integer branch coerces to the
+                    // other branch's float type (same rule as annotations):
+                    // flag the tail expression so codegen converts it.
+                    const then_tail = self.blockTailValueIdx(n.child1);
+                    const else_tail = self.blockTailValueIdx(n.child2);
+                    if (then_ty == .float and else_ty.isInt() and else_tail != 0 and self.evalConstExpr(else_tail) != null) {
+                        if (self.info.node_types[else_tail].isInt()) self.info.is_float_op[else_tail] = true;
+                        unified_ty = then_ty;
+                    } else if (else_ty == .float and then_ty.isInt() and then_tail != 0 and self.evalConstExpr(then_tail) != null) {
+                        if (self.info.node_types[then_tail].isInt()) self.info.is_float_op[then_tail] = true;
+                        unified_ty = else_ty;
+                    } else {
+                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 2, "if and else expression branches have incompatible types", .{});
+                    }
                 }
                 if (then_ty == .never or then_ty == .null_t) break :blk else_ty;
-                break :blk then_ty;
+                break :blk unified_ty;
             },
             .tuple_lit => blk: {
                 var td = parser_mod.TypeDesc{ .kind = .tuple };
@@ -4106,14 +4506,16 @@ pub const Sema = struct {
                 const saved_ret = self.cur_ret_type;
                 const saved_has_ret = self.cur_has_explicit_ret;
                 const saved_loop = self.loop_depth;
+                const saved_label_count = self.loop_label_count;
                 const saved_defer = self.defer_depth;
 
                 self.closure_var_base = self.var_count;
                 self.cur_closure_id = @intCast(cid + 1);
-                const ret_ty = if (n.type_tag == .none) .unknown else SemaType.fromTypeTag(n.type_tag, n.child1, n.elem_type);
+                const ret_ty = if (n.type_tag == .none) .unknown else SemaType.fromTypeTagEx(n.type_tag, n.child1, n.elem_type, n.elem_extra, n.elem_elem);
                 self.cur_ret_type = ret_ty;
                 self.cur_has_explicit_ret = (n.type_tag != .none);
                 self.loop_depth = 0;
+                self.loop_label_count = 0;
                 self.defer_depth = 0;
 
                 self.pushScope();
@@ -4121,7 +4523,7 @@ pub const Sema = struct {
                 var pc: u8 = 0;
                 while (p != 0) : (p = self.ast.nodes[p].child1) {
                     const pn = self.ast.nodes[p];
-                    const pty = if (pn.type_tag == .none) SemaType.i64_t else SemaType.fromTypeTag(pn.type_tag, pn.child0, pn.elem_type);
+                    const pty = if (pn.type_tag == .none) SemaType.i64_t else SemaType.fromTypeTagEx(pn.type_tag, pn.child0, pn.elem_type, pn.elem_extra, pn.elem_elem);
                     if (pc < MAX_PARAMS) self.info.closures[cid].param_types[pc] = pty;
                     self.addVar(self.text(p), pty, false, pn.source_id, pn.line, pn.col);
                     pc += 1;
@@ -4154,6 +4556,7 @@ pub const Sema = struct {
                 self.cur_ret_type = saved_ret;
                 self.cur_has_explicit_ret = saved_has_ret;
                 self.loop_depth = saved_loop;
+                self.loop_label_count = saved_label_count;
                 self.defer_depth = saved_defer;
 
                 if (ret_ty == .unknown) self.info.closures[cid].ret_type = inferred_ret else self.info.closures[cid].ret_type = ret_ty;
@@ -4226,12 +4629,18 @@ pub const Sema = struct {
                 break :blk .{ .map_t = flags };
             },
             .list_comp => blk: {
-                _ = self.analyzeExpr(n.child1);
+                const iter_ty = self.analyzeExpr(n.child1);
                 if ((n.flags & 2) != 0 and n.extra != 0) {
                     _ = self.analyzeExpr(n.extra);
                 }
                 self.pushScope();
-                self.addVar(self.text(idx), SemaType.i64_t, false, n.source_id, n.line, n.col);
+                const comp_elem_ty: SemaType = switch (iter_ty) {
+                    .string => .{ .int = .{ .bits = 8, .unsigned = true } },
+                    .fixed_array => iter_ty.fixedElemType(),
+                    .array => |ea| if (ea != .none) SemaType.fromTypeTag(ea, 0, .none) else SemaType.i64_t,
+                    else => SemaType.i64_t,
+                };
+                self.addVar(self.text(idx), comp_elem_ty, false, n.source_id, n.line, n.col);
                 if (n.child2 != 0) _ = self.analyzeExpr(n.child2);
                 _ = self.analyzeExpr(n.child0);
                 self.popScope();
@@ -4387,7 +4796,8 @@ pub const Sema = struct {
                     .array => |ea| if (ea != .none) SemaType.fromTypeTag(ea, 0, .none) else SemaType.i64_t,
                     .fixed_array => |fa| blk2: {
                         if (fa.elem == .f32 or fa.elem == .f64) self.info.is_float_op[idx] = true;
-                        break :blk2 SemaType.fromTypeTag(fa.elem, 0, .none);
+                        // Nested [N][M]T indexes to the [M]T row type.
+                        break :blk2 base_ty.fixedElemType();
                     },
                     .ptr_float => |fb| blk2: {
                         self.info.is_float_op[idx] = true;
@@ -4396,6 +4806,56 @@ pub const Sema = struct {
                     .ptr_byte => |u| .{ .int = .{ .bits = 8, .unsigned = u } },
                     .string => .{ .int = .{ .bits = 8, .unsigned = true } },
                     else => SemaType.i64_t,
+                };
+            },
+            .slice_expr => blk: {
+                // `base[lo..hi]` (either bound may be omitted). Strings
+                // slice to a new string; arrays, fixed arrays, slices and
+                // pointers slice to a new dynamic array holding a copy of
+                // the selected elements (see IR lowering). Bounds are
+                // half-open: 0 <= lo <= hi <= len, checked at runtime.
+                const base_ty = self.analyzeExpr(n.child0);
+                const lo_ty = if (n.child1 != 0) self.analyzeExpr(n.child1) else SemaType.i64_t;
+                const hi_ty = if (n.child2 != 0) self.analyzeExpr(n.child2) else SemaType.i64_t;
+                if ((n.child1 != 0 and lo_ty != .int and lo_ty != .unknown and lo_ty != .never) or
+                    (n.child2 != 0 and hi_ty != .int and hi_ty != .unknown and hi_ty != .never))
+                {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "slice bounds must be integers", .{});
+                }
+                const is_ptr_base = base_ty.isPointer();
+                if (is_ptr_base and ((n.flags & 1) == 0 or (n.flags & 2) == 0)) {
+                    self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "slicing a raw pointer needs both bounds: 'ptr[lo..hi]'", .{});
+                    self.diag.helpAt(self.diag.count - 1, "a pointer has no countable length here; give both bounds, or slice an array or string");
+                }
+                if (base_ty == .fixed_array and n.child1 != 0 and n.child2 != 0) {
+                    if (self.evalConstExpr(n.child1)) |lo_k| {
+                        if (self.evalConstExpr(n.child2)) |hi_k| {
+                            const flen: i64 = @intCast(base_ty.fixed_array.len);
+                            if (lo_k < 0 or hi_k < lo_k or hi_k > flen) {
+                                self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "slice [{d}..{d}) out of bounds for fixed array of length {d}", .{ lo_k, hi_k, flen });
+                            }
+                        }
+                    }
+                }
+                break :blk switch (base_ty) {
+                    .string => SemaType.string,
+                    .array => |ea| .{ .array = ea },
+                    .fixed_array => |fa| blk2: {
+                        if (fa.elem == .f32 or fa.elem == .f64) self.info.is_float_op[idx] = true;
+                        break :blk2 .{ .array = fa.elem };
+                    },
+                    .ptr_float => |fb| blk2: {
+                        self.info.is_float_op[idx] = true;
+                        break :blk2 .{ .array = if (fb == 32) TypeTag.f32 else TypeTag.f64 };
+                    },
+                    .ptr_byte => |u| .{ .array = if (u) TypeTag.u8 else TypeTag.i8 },
+                    .ptr => SemaType.array_t,
+                    .unknown, .never => .unknown,
+                    else => blk2: {
+                        self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, 1, "cannot slice a non-array/non-string value", .{});
+                        self.diag.helpAt(self.diag.count - 1, "slicing applies to arrays, slices, and strings: 'a[lo..hi]' (either bound may be omitted)");
+                        break :blk2 .unknown;
+                    },
                 };
             },
             .struct_init => blk: {
@@ -4440,11 +4900,13 @@ pub const Sema = struct {
                         if (std.mem.eql(u8, dfname, fname)) {
                             found_idx = @intCast(k);
                             self.info.field_offsets[fi] = df.offset;
-                            const expected_fty = SemaType.fromTypeTag(df.type_tag, df.extra, df.elem_type);
+                            const expected_fty = SemaType.fromTypeTagEx(df.type_tag, df.extra, df.elem_type, df.elem_extra, df.elem_elem);
                             if (!self.isExprCompatible(expected_fty, val_ty, fn_node.child0)) {
                                 self.failAt(error.TypeMismatch, fn_node.source_id, fn_node.line, fn_node.col, fn_node.text_len, "field '{s}' value type mismatches struct '{s}'", .{ fname, sname });
                             } else {
                                 self.tagTraitImplIfDyn(expected_fty, val_ty, fn_node.child0);
+                                self.markIntAsFloat(expected_fty, fn_node.child0);
+                                self.adoptExpectedFixedType(expected_fty, fn_node.child0);
                             }
                             break;
                         }
@@ -4530,6 +4992,7 @@ pub const Sema = struct {
                                                 self.failAt(error.TypeMismatch, n.source_id, n.line, n.col, n.text_len, "payload argument {d} mismatches variant '{s}::{s}'", .{ pk + 1, bname, mname });
                                             } else {
                                                 self.tagTraitImplIfDyn(expected_p, arg_types[pk], arg_nodes[pk]);
+                                                self.markIntAsFloat(expected_p, arg_nodes[pk]);
                                             }
                                         }
                                     }
@@ -4770,7 +5233,7 @@ pub const Sema = struct {
                             const df = sd.fields[k];
                             if (std.mem.eql(u8, self.srcText(df.name_start, df.name_len, sd.source_id), fname)) {
                                 self.info.field_offsets[idx] = df.offset;
-                                break :blk SemaType.fromTypeTag(df.type_tag, df.extra, df.elem_type);
+                                break :blk SemaType.fromTypeTagEx(df.type_tag, df.extra, df.elem_type, df.elem_extra, df.elem_elem);
                             }
                         }
                         const sname = self.srcText(sd.name_start, sd.name_len, sd.source_id);
@@ -4794,7 +5257,7 @@ pub const Sema = struct {
                                 if (std.mem.eql(u8, self.srcText(df.name_start, df.name_len, sd.source_id), fname)) {
                                     match_count += 1;
                                     match_offset = df.offset;
-                                    match_ty = SemaType.fromTypeTag(df.type_tag, df.extra, df.elem_type);
+                                    match_ty = SemaType.fromTypeTagEx(df.type_tag, df.extra, df.elem_type, df.elem_extra, df.elem_elem);
                                 }
                             }
                         }
@@ -5431,6 +5894,8 @@ pub const Sema = struct {
                                 if (!self.isExprCompatible(sig.param_types[target], arg_types[k], arg_nodes[k])) {
                                     self.failAt(error.TypeMismatch, wn.source_id, wn.line, wn.col, 1, "argument type mismatches parameter '{s}'", .{self.text(sig.param_nodes[target])});
                                 } else self.tagTraitImplIfDyn(sig.param_types[target], arg_types[k], arg_nodes[k]);
+                                self.markIntAsFloat(sig.param_types[target], arg_nodes[k]);
+                                self.adoptExpectedFixedType(sig.param_types[target], arg_nodes[k]);
                                 self.markExprEscaped(arg_nodes[k]);
                             } else if ((wn.flags & 128) == 0) {
                                 self.failAt(error.InvalidArgumentCount, n.source_id, n.line, n.col, 1, "too many arguments for function '{s}'", .{cname});

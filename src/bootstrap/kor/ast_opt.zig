@@ -745,6 +745,13 @@ pub const Optimizer = struct {
             if (self.const_name_len[i] != node.text_len) continue;
             if (self.const_name_src[i] != node.source_id) continue;
             if (eql(self.textOfSrc(self.const_name_start[i], self.const_name_len[i], node.source_id), self.textOfSrc(node.text_start, node.text_len, node.source_id))) {
+                // Never substitute an integer literal for a float-typed
+                // binding: `let f: f64 = 1` records the constant 1, but the
+                // variable's value is 1.0 — propagating the raw integer
+                // silently feeds integer bits to float consumers.
+                if (self.sema_info) |si| {
+                    if (idx < si.node_types.len and si.node_types[idx].isFloat()) return;
+                }
                 self.ast.nodes[idx] = .{ .kind = .int_literal, .line = node.line, .source_id = node.source_id, .int_val = self.const_value[i] };
                 changed.* = true;
                 return;
@@ -931,6 +938,11 @@ pub const Optimizer = struct {
                 return self.exprRefsModified(n.child0, mod_starts, mod_lens, mod_srcs, mod_count) or
                     self.exprRefsModified(n.child1, mod_starts, mod_lens, mod_srcs, mod_count);
             },
+            .slice_expr => {
+                return self.exprRefsModified(n.child0, mod_starts, mod_lens, mod_srcs, mod_count) or
+                    self.exprRefsModified(n.child1, mod_starts, mod_lens, mod_srcs, mod_count) or
+                    self.exprRefsModified(n.child2, mod_starts, mod_lens, mod_srcs, mod_count);
+            },
             else => return false,
         }
     }
@@ -979,6 +991,16 @@ pub const Optimizer = struct {
                 {
                     out_starts[out_count.*] = n.text_start;
                     out_lens[out_count.*] = n.text_len;
+                    out_srcs[out_count.*] = n.source_id;
+                    out_count.* += 1;
+                }
+                // Pair form (`for i, v in xs`): the value variable lives in
+                // extra_text and is just as loop-local as the index.
+                if ((n.flags & 4) != 0 and n.extra_text_len > 0 and out_count.* < out_starts.len and
+                    !self.nameInSet(n.extra_text_start, n.extra_text_len, n.source_id, out_starts, out_lens, out_srcs, out_count.*))
+                {
+                    out_starts[out_count.*] = n.extra_text_start;
+                    out_lens[out_count.*] = n.extra_text_len;
                     out_srcs[out_count.*] = n.source_id;
                     out_count.* += 1;
                 }
