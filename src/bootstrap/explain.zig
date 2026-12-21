@@ -188,7 +188,7 @@ pub const topics = [_]Topic{
     .{
         .name = "purity",
         .summary = "Side-effect-free functions via #[pure].",
-        .aliases = &.{ "pure" },
+        .aliases = &.{"pure"},
         .body =
         \\=== Pure Functions ===
         \\

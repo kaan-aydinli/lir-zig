@@ -5,7 +5,7 @@ Single, honest matrix of what the bootstrap compiler does **today**.
 in sync by `tests/ai_test.py` (which fails if a `supported` example stops
 compiling, or an `unsupported` probe starts compiling).
 
-Counts from the catalogue: **65 supported · 2 partial · 3 legacy · 6 unsupported**.
+Counts from the catalogue: **80 supported · 4 partial · 3 legacy · 5 unsupported**.
 
 ## Backends
 
@@ -15,6 +15,7 @@ Counts from the catalogue: **65 supported · 2 partial · 3 legacy · 6 unsuppor
 | x86-64 ELF64 | `--backend=native` (default on linux-x64) | `x86_64-linux` | yes | supported |
 | C11 | `--backend=c` / `--emit-c` | x86_64/aarch64/riscv64 × linux/macos/windows/freebsd via `cc`/`zig cc` | yes | supported |
 | Wasm32-WASI | `--backend=wasm` | `wasm32-wasi` | **no** — rejected with `LIR-E7004` | supported with that exclusion |
+| OpenCL C (device) | `--emit-cl` | Intel GPU path: `clang -x cl -cl-std=CL2.0 -target spirv64`; validated locally with `spirv-val` | n/a (device) | supported for a kernel subset (see `kor/opencl.zig`), incl. `@work_item_id()`, `@local_id()`, `@group_id()`, `@barrier()`; host launch runtime: `kineta/gpu/kineta_gpu_host.zig` (OpenCL C API, Intel Arc iGPU), measured in `docs/PRETRAINING.md` §6.6 |
 
 Every backend runs `examples/canonical-tour.lir` with byte-identical stdout
 (asserted in `tests/ai_test.py`). Diagnostics/traps are supposed to match too;
@@ -28,9 +29,11 @@ see the known gaps below.
 | Statements | `let`, `let mut`, assignment, `op=` (`+= -= *= /= %= &= \|= ^= <<= >>= **=`), `if/elif/else`, `unless`, `while`, `loop`, `until`, `for a..b` / `..=`, `for v in array\|string`, `break`, `continue`, `return`, `defer`, `guard … else`, `match`, `unreachable` | no labelled loops; no `for i, v in arr` |
 | Expressions | arithmetic incl. `**` right-assoc, comparison, `and`/`or`/`!` (+`&&`/`||`), ternary `?:`, `as` casts, string concat/interp, char literal as `i64`, array literals `[..]`/`[v; n]`, tuples ≤8, `Option`/`Result` + `?`/`??`, pointers `*T`/`*mut T`, `fn` values, closures `\|x\| …`, method calls, named args + defaults (free fns), comprehensions | `[]T` slice type is partial; free functions only for named/default args |
 | Memory | `@malloc`/`@free`/`@realloc`, `@array_*`, `@map_*`, `@memcpy`/`@memset`, bounds traps | no GC, no `no_std`, no allocator interface |
-| Concurrency | `spawn { }`, `@thread_create`/`@thread_join`, `@chan_new/send/recv/close`, `@mutex_*`, `@atomic_*` | not on wasm32-wasi (`LIR-E7004`); no async/await, no scheduler |
+| Concurrency | `spawn { }`, `@thread_create`/`@thread_join`, `@chan_new/send/recv/close`, `@mutex_*`, `@atomic_*`, `@async_stream(N) expr` + `handle.wait()` (thread-backed stream, let-initializer position only); compile-time structured lock discipline (one mutex at a time, never held across spawn/join, blocking channel ops, branches, loops, or return) | not on wasm32-wasi (`LIR-E7004`); no async/await, no scheduler beyond OS threads; channel rendezvous deadlocks are not statically decidable; the pointer-check inline cache is shared process-wide (no TLS), so memory-heavy thread work can run slower than one thread - measured 6.8x slower for a 4-thread sum touching several heap objects, 1.35x faster once the loop touches one chunk; prefer independent processes for parallel throughput |
 | Comptime | `comptime` blocks and `fn`, `@size_of`, `@align_of`, `@type_name`, `@target_os/arch/ptr_bits` | no arbitrary comptime execution of syscalls |
-| Attributes | `#[test]`, `#[inline]`, `#[cold]`, `#[pure]`, `#[pre(expr)]`, `#[post(result …)]` | contracts verified for constant arguments only |
+| Attributes | `#[test]`, `#[inline]`, `#[cold]`, `#[pure]`, `#[pre(expr)]`, `#[post(result …)]`, `@kernel(...)`, `@simd(N)`, `@vnni`, `@wgmma(...)`, `@unroll(N)`, `@fuse(...)`, `@fuse_opt(...)` (also the `#[...]` spelling) | contracts verified for constant arguments only; `@wgmma` and the DSMEM builtins only lower on the NVPTX backend; `@fuse` forces inlining, not one machine kernel |
+| Modules | `module a::b;` file namespace + qualified `a::b::f()` calls; `import` file/std modules | no privacy (`pub` ignored) |
+| Comptime | `comptime` blocks and `fn`, `comptime N: i64` value parameters (monomorphized per constant, integer literals only), `@size_of`, `@align_of`, `@type_name`, `@target_os/arch/ptr_bits` | a comptime parameter may not be shadowed in the body |
 | Safety analysis | UAF/double-free/defer conflict/close/loop-leak, compile-time bounds where provable, fn-pointer cast checks, thread entry validation, stack budget, spin-loop detection, W^X ELF, canaries | full lifetime/borrow checking is **not** implemented (only live-mutable-borrow and dangling-return checks) |
 
 ## Safety and diagnostics
@@ -84,3 +87,13 @@ see the known gaps below.
    definitions (a generalized dominance check), and phi/predecessor correspondence.
    Continue expanding verifier coverage for instruction-specific typing and call
    signatures; passing the verifier is not a proof of backend correctness.
+8. Five `native O2 vectorizes ...` integration tests fail on the current tree
+   (scalar code is still correct; the vector IR is simply not produced). The
+   diagnosed first cause is the loop shape: the matcher in
+   `ir_native_vectorizer.zig` requires a header block distinct from the body,
+   while the rotated `while` loop produced by `rotateLoops` puts the backedge
+   test and the body in the same block (`header == body`), which the matcher
+   rejects. Checked loops additionally carry `bounds_check` and byte-index
+   `shr` instructions the matcher does not accept. Fixing it means teaching the
+   matcher the rotated single-block form (or re-splitting the header) and
+   re-validating every accepted pattern against the scalar tail.

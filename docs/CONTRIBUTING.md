@@ -10,7 +10,7 @@ follows from:
 ## 1. Repository map
 
 ```
-src/bootstrap/          the compiler (Zig 0.13)
+src/bootstrap/          the compiler (Zig 0.17)
   lexer.zig             tokens, keyword table, literals
   parser.zig            AST + recursive-descent parser (ASTNode has 3 children + flags)
   expand.zig            generics/comptime/test expansion, Option/Result synthesis

@@ -111,8 +111,7 @@ fn main() -> i64 {
     var passed: i64 = 0
     if base_loss == base_loss and worst < 0.00000001 { passed = 1 }
     println("loop_store_gradient_consistent:")
-    printInt(passed)
-    println("")
+    printInt(passed) // printInt ends the line itself
 
     @free(x as *u8)
     @free(sigma as *u8)

@@ -50,6 +50,10 @@ KERNELS = [
     ("win_attn_fwd_scalar_native.zig", "x86_64", "win_attn_fwd_scalar_text.bin"),
     ("win_attn_bwd_avx2_native.zig", "x86_64_v3", "win_attn_bwd_avx2_text.bin"),
     ("win_attn_bwd_scalar_native.zig", "x86_64", "win_attn_bwd_scalar_text.bin"),
+    # @vnni_dot_u8_i8: the AVX-512_VNNI build needs the v4 baseline plus the
+    # avx512vnni feature; its CPUID/XGETBV gate lives in kor/native.zig.
+    ("vnni_dot_avx512_native.zig", "x86_64_v4+avx512vnni", "vnni_dot_avx512_text.bin"),
+    ("vnni_dot_scalar_native.zig", "x86_64", "vnni_dot_scalar_text.bin"),
 ]
 
 # (blob file in src/bootstrap, zig module that pins its length)
@@ -70,6 +74,8 @@ LEN_MODULE = {
     "win_attn_fwd_scalar_text.bin": "win_attn_blob.zig",
     "win_attn_bwd_avx2_text.bin": "win_attn_blob.zig",
     "win_attn_bwd_scalar_text.bin": "win_attn_blob.zig",
+    "vnni_dot_avx512_text.bin": "vnni_blob.zig",
+    "vnni_dot_scalar_text.bin": "vnni_blob.zig",
 }
 
 

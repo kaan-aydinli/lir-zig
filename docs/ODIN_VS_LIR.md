@@ -62,7 +62,7 @@ try.**
 | Concurrency | **in the language**: `spawn`, `@chan_*`, `@mutex_*`, `@atomic_*` | library only: `core:thread`, `core:sync` |
 | Bounds checks | compile-time where provable, otherwise trap (exit 132) | runtime bounds checks (removable with a flag) |
 | Compile-time static checks | **UAF/double-free/defer-conflict/leak/loop-leak, purity, contracts, bounded ranges, thread-capture** | `-vet`, `#no_bounds_check`, `assert`/`ensure`; no ownership analysis |
-| C FFI | **none** (`extern` is rejected, fail-closed) | **excellent** — `foreign import`, `#link_name`, COM/Obj-C interop |
+| C FFI | **limited** — `extern "C" fn` declarations; calls run only through the C11 backend (native ELF/Wasm reject them, the VM traps) | **excellent** — `foreign import`, `#link_name`, COM/Obj-C interop |
 | `defer` semantics | end of enclosing block | end of enclosing scope (matches) |
 | Cross-compilation | x86-64 ELF + wasm32-wasi direct; 8 more targets via C11 | Windows/Linux/macOS natively, WASM in progress |
 | Hot reload | no | yes (`core:hot_reload`) |
@@ -251,8 +251,11 @@ iteration.
    range slicing (`LIR-E2001 expected rbracket, got dot_dot`) — this is the
    single most annoying difference when porting Odin-shaped code.
 6. **C FFI.** `foreign import` + `#link_name` is a first-class feature and the
-   reason Odin ships DirectX/Metal/Vulkan/OpenGL bindings. LIR rejects `extern`
-   outright (fail-closed) and can only reach the OS through builtins.
+   reason Odin ships DirectX/Metal/Vulkan/OpenGL bindings. LIR accepts
+   `extern "C" fn` declarations, but only the C11 backend emits a real C
+   prototype and links calls; the native ELF and Wasm backends reject calls to
+   externs (fail-closed) and the VM traps on them, so builtins remain the way
+   to reach the OS from those backends.
 7. **Ecosystem and maturity.** Ten years, a large `core:`/`vendor:` library,
    `odinfmt`, `ols`, hot reload, real games shipped. LIR is a bootstrap compiler
    with 131 builtins, 16 embedded modules, no formatter and no LSP.

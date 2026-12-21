@@ -1,0 +1,23 @@
+KINETA örnek doğrulama veri seti
+================================
+
+Bu dosya eğitim derleminden ayrı tutulan küçük bir doğrulama metnidir.
+Aynı KTS v1 bayt geri dönüşü biçimiyle kodlanır. Değerlendirme yalnız
+ileri geçişle yapılır ve model ağırlıklarını değiştirmez.
+
+Bir dil modeli yeni metinlerde ne kadar iyi tahmin yaptığını görmek için
+görülmemiş örnekler üzerinde ölçülmelidir. Doğrulama kaybı eğitim kaybından
+farklı davranabilir. Ezberleme arttıkça eğitim kaybı düşerken doğrulama
+kaybı yükselebilir. Bu yüzden iki ölçümü birlikte izlemek yararlıdır.
+
+Token akışı sabit boyutlu bir pencere kullanır ve dosya boyutundan
+bağımsız bellek tüketir. Kontrol noktası dosyaları model ağırlıklarını,
+iyileştirici durumunu ve akış konumunu saklar. BLAKE3 özeti verinin
+bozulmadığını doğrular. Bozuk veya eksik bir dosya geri yüklenmeye
+çalışıldığında işlem reddedilir.
+
+Kısa örnek cümleler:
+Bugün hava güneşli, dışarıda yürüyüş yapabiliriz.
+Yarın sabah toplantı saat dokuzda başlayacak.
+Model yeni bir cümleyi soldan sağa tahmin eder.
+Sayılar: 0 1 2 3 4 5 6 7 8 9 10 42 100 1024 65535.

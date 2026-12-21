@@ -1,0 +1,1573 @@
+// KINETA GPU training kernels for the Intel Arc OpenCL path (kor/opencl.zig).
+//
+// This file is the device half of a real training run: it is compiled to
+// OpenCL C by `lir build kineta/src/gpu_train.lir --emit-cl` and launched by
+// `kineta/gpu/kineta_gpu_host.zig` through the system OpenCL runtime.
+//
+// It trains the same reference model and the same trainable flat set as
+// `pretrain_driver.lir` (W_head, W_read, W_shared, W_expert = 10,944 values):
+//
+//   * kg_seq_grad: one work-group (16 lanes) per token sequence computes the
+//     exact Zero-BP local-PC gradient (e2e_pc_grad_into) through the full
+//     KINETA model: embedding -> 3 ARH-DeltaProduct blocks + 1 decoupled MLA
+//     block with FWHT 4-bit KV cache -> Monarch-2 + Sigmoid/L1 MoE FFN ->
+//     nGPT SLERP residual -> sphere readout -> LM head softmax cross-entropy
+//     -> top-down local readout chain. Head rows, 16-wide matvec rows/cols,
+//     ARH state rows, FFN experts and backward gradient rows are split across
+//     the lanes; per-element accumulation order matches the CPU reference, so
+//     the result is bit-identical to the serial kernel.
+//   * kg_reduce_grad: one work-item per parameter averages the batch gradients.
+//   * kg_apply_step: one work-item per 64-value group applies the WSD schedule
+//     + 8-bit stochastic-rounding AdamW (the same algorithm as optim.lir).
+//   * kg_update_bias: the auxiliary-loss-free MoE bias update, one work-item
+//     per (layer, expert) pair (16 work-items in parallel).
+//
+// Long-context training uses the same sliding-window MLA (GMAXT=32 ring
+// cache) as e2e_mla_mix and the 8192-entry RoPE tables from gpu_export.lir;
+// for sequences <= 32 positions this is bit-for-bit the original model.
+//
+// Matrix products accumulate sequentially in f64 instead of using @vec_dot's
+// SIMD lanes, so gradients agree with the CPU build to rounding (~1e-12), not
+// bit-for-bit at hardware rounding level (the printed check reports 0 at its
+// 1e-3/1e-12 display precision). The 8-bit SR AdamW algorithm matches
+// optim.lir; its RNG is seeded independently per (step, group, phase), so
+// GPU and CPU loss trajectories need not be identical.
+
+const GV: i64 = 300
+const GD: i64 = 16
+const GB: i64 = 4
+const GL: i64 = 4
+const GH: i64 = 2
+const GDH: i64 = 16
+const GDC: i64 = 16
+const GDR: i64 = 8
+const GE: i64 = 4
+const GK: i64 = 2
+const GGRP: i64 = 8
+const G_L: i64 = 16
+const GST: i64 = 75
+const GMAXT: i64 = 32
+const GN_PARAMS: i64 = 10944
+const GG: i64 = 64
+
+const P_HEAD: i64 = 0
+const P_READ: i64 = 4800
+const P_SHARED: i64 = 5824
+const P_EXPERT: i64 = 6848
+
+// Frozen weight buffer layout (f64 elements). Trainable tensors live in p.
+const W_EMB: i64 = 0
+const W_CLUSTER: i64 = 4800
+const W_HALT: i64 = 4864
+const W_ALPHA: i64 = 4880
+const W_ROUTER: i64 = 4896
+const W_BIAS: i64 = 5152
+const W_MONARCH: i64 = 5168
+const W_GAMMA: i64 = 5680
+const W_KV: i64 = 5744
+const W_MIX: i64 = 6256
+const W_Q: i64 = 8304
+const W_QR: i64 = 8560
+const W_DKV: i64 = 8688
+const W_KR: i64 = 8944
+const W_UK: i64 = 9072
+const W_UV: i64 = 9328
+const W_O: i64 = 9584
+const W_RCO: i64 = 9840
+const W_RSI: i64 = 42608
+
+// Per-work-item state + scratch layout (f64 elements per item).
+const S_ARH: i64 = 0
+const S_KVRAW: i64 = 2048
+const S_KVSCALE: i64 = 2080
+const S_KVROPE: i64 = 2144
+const S_KVF64: i64 = 2400
+const S_COUNTS: i64 = 2912
+const S_H: i64 = 2928
+const S_LIN: i64 = 2944
+const S_RIN: i64 = 3008
+const S_LOGITS: i64 = 3072
+const S_PROBS: i64 = 3372
+const S_DELTA: i64 = 3672
+const S_DELTA2: i64 = 3688
+const S_RL: i64 = 3704
+const S_IDX: i64 = 3708
+const S_WTS: i64 = 3710
+const S_K1: i64 = 3712
+const S_K2: i64 = 3728
+const S_V1: i64 = 3744
+const S_V2: i64 = 3760
+const S_OH: i64 = 3776
+const S_MIXBUF: i64 = 3792
+const S_C: i64 = 3824
+const S_KRAW: i64 = 3840
+const S_Q: i64 = 3848
+const S_QA: i64 = 3864
+const S_QR: i64 = 3880
+const S_SCORES: i64 = 3888
+const S_APROBS: i64 = 3920
+const S_ACC: i64 = 3952
+const S_V: i64 = 3968
+const S_DENSE: i64 = 3984
+const S_MO: i64 = 4000
+const S_EX: i64 = 4016
+const S_SH: i64 = 4032
+const S_RB: i64 = 4048
+const S_MIX: i64 = 4064
+const S_F: i64 = 4080
+const S_R: i64 = 4096
+const S_Z1: i64 = 4112
+const S_ZN: i64 = 4128
+const S_ZP: i64 = 4144
+const S_M2OUT: i64 = 4160
+const S_FD: i64 = 4176
+const S_TMP: i64 = 4192
+const S_GRAD: i64 = 4208
+const S_BC: i64 = 15152
+pub const ITEM_STRIDE: i64 = 15168
+
+// Optimizer state buffer (bytes).
+const OS_MQ: i64 = 0
+const OS_VQ: i64 = 10944
+const OS_MS: i64 = 21888
+const OS_VS: i64 = 23256
+const OS_RNG: i64 = 24624
+const OS_M: i64 = 24632
+const OS_V: i64 = 112184
+const OS_RNG2: i64 = 199736
+
+const G_SP_GOLDEN: u64 = (0x9E3779B9 as u64 << 32) | 0x7F4A7C15
+const G_SP_MIX1: u64 = (0xBF58476D as u64 << 32) | 0x1CE4E5B9
+const G_SP_MIX2: u64 = (0x94D049BB as u64 << 32) | 0x133111EB
+const G_LN2: f64 = 0.693147180559945309417232121458176568
+
+fn g_at(base: *f64, off: i64) -> *f64 {
+    return @ptr_add(base as *u8, off * 8) as *f64
+}
+
+fn g_ij(base: *f64, off: i64) -> *i64 {
+    return @ptr_add(base as *u8, off * 8) as *i64
+}
+
+fn g_zero(a: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        a[i] = 0.0
+        i = i + 1
+    }
+}
+
+fn g_abs(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn g_dot(a: *f64, b: *f64, n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        s = s + a[i] * b[i]
+        i = i + 1
+    }
+    return s
+}
+
+fn g_axpy(dst: *f64, a: f64, x: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        dst[i] = dst[i] + a * x[i]
+        i = i + 1
+    }
+}
+
+fn g_norm2(a: *f64, n: i64) -> f64 {
+    return @sqrt(g_dot(a, a, n))
+}
+
+// Fixed-width helpers for the 16/8/32-wide model vectors. `inline for`
+// removes the scalar loop overhead and lets the OpenCL compiler schedule
+// the independent loads/FMAs; the accumulation order is unchanged, so the
+// results stay bit-identical to the rolled loops.
+fn g_dot16(a: *f64, b: *f64) -> f64 {
+    var s: f64 = 0.0
+    inline for i in 0..16 {
+        s = s + a[i] * b[i]
+    }
+    return s
+}
+
+fn g_dot8(a: *f64, b: *f64) -> f64 {
+    var s: f64 = 0.0
+    inline for i in 0..8 {
+        s = s + a[i] * b[i]
+    }
+    return s
+}
+
+fn g_dot32(a: *f64, b: *f64) -> f64 {
+    var s: f64 = 0.0
+    inline for i in 0..32 {
+        s = s + a[i] * b[i]
+    }
+    return s
+}
+
+fn g_axpy16(dst: *f64, a: f64, x: *f64) {
+    inline for i in 0..16 {
+        dst[i] = dst[i] + a * x[i]
+    }
+}
+
+// out[rows] = M[rows x cols] * x[cols]
+fn g_mv(M: *f64, rows: i64, cols: i64, x: *f64, out: *f64) {
+    var r: i64 = 0
+    while r < rows {
+        var acc: f64 = 0.0
+        var c: i64 = 0
+        while c < cols {
+            acc = acc + M[r * cols + c] * x[c]
+            c = c + 1
+        }
+        out[r] = acc
+        r = r + 1
+    }
+}
+
+// out[cols] = M^T[rows x cols] * x[rows]
+fn g_mtv(M: *f64, rows: i64, cols: i64, x: *f64, out: *f64) {
+    var c: i64 = 0
+    while c < cols {
+        out[c] = 0.0
+        c = c + 1
+    }
+    var r: i64 = 0
+    while r < rows {
+        let xr = x[r]
+        var c2: i64 = 0
+        while c2 < cols {
+            out[c2] = out[c2] + xr * M[r * cols + c2]
+            c2 = c2 + 1
+        }
+        r = r + 1
+    }
+}
+
+fn g_exp(x: f64) -> f64 {
+    if x <= -80.0 { return 0.0 }
+    if x >= 80.0 { return 5.54062238439351e34 }
+    let k = (x / G_LN2) as i64
+    let r = x - (k as f64) * G_LN2
+    var p: f64 = 1.0 / 87178291200.0
+    p = 1.0 / 6227020800.0 + r * p
+    p = 1.0 / 479001600.0 + r * p
+    p = 1.0 / 39916800.0 + r * p
+    p = 1.0 / 3628800.0 + r * p
+    p = 1.0 / 362880.0 + r * p
+    p = 1.0 / 40320.0 + r * p
+    p = 1.0 / 5040.0 + r * p
+    p = 1.0 / 720.0 + r * p
+    p = 1.0 / 120.0 + r * p
+    p = 1.0 / 24.0 + r * p
+    p = 1.0 / 6.0 + r * p
+    p = 0.5 + r * p
+    let sum = 1.0 + r * (1.0 + r * p)
+    let pow2 = @f64_from_bits((1023 + k) << 52)
+    return sum * pow2
+}
+
+fn g_log(x: f64) -> f64 {
+    if x <= 0.0 { return -1e308 }
+    var m = x
+    var e: i64 = 0
+    while m >= 2.0 {
+        m = m * 0.5
+        e = e + 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        e = e - 1
+    }
+    let z = (m - 1.0) / (m + 1.0)
+    let z2 = z * z
+    var term = z
+    var sum = z
+    var k: i64 = 1
+    while k <= 30 {
+        term = term * z2
+        sum = sum + term / ((2 * k + 1) as f64)
+        k = k + 1
+    }
+    return 2.0 * sum + (e as f64) * G_LN2
+}
+
+fn g_sigmoid(x: f64) -> f64 {
+    if x >= 40.0 { return 1.0 }
+    if x <= -40.0 { return 0.0 }
+    if x >= 0.0 {
+        let z = g_exp(0.0 - x)
+        return 1.0 / (1.0 + z)
+    }
+    let z = g_exp(x)
+    return z / (1.0 + z)
+}
+
+fn g_sin(x: f64) -> f64 {
+    const PI: f64 = 3.141592653589793238462643383279502884
+    var y = x
+    while y > PI { y = y - 2.0 * PI }
+    while y < 0.0 - PI { y = y + 2.0 * PI }
+    var term = y
+    var sum = y
+    var k: i64 = 1
+    let y2 = y * y
+    while k <= 12 {
+        let denom = ((2 * k) * (2 * k + 1)) as f64
+        term = (0.0 - term) * y2 / denom
+        sum = sum + term
+        k = k + 1
+    }
+    return sum
+}
+
+fn g_rng_next(state: *i64) -> i64 {
+    var s: u64 = state[0] as u64
+    s = s + G_SP_GOLDEN
+    state[0] = s as i64
+    var z: u64 = s
+    z = (z ^ (z >> 30)) * G_SP_MIX1
+    z = (z ^ (z >> 27)) * G_SP_MIX2
+    z = z ^ (z >> 31)
+    return (z >> 1) as i64
+}
+
+fn g_rng_unit(state: *i64) -> f64 {
+    return (g_rng_next(state) as f64) / 9223372036854775808.0
+}
+
+fn g_arh_identity(it: *f64) {
+    let s = g_at(it, S_ARH)
+    g_zero(s, GL * GH * GDH * GDH)
+    var i: i64 = 0
+    while i < GL * GH {
+        var r: i64 = 0
+        while r < GDH {
+            s[(i * GDH + r) * GDH + r] = 1.0
+            r = r + 1
+        }
+        i = i + 1
+    }
+}
+
+fn g_arh_reflect(s: *f64, k1: *f64, v1: *f64, beta1: f64, k2: *f64, v2: *f64, beta2: f64) {
+    var r: i64 = 0
+    while r < GDH {
+        let row = g_at(s, r * GDH)
+        let dot1 = g_dot(row, k1, GDH)
+        let diff1 = beta1 * (v1[r] - dot1)
+        g_axpy(row, diff1, k1, GDH)
+        let dot2 = g_dot(row, k2, GDH)
+        let diff2 = beta2 * (v2[r] - dot2)
+        g_axpy(row, diff2, k2, GDH)
+        r = r + 1
+    }
+}
+
+fn g_arh_out(s: *f64, q: *f64, out: *f64) {
+    g_zero(out, GDH)
+    var r: i64 = 0
+    while r < GDH {
+        g_axpy(out, q[r], g_at(s, r * GDH), GDH)
+        r = r + 1
+    }
+}
+
+fn g_fwht(v: *f64, n: i64) {
+    var len: i64 = 1
+    while len < n {
+        var i: i64 = 0
+        while i < n {
+            var j: i64 = 0
+            while j < len {
+                let a = v[i + j]
+                let b = v[i + j + len]
+                v[i + j] = a + b
+                v[i + j + len] = a - b
+                j = j + 1
+            }
+            i = i + len * 2
+        }
+        len = len * 2
+    }
+    let inv = 1.0 / @sqrt(n as f64)
+    var k: i64 = 0
+    while k < n {
+        v[k] = v[k] * inv
+        k = k + 1
+    }
+}
+
+fn g_rope_apply(x: *f64, t: i64, dim: i64, cos_tab: *f64, sin_tab: *f64, out: *f64) {
+    var i: i64 = 0
+    while i < dim / 2 {
+        let c = cos_tab[t * (dim / 2) + i]
+        let s = sin_tab[t * (dim / 2) + i]
+        let a = x[2 * i]
+        let b = x[2 * i + 1]
+        out[2 * i] = a * c - b * s
+        out[2 * i + 1] = a * s + b * c
+        i = i + 1
+    }
+}
+
+fn g_kv_pack(v: *f64, g: i64, out: *u8) -> f64 {
+    var max_abs: f64 = 0.0
+    var i: i64 = 0
+    while i < g {
+        let a = g_abs(v[i])
+        if a > max_abs { max_abs = a }
+        i = i + 1
+    }
+    var scale = 1.0
+    if max_abs != 0.0 { scale = max_abs / 7.0 }
+    i = 0
+    while i < g {
+        var q = (v[i] / scale) as i64
+        let frac = v[i] / scale - (q as f64)
+        if frac >= 0.5 { q = q + 1 }
+        if frac <= -0.5 { q = q - 1 }
+        if q > 7 { q = 7 }
+        if q < -7 { q = -7 }
+        let nib: u8 = (q & 15) as u8
+        let byte_i = i / 2
+        if i % 2 == 0 {
+            out[byte_i] = (out[byte_i] & 240) | nib
+        } else {
+            out[byte_i] = (out[byte_i] & 15) | (nib << 4)
+        }
+        i = i + 1
+    }
+    return scale
+}
+
+fn g_kv_unpack(raw: *u8, g: i64, scale: f64, out: *f64) {
+    var i: i64 = 0
+    while i < g {
+        let byte = raw[i / 2]
+        let nib = if i % 2 == 0 { (byte & 15) as i64 } else { ((byte >> 4) & 15) as i64 }
+        let sg = if nib >= 8 { nib - 16 } else { nib }
+        out[i] = (sg as f64) * scale
+        i = i + 1
+    }
+}
+
+fn g_mla_softmax(scores: *f64, n: i64, out: *f64) {
+    var mx = scores[0]
+    var i: i64 = 1
+    while i < n {
+        if scores[i] > mx { mx = scores[i] }
+        i = i + 1
+    }
+    var sum: f64 = 0.0
+    i = 0
+    while i < n {
+        out[i] = g_exp(scores[i] - mx)
+        sum = sum + out[i]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        out[i] = out[i] / sum
+        i = i + 1
+    }
+}
+
+fn g_arh_mix(w: *f64, it: *f64, l: i64) {
+    let h = g_at(it, S_H)
+    let mixbuf = g_at(it, S_MIXBUF)
+    let k1 = g_at(it, S_K1)
+    let k2 = g_at(it, S_K2)
+    let v1 = g_at(it, S_V1)
+    let v2 = g_at(it, S_V2)
+    let oh = g_at(it, S_OH)
+    var hd: i64 = 0
+    while hd < GH {
+        // The reference starts every head from zeroed vectors and fills only
+        // element 0 of k1/k2/v1/v2 (mv with rows = 1); zero them so stale
+        // scratch from the previous layer never leaks into the reflection.
+        g_zero(k1, GDH)
+        g_zero(k2, GDH)
+        g_zero(v1, GDH)
+        g_zero(v2, GDH)
+        let base = ((l * GH + hd) * 4) * GD
+        g_mv(g_at(w, W_KV + base), 1, GD, h, k1)
+        g_mv(g_at(w, W_KV + base + GD), 1, GD, h, k2)
+        g_mv(g_at(w, W_KV + base + 2 * GD), 1, GD, h, v1)
+        g_mv(g_at(w, W_KV + base + 3 * GD), 1, GD, h, v2)
+        let n1 = g_norm2(k1, GD)
+        let n2 = g_norm2(k2, GD)
+        var i: i64 = 0
+        while i < GD {
+            k1[i] = k1[i] / n1
+            k2[i] = k2[i] / n2
+            i = i + 1
+        }
+        let stt = g_at(it, S_ARH + (l * GH + hd) * GDH * GDH)
+        g_arh_reflect(stt, k1, v1, 2.0, k2, v2, 2.0)
+        g_arh_out(stt, h, oh)
+        i = 0
+        while i < GDH {
+            mixbuf[hd * GDH + i] = oh[i]
+            i = i + 1
+        }
+        hd = hd + 1
+    }
+    g_mv(g_at(w, W_MIX + l * GD * (GH * GDH)), GD, GH * GDH, mixbuf, g_at(it, S_MIX))
+}
+
+fn g_mla_mix(w: *f64, it: *f64, pos: i64) {
+    let h = g_at(it, S_H)
+    let c = g_at(it, S_C)
+    let kraw = g_at(it, S_KRAW)
+    let q = g_at(it, S_Q)
+    let qa = g_at(it, S_QA)
+    let qr = g_at(it, S_QR)
+    let scores = g_at(it, S_SCORES)
+    let probs = g_at(it, S_APROBS)
+    let acc = g_at(it, S_ACC)
+    let v = g_at(it, S_V)
+    let rco = g_at(w, W_RCO)
+    let rsi = g_at(w, W_RSI)
+    g_mv(g_at(w, W_DKV), GDC, GD, h, c)
+    g_fwht(c, GDC)
+    g_mv(g_at(w, W_KR), GDR, GD, h, kraw)
+    let slot = pos % GMAXT
+    g_rope_apply(kraw, pos, GDR, rco, rsi, g_at(it, S_KVROPE + slot * GDR))
+    let kvrawb = @ptr_add(it as *u8, S_KVRAW * 8) as *u8
+    let kvs = g_at(it, S_KVSCALE)
+    let kvf = g_at(it, S_KVF64)
+    var grp: i64 = 0
+    while grp < GDC / GGRP {
+        let sc = g_kv_pack(g_at(c, grp * GGRP), GGRP, @ptr_add(kvrawb, slot * (GDC / 2) + grp * (GGRP / 2)))
+        kvs[slot * (GDC / GGRP) + grp] = sc
+        grp = grp + 1
+    }
+    grp = 0
+    while grp < GDC / GGRP {
+        g_kv_unpack(@ptr_add(kvrawb, slot * (GDC / 2) + grp * (GGRP / 2)), GGRP, kvs[slot * (GDC / GGRP) + grp], g_at(kvf, slot * GDC + grp * GGRP))
+        grp = grp + 1
+    }
+    g_mv(g_at(w, W_Q), GD, GD, h, q)
+    g_mtv(g_at(w, W_UK), GD, GDC, q, qa)
+    g_fwht(qa, GDC)
+    g_mv(g_at(w, W_QR), GDR, GD, h, qr)
+    g_rope_apply(qr, pos, GDR, rco, rsi, qr)
+    let inv_sqrt = @sqrt(GD as f64)
+    var start = pos - (GMAXT - 1)
+    if start < 0 { start = 0 }
+    let nkeys = pos - start + 1
+    var u: i64 = 0
+    while u < nkeys {
+        let kslot = (start + u) % GMAXT
+        let kb = g_at(kvf, kslot * GDC)
+        scores[u] = (g_dot(qa, kb, GDC) + g_dot(qr, g_at(it, S_KVROPE + kslot * GDR), GDR)) / inv_sqrt
+        u = u + 1
+    }
+    g_mla_softmax(scores, nkeys, probs)
+    g_zero(acc, GDC)
+    u = 0
+    while u < nkeys {
+        let kslot = (start + u) % GMAXT
+        g_axpy(acc, probs[u], g_at(kvf, kslot * GDC), GDC)
+        u = u + 1
+    }
+    g_fwht(acc, GDC)
+    g_mv(g_at(w, W_UV), GDC, GDC, acc, v)
+    g_mv(g_at(w, W_O), GD, GDC, v, g_at(it, S_MIX))
+}
+
+fn g_monarch_m1(x: *f64, M: *f64, out: *f64) {
+    var blk: i64 = 0
+    while blk < GB {
+        var r: i64 = 0
+        while r < GB {
+            var acc: f64 = 0.0
+            var c: i64 = 0
+            while c < GB {
+                acc = acc + M[(blk * GB + r) * GB + c] * x[blk * GB + c]
+                c = c + 1
+            }
+            out[blk * GB + r] = acc
+            r = r + 1
+        }
+        blk = blk + 1
+    }
+}
+
+fn g_monarch_perm(x: *f64, out: *f64) {
+    var i: i64 = 0
+    while i < GB {
+        var j: i64 = 0
+        while j < GB {
+            out[i * GB + j] = x[j * GB + i]
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn g_monarch2(x: *f64, M1: *f64, M2: *f64, gamma: *f64, out: *f64, it: *f64) {
+    let z1 = g_at(it, S_Z1)
+    let zn = g_at(it, S_ZN)
+    let zp = g_at(it, S_ZP)
+    let m2o = g_at(it, S_M2OUT)
+    g_monarch_m1(x, M1, z1)
+    var blk: i64 = 0
+    while blk < GB {
+        var ss: f64 = 0.0
+        var c: i64 = 0
+        while c < GB {
+            ss = ss + z1[blk * GB + c] * z1[blk * GB + c]
+            c = c + 1
+        }
+        let inv = 1.0 / @sqrt(ss / (GB as f64) + 1e-6)
+        c = 0
+        while c < GB {
+            zn[blk * GB + c] = z1[blk * GB + c] * inv * gamma[blk * GB + c]
+            c = c + 1
+        }
+        blk = blk + 1
+    }
+    g_monarch_perm(zn, zp)
+    g_monarch_m1(zp, M2, m2o)
+    g_monarch_perm(m2o, out)
+}
+
+fn g_slerp(h: *f64, f: *f64, alpha: *f64, out: *f64, it: *f64) {
+    let fd = g_at(it, S_FD)
+    let tmp = g_at(it, S_TMP)
+    let nf = g_norm2(f, GD)
+    let scale = @sqrt(GD as f64)
+    var i: i64 = 0
+    while i < GD {
+        fd[i] = scale * f[i] / nf
+        tmp[i] = h[i] + alpha[i] * (fd[i] - h[i])
+        i = i + 1
+    }
+    let nt = g_norm2(tmp, GD)
+    i = 0
+    while i < GD {
+        out[i] = scale * tmp[i] / nt
+        i = i + 1
+    }
+}
+
+fn g_moe_route(logits: *f64, bias: *f64, idx: *i64, wts: *f64, it: *f64) {
+    let used = g_ij(it, S_KRAW)
+    let scores = g_at(it, S_V1)
+    var e: i64 = 0
+    while e < GE {
+        scores[e] = g_sigmoid(logits[e])
+        used[e] = 0
+        e = e + 1
+    }
+    var slot: i64 = 0
+    while slot < GK {
+        var best_e: i64 = 0
+        var best_v: f64 = -1e300
+        e = 0
+        while e < GE {
+            if used[e] == 0 {
+                let biased = scores[e] + bias[e]
+                if biased > best_v {
+                    best_v = biased
+                    best_e = e
+                }
+            }
+            e = e + 1
+        }
+        used[best_e] = 1
+        idx[slot] = best_e
+        slot = slot + 1
+    }
+    var sum: f64 = 1e-6
+    slot = 0
+    while slot < GK {
+        sum = sum + scores[idx[slot]]
+        slot = slot + 1
+    }
+    slot = 0
+    while slot < GK {
+        wts[slot] = scores[idx[slot]] / sum
+        slot = slot + 1
+    }
+}
+
+fn g_ffn(w: *f64, p: *f64, it: *f64, l: i64) {
+    let mix = g_at(it, S_MIX)
+    let dense = g_at(it, S_DENSE)
+    let rl = g_at(it, S_RL)
+    let idx = g_ij(it, S_IDX)
+    let wts = g_at(it, S_WTS)
+    let mo = g_at(it, S_MO)
+    let ex = g_at(it, S_EX)
+    let sh = g_at(it, S_SH)
+    let out = g_at(it, S_F)
+    let mb = GB * GB * GB
+    g_monarch2(mix, g_at(w, W_MONARCH + (l * 2) * mb), g_at(w, W_MONARCH + (l * 2 + 1) * mb), g_at(w, W_GAMMA + l * GD), dense, it)
+    g_mv(g_at(w, W_ROUTER + l * GE * GD), GE, GD, mix, rl)
+    g_moe_route(rl, g_at(w, W_BIAS + l * GE), idx, wts, it)
+    g_zero(mo, GD)
+    var s: i64 = 0
+    while s < GK {
+        let e = idx[s]
+        g_mv(g_at(p, P_EXPERT + (l * GE + e) * GD * GD), GD, GD, mix, ex)
+        let ws = wts[s]
+        var i: i64 = 0
+        while i < GD {
+            mo[i] = mo[i] + ws * ex[i]
+            i = i + 1
+        }
+        s = s + 1
+    }
+    g_mv(g_at(p, P_SHARED + l * GD * GD), GD, GD, mix, sh)
+    var i2: i64 = 0
+    while i2 < GD {
+        out[i2] = dense[i2] + mo[i2] + sh[i2]
+        i2 = i2 + 1
+    }
+}
+
+fn g_sphere(v: *f64, out: *f64) {
+    let s2 = g_dot(v, v, GD)
+    let n = @sqrt(s2)
+    let sc = @sqrt(GD as f64)
+    var i: i64 = 0
+    while i < GD {
+        out[i] = v[i] * sc / n
+        i = i + 1
+    }
+}
+
+fn g_block(w: *f64, p: *f64, it: *f64, l: i64, pos: i64) {
+    let h = g_at(it, S_H)
+    let rin = g_at(it, S_RIN)
+    let r = g_at(it, S_R)
+    if l % 4 == 3 {
+        g_mla_mix(w, it, pos)
+    } else {
+        g_arh_mix(w, it, l)
+    }
+    g_ffn(w, p, it, l)
+    g_slerp(h, g_at(it, S_F), g_at(w, W_ALPHA), h, it)
+    var i: i64 = 0
+    while i < GD {
+        rin[l * GD + i] = h[i]
+        i = i + 1
+    }
+    g_mv(g_at(p, P_READ + l * GD * GD), GD, GD, h, r)
+    g_sphere(r, h)
+}
+
+fn g_wsd_lr(step: i64, total: i64, warmup: i64, decay_start: i64, lr_max: f64, lr_min: f64) -> f64 {
+    if step <= 0 { return 0.0 }
+    if warmup > 0 and step < warmup {
+        return lr_max * (step as f64) / (warmup as f64)
+    }
+    if step < decay_start or decay_start >= total { return lr_max }
+    if step >= total { return lr_min }
+    let span = (total - decay_start) as f64
+    let progress = ((step - decay_start) as f64) / span
+    let theta = progress * 3.141592653589793238462643383279502884
+    let s = g_sin(theta * 0.5)
+    let cos_theta = 1.0 - 2.0 * s * s
+    return lr_min + (lr_max - lr_min) * 0.5 * (1.0 + cos_theta)
+}
+
+fn g_i8signed(v: i8) -> i64 {
+    let raw = v as i64
+    if raw >= 128 { return raw - 256 }
+    return raw
+}
+
+fn g_pow_int(base: f64, e: i64) -> f64 {
+    var r: f64 = 1.0
+    var k: i64 = 0
+    while k < e {
+        r = r * base
+        k = k + 1
+    }
+    return r
+}
+
+fn g_quant8(x: *f64, n: i64, g: i64, q: *i8, scales: *f64, rng: *i64) {
+    var grp: i64 = 0
+    while grp < n / g {
+        var m0: f64 = 0.0
+        var i: i64 = 0
+        while i < g {
+            let a = g_abs(x[grp * g + i])
+            if a > m0 { m0 = a }
+            i = i + 1
+        }
+        var scale = 1.0
+        if m0 != 0.0 { scale = m0 / 127.0 }
+        scales[grp] = scale
+        i = 0
+        while i < g {
+            let xq = x[grp * g + i] / scale
+            let fl = @floor(xq)
+            var qv = fl as i64
+            if g_rng_unit(rng) < xq - fl { qv = qv + 1 }
+            if qv > 127 { qv = 127 }
+            if qv < -127 { qv = -127 }
+            q[grp * g + i] = qv as i8
+            i = i + 1
+        }
+        grp = grp + 1
+    }
+}
+
+fn g_dequant8(q: *i8, scales: *f64, n: i64, g: i64, out: *f64) {
+    var grp: i64 = 0
+    while grp < n / g {
+        let sc = scales[grp]
+        var i: i64 = 0
+        while i < g {
+            out[grp * g + i] = (g_i8signed(q[grp * g + i]) as f64) * sc
+            i = i + 1
+        }
+        grp = grp + 1
+    }
+}
+
+fn g_adamw_f32(w: *f64, grad: *f64, m: *f64, v: *f64, n: i64, step: i64, lr: f64, wd: f64) {
+    let b1: f64 = 0.9
+    let b2: f64 = 0.999
+    let eps: f64 = 1e-8
+    let bc1 = 1.0 - g_pow_int(b1, step)
+    let bc2 = 1.0 - g_pow_int(b2, step)
+    var i: i64 = 0
+    while i < n {
+        m[i] = b1 * m[i] + (1.0 - b1) * grad[i]
+        v[i] = b2 * v[i] + (1.0 - b2) * grad[i] * grad[i]
+        let mh = m[i] / bc1
+        let vh = v[i] / bc2
+        w[i] = w[i] - lr * (mh / (@sqrt(vh) + eps) + wd * w[i])
+        i = i + 1
+    }
+}
+
+fn g_adam8(w: *f64, grad: *f64, os: *u8, n: i64, g: i64, step: i64, lr: f64, wd: f64) {
+    let mq = @ptr_add(os, OS_MQ) as *i8
+    let vq = @ptr_add(os, OS_VQ) as *i8
+    let ms = @ptr_add(os, OS_MS) as *f64
+    let vs = @ptr_add(os, OS_VS) as *f64
+    let rngp = @ptr_add(os, OS_RNG) as *i64
+    let mb = @ptr_add(os, OS_M) as *f64
+    let vb = @ptr_add(os, OS_V) as *f64
+    g_dequant8(mq, ms, n, g, mb)
+    g_dequant8(vq, vs, n, g, vb)
+    g_adamw_f32(w, grad, mb, vb, n, step, lr, wd)
+    g_quant8(mb, n, g, mq, ms, rngp)
+    g_quant8(vb, n, g, vq, vs, rngp)
+}
+
+// Parallel matrix-vector over the 16 work-group lanes: out[r] = dot(M row r, x).
+// Each lane computes rows r = lid, lid+16, ...; the per-row accumulation order
+// is identical to g_mv.
+fn gp_mv(M: *f64, rows: i64, cols: i64, x: *f64, out: *f64, lid: i64) {
+    var r: i64 = lid
+    while r < rows {
+        out[r] = g_dot(g_at(M, r * cols), x, cols)
+        r = r + G_L
+    }
+}
+
+// Parallel transpose matrix-vector: out[c] = sum_r x[r] * M[r*cols+c].
+// Columns are split over lanes; the r order matches g_mtv.
+fn gp_mtv(M: *f64, rows: i64, cols: i64, x: *f64, out: *f64, lid: i64) {
+    var c: i64 = lid
+    while c < cols {
+        var acc: f64 = 0.0
+        var r: i64 = 0
+        while r < rows {
+            acc = acc + x[r] * M[r * cols + c]
+            r = r + 1
+        }
+        out[c] = acc
+        c = c + G_L
+    }
+}
+
+// Work-group parallel ARH mix: 16 lanes share one sequence's scratch.
+// Lane 0..3 form the four 1-row KV projections, lane r reflects state row r,
+// lane i computes one element of the 16-wide attention output.
+fn gp_arh_mix(w: *f64, it: *f64, l: i64, lid: i64) {
+    let h = g_at(it, S_H)
+    let mixbuf = g_at(it, S_MIXBUF)
+    let k1 = g_at(it, S_K1)
+    let k2 = g_at(it, S_K2)
+    let v1 = g_at(it, S_V1)
+    let v2 = g_at(it, S_V2)
+    let bc = g_at(it, S_BC)
+    var hd: i64 = 0
+    while hd < GH {
+        let base = ((l * GH + hd) * 4) * GD
+        if lid == 0 {
+            k1[0] = g_dot16(g_at(w, W_KV + base), h)
+        }
+        if lid == 1 {
+            k2[0] = g_dot16(g_at(w, W_KV + base + GD), h)
+        }
+        if lid == 2 {
+            v1[0] = g_dot16(g_at(w, W_KV + base + 2 * GD), h)
+        }
+        if lid == 3 {
+            v2[0] = g_dot16(g_at(w, W_KV + base + 3 * GD), h)
+        }
+        if lid > 0 {
+            k1[lid] = 0.0
+            k2[lid] = 0.0
+            v1[lid] = 0.0
+            v2[lid] = 0.0
+        }
+        @barrier()
+        if lid == 0 {
+            bc[0] = @sqrt(g_dot16(k1, k1))
+        }
+        if lid == 1 {
+            bc[1] = @sqrt(g_dot16(k2, k2))
+        }
+        @barrier()
+        let n1 = bc[0]
+        let n2 = bc[1]
+        k1[lid] = k1[lid] / n1
+        k2[lid] = k2[lid] / n2
+        @barrier()
+        let stt = g_at(it, S_ARH + (l * GH + hd) * GDH * GDH)
+        let row = g_at(stt, lid * GDH)
+        let dot1 = g_dot16(row, k1)
+        let diff1 = 2.0 * (v1[lid] - dot1)
+        g_axpy16(row, diff1, k1)
+        let dot2 = g_dot16(row, k2)
+        let diff2 = 2.0 * (v2[lid] - dot2)
+        g_axpy16(row, diff2, k2)
+        @barrier()
+        var acc: f64 = 0.0
+        var r: i64 = 0
+        while r < GDH {
+            acc = acc + h[r] * stt[r * GDH + lid]
+            r = r + 1
+        }
+        mixbuf[hd * GDH + lid] = acc
+        hd = hd + 1
+    }
+    @barrier()
+    let mm = g_at(w, W_MIX + l * GD * (GH * GDH))
+    let mix = g_at(it, S_MIX)
+    let acc2 = g_dot32(g_at(mm, lid * (GH * GDH)), mixbuf)
+    mix[lid] = acc2
+    @barrier()
+}
+
+// Work-group parallel MLA mix: each 16-wide matrix product splits by output
+// element or column; FWHT/softmax keep the reference summation order.
+fn gp_mla_mix(w: *f64, it: *f64, pos: i64, lid: i64) {
+    let h = g_at(it, S_H)
+    let c = g_at(it, S_C)
+    let kraw = g_at(it, S_KRAW)
+    let q = g_at(it, S_Q)
+    let qa = g_at(it, S_QA)
+    let qr = g_at(it, S_QR)
+    let scores = g_at(it, S_SCORES)
+    let probs = g_at(it, S_APROBS)
+    let acc = g_at(it, S_ACC)
+    let v = g_at(it, S_V)
+    let mix = g_at(it, S_MIX)
+    let bc = g_at(it, S_BC)
+    let rco = g_at(w, W_RCO)
+    let rsi = g_at(w, W_RSI)
+    let kvrope = g_at(it, S_KVROPE)
+    let kvf = g_at(it, S_KVF64)
+    let kvs = g_at(it, S_KVSCALE)
+    let kvrawb = @ptr_add(it as *u8, S_KVRAW * 8) as *u8
+    let inv_sqrt = @sqrt(GD as f64)
+    let slot = pos % GMAXT
+    c[lid] = g_dot16(g_at(w, W_DKV + lid * GD), h)
+    @barrier()
+    if lid == 0 { g_fwht(c, GDC) }
+    @barrier()
+    if lid < GDR {
+        kraw[lid] = g_dot16(g_at(w, W_KR + lid * GD), h)
+    }
+    @barrier()
+    if lid < GDR / 2 {
+        let cs = rco[pos * (GDR / 2) + lid]
+        let sn = rsi[pos * (GDR / 2) + lid]
+        let a = kraw[2 * lid]
+        let b = kraw[2 * lid + 1]
+        kvrope[slot * GDR + 2 * lid] = a * cs - b * sn
+        kvrope[slot * GDR + 2 * lid + 1] = a * sn + b * cs
+    }
+    @barrier()
+    if lid == 0 {
+        var grp: i64 = 0
+        while grp < GDC / GGRP {
+            let sc = g_kv_pack(g_at(c, grp * GGRP), GGRP, @ptr_add(kvrawb, slot * (GDC / 2) + grp * (GGRP / 2)))
+            kvs[slot * (GDC / GGRP) + grp] = sc
+            grp = grp + 1
+        }
+        grp = 0
+        while grp < GDC / GGRP {
+            g_kv_unpack(@ptr_add(kvrawb, slot * (GDC / 2) + grp * (GGRP / 2)), GGRP, kvs[slot * (GDC / GGRP) + grp], g_at(kvf, slot * GDC + grp * GGRP))
+            grp = grp + 1
+        }
+    }
+    @barrier()
+    q[lid] = g_dot16(g_at(w, W_Q + lid * GD), h)
+    @barrier()
+    var qacc: f64 = 0.0
+    inline for r1 in 0..16 {
+        qacc = qacc + q[r1] * w[W_UK + r1 * GDC + lid]
+    }
+    qa[lid] = qacc
+    @barrier()
+    if lid == 0 { g_fwht(qa, GDC) }
+    @barrier()
+    if lid < GDR {
+        qr[lid] = g_dot16(g_at(w, W_QR + lid * GD), h)
+    }
+    @barrier()
+    if lid < GDR / 2 {
+        let cs = rco[pos * (GDR / 2) + lid]
+        let sn = rsi[pos * (GDR / 2) + lid]
+        let a = qr[2 * lid]
+        let b = qr[2 * lid + 1]
+        qr[2 * lid] = a * cs - b * sn
+        qr[2 * lid + 1] = a * sn + b * cs
+    }
+    @barrier()
+    var start = pos - (GMAXT - 1)
+    if start < 0 { start = 0 }
+    let nkeys = pos - start + 1
+    var u: i64 = lid
+    while u < nkeys {
+        let tau = start + u
+        let kslot = tau % GMAXT
+        scores[u] = (g_dot16(qa, g_at(kvf, kslot * GDC)) + g_dot8(qr, g_at(kvrope, kslot * GDR))) / inv_sqrt
+        u = u + G_L
+    }
+    @barrier()
+    if lid == 0 {
+        var mx = scores[0]
+        var i: i64 = 1
+        while i < nkeys {
+            if scores[i] > mx { mx = scores[i] }
+            i = i + 1
+        }
+        bc[0] = mx
+    }
+    @barrier()
+    let mx2 = bc[0]
+    u = lid
+    while u < nkeys {
+        probs[u] = g_exp(scores[u] - mx2)
+        u = u + G_L
+    }
+    @barrier()
+    if lid == 0 {
+        var sum: f64 = 0.0
+        var i: i64 = 0
+        while i < nkeys {
+            sum = sum + probs[i]
+            i = i + 1
+        }
+        bc[1] = sum
+    }
+    @barrier()
+    let sum2 = bc[1]
+    u = lid
+    while u < nkeys {
+        probs[u] = probs[u] / sum2
+        u = u + G_L
+    }
+    @barrier()
+    var a2: f64 = 0.0
+    var u2: i64 = 0
+    while u2 < nkeys {
+        let kslot = (start + u2) % GMAXT
+        a2 = a2 + probs[u2] * kvf[kslot * GDC + lid]
+        u2 = u2 + 1
+    }
+    acc[lid] = a2
+    @barrier()
+    if lid == 0 { g_fwht(acc, GDC) }
+    @barrier()
+    v[lid] = g_dot16(g_at(w, W_UV + lid * GDC), acc)
+    @barrier()
+    mix[lid] = g_dot16(g_at(w, W_O + lid * GDC), v)
+    @barrier()
+}
+
+// Work-group parallel FFN: Monarch-2 blocks, router/MoE, expert + shared
+// projections, all one output element per lane and the same merge order.
+fn gp_ffn(w: *f64, p: *f64, it: *f64, l: i64, lid: i64) {
+    let mix = g_at(it, S_MIX)
+    let dense = g_at(it, S_DENSE)
+    let rl = g_at(it, S_RL)
+    let idx = g_ij(it, S_IDX)
+    let wts = g_at(it, S_WTS)
+    let mo = g_at(it, S_MO)
+    let out = g_at(it, S_F)
+    let z1 = g_at(it, S_Z1)
+    let zn = g_at(it, S_ZN)
+    let zp = g_at(it, S_ZP)
+    let m2o = g_at(it, S_M2OUT)
+    let mb = GB * GB * GB
+    let M1 = g_at(w, W_MONARCH + (l * 2) * mb)
+    let M2 = g_at(w, W_MONARCH + (l * 2 + 1) * mb)
+    let gamma = g_at(w, W_GAMMA + l * GD)
+    let blk = lid / GB
+    let rr = lid % GB
+    var acc: f64 = 0.0
+    inline for cc in 0..4 {
+        acc = acc + M1[lid * GB + cc] * mix[blk * GB + cc]
+    }
+    z1[lid] = acc
+    @barrier()
+    var ss: f64 = 0.0
+    inline for c2 in 0..4 {
+        ss = ss + z1[blk * GB + c2] * z1[blk * GB + c2]
+    }
+    let inv = 1.0 / @sqrt(ss / (GB as f64) + 1e-6)
+    zn[lid] = z1[lid] * inv * gamma[lid]
+    @barrier()
+    zp[lid] = zn[rr * GB + blk]
+    @barrier()
+    var acc2: f64 = 0.0
+    inline for c2 in 0..4 {
+        acc2 = acc2 + M2[lid * GB + c2] * zp[blk * GB + c2]
+    }
+    m2o[lid] = acc2
+    @barrier()
+    dense[lid] = m2o[rr * GB + blk]
+    @barrier()
+    if lid < GE {
+        rl[lid] = g_dot16(g_at(w, W_ROUTER + l * GE * GD + lid * GD), mix)
+    }
+    @barrier()
+    if lid == 0 {
+        g_moe_route(rl, g_at(w, W_BIAS + l * GE), idx, wts, it)
+    }
+    @barrier()
+    var s: i64 = 0
+    while s < GK {
+        let e = idx[s]
+        let ws = wts[s]
+        let exv = g_dot16(g_at(p, P_EXPERT + (l * GE + e) * GD * GD + lid * GD), mix)
+        if s == 0 {
+            mo[lid] = ws * exv
+        } else {
+            mo[lid] = mo[lid] + ws * exv
+        }
+        s = s + 1
+    }
+    let shv = g_dot16(g_at(p, P_SHARED + l * GD * GD + lid * GD), mix)
+    out[lid] = dense[lid] + mo[lid] + shv
+    @barrier()
+}
+
+// Work-group parallel SLERP residual + sphere readout, one element per lane.
+fn gp_slerp_read(p: *f64, w: *f64, it: *f64, l: i64, lid: i64) {
+    let h = g_at(it, S_H)
+    let f = g_at(it, S_F)
+    let rin = g_at(it, S_RIN)
+    let r = g_at(it, S_R)
+    let tmp = g_at(it, S_TMP)
+    let alpha = g_at(w, W_ALPHA)
+    let bc = g_at(it, S_BC)
+    let sc = @sqrt(GD as f64)
+    if lid == 0 {
+        bc[0] = @sqrt(g_dot16(f, f))
+    }
+    @barrier()
+    let nf = bc[0]
+    let fd = sc * f[lid] / nf
+    tmp[lid] = h[lid] + alpha[lid] * (fd - h[lid])
+    @barrier()
+    if lid == 0 {
+        bc[0] = @sqrt(g_dot16(tmp, tmp))
+    }
+    @barrier()
+    let nt = bc[0]
+    h[lid] = sc * tmp[lid] / nt
+    @barrier()
+    rin[l * GD + lid] = h[lid]
+    r[lid] = g_dot16(g_at(p, P_READ + l * GD * GD + lid * GD), h)
+    @barrier()
+    if lid == 0 {
+        bc[0] = @sqrt(g_dot16(r, r))
+    }
+    @barrier()
+    let rn = bc[0]
+    h[lid] = r[lid] * sc / rn
+    @barrier()
+}
+
+// Work-group parallel LM head + softmax cross-entropy + head backward.
+// Row max/exp split over lanes; the probability sum stays in reference order
+// (lane 0), so the loss and all gradients match the CPU build bit-for-bit.
+fn gp_head(p: *f64, it: *f64, target: i64, lid: i64) -> f64 {
+    let h = g_at(it, S_H)
+    let logits = g_at(it, S_LOGITS)
+    let probs = g_at(it, S_PROBS)
+    let delta = g_at(it, S_DELTA)
+    let bc = g_at(it, S_BC)
+    let grad = g_at(it, S_GRAD)
+    let g_head = g_at(grad, P_HEAD)
+    var r: i64 = lid
+    while r < GV {
+        logits[r] = g_dot16(g_at(p, r * GD), h)
+        r = r + G_L
+    }
+    @barrier()
+    var best = logits[lid]
+    r = lid + G_L
+    while r < GV {
+        if logits[r] > best { best = logits[r] }
+        r = r + G_L
+    }
+    bc[lid] = best
+    @barrier()
+    if lid == 0 {
+        var mx = bc[0]
+        var i: i64 = 1
+        while i < G_L {
+            if bc[i] > mx { mx = bc[i] }
+            i = i + 1
+        }
+        bc[0] = mx
+    }
+    @barrier()
+    let mx2 = bc[0]
+    r = lid
+    while r < GV {
+        probs[r] = g_exp(logits[r] - mx2)
+        r = r + G_L
+    }
+    @barrier()
+    var loss_t: f64 = 0.0
+    if lid == 0 {
+        var psum: f64 = 0.0
+        var vi: i64 = 0
+        while vi < GV {
+            psum = psum + probs[vi]
+            vi = vi + 1
+        }
+        loss_t = mx2 + g_log(psum) - logits[target]
+        bc[1] = 1.0 / psum
+    }
+    @barrier()
+    let inv_psum = bc[1]
+    r = lid
+    while r < GV {
+        probs[r] = probs[r] * inv_psum
+        r = r + G_L
+    }
+    @barrier()
+    if lid == 0 {
+        probs[target] = probs[target] - 1.0
+    }
+    @barrier()
+    var acc: f64 = 0.0
+    var vi2: i64 = 0
+    while vi2 < GV {
+        acc = acc + probs[vi2] * p[vi2 * GD + lid]
+        acc = acc + probs[vi2 + 1] * p[(vi2 + 1) * GD + lid]
+        acc = acc + probs[vi2 + 2] * p[(vi2 + 2) * GD + lid]
+        acc = acc + probs[vi2 + 3] * p[(vi2 + 3) * GD + lid]
+        vi2 = vi2 + 4
+    }
+    delta[lid] = acc
+    let h_lid = h[lid]
+    var v: i64 = 0
+    while v < GV {
+        let ghe = g_at(g_head, v * GD + lid)
+        ghe[0] = ghe[0] + probs[v] * h_lid
+        v = v + 1
+    }
+    return loss_t
+}
+
+// Work-group parallel backward for one layer: re-route, route counts, expert
+// + shared gradients (row lid), transpose readout gradient, readout weight
+// gradient, then delta <- delta2.
+fn gp_back_layer(p: *f64, w: *f64, it: *f64, ll: i64, lid: i64) {
+    let lin = g_at(it, S_LIN)
+    let rin = g_at(it, S_RIN)
+    let delta = g_at(it, S_DELTA)
+    let delta2 = g_at(it, S_DELTA2)
+    let rl = g_at(it, S_RL)
+    let idx = g_ij(it, S_IDX)
+    let wts = g_at(it, S_WTS)
+    let counts = g_ij(it, S_COUNTS)
+    let grad = g_at(it, S_GRAD)
+    let g_read = g_at(grad, P_READ)
+    let g_shared = g_at(grad, P_SHARED)
+    let g_expert = g_at(grad, P_EXPERT)
+    if lid < GE {
+        rl[lid] = g_dot16(g_at(w, W_ROUTER + ll * GE * GD + lid * GD), g_at(lin, ll * GD))
+    }
+    @barrier()
+    if lid == 0 {
+        g_moe_route(rl, g_at(w, W_BIAS + ll * GE), idx, wts, it)
+        var s: i64 = 0
+        while s < GK {
+            let e = idx[s]
+            counts[ll * GE + e] = counts[ll * GE + e] + 1
+            s = s + 1
+        }
+    }
+    @barrier()
+    let d_lid = delta[lid]
+    var r3: i64 = 0
+    while r3 < GD {
+        let lin_r = lin[ll * GD + r3]
+        var s2: i64 = 0
+        while s2 < GK {
+            let e = idx[s2]
+            let gs = wts[s2] * lin_r
+            let ge = g_at(g_expert, ((ll * GE + e) * GD + r3) * GD + lid)
+            ge[0] = ge[0] + gs * d_lid
+            s2 = s2 + 1
+        }
+        let gsh = g_at(g_shared, (ll * GD + r3) * GD + lid)
+        gsh[0] = gsh[0] + lin_r * d_lid
+        let gre = g_at(g_read, (ll * GD + r3) * GD + lid)
+        gre[0] = gre[0] + rin[ll * GD + r3] * d_lid
+        r3 = r3 + 1
+    }
+    var acc: f64 = 0.0
+    inline for r in 0..16 {
+        acc = acc + delta[r] * p[P_READ + ll * GD * GD + r * GD + lid]
+    }
+    delta2[lid] = acc
+    @barrier()
+    delta[lid] = delta2[lid]
+    @barrier()
+}
+
+// One work-group (16 lanes) per sequence: full local-PC gradient for `slen`
+// tokens. Lane lid owns vector element lid and matrix row/column lid, so the
+// row/head/expert work is spread across the work-group lanes while every
+// per-element accumulation keeps the reference order.
+@kernel
+fn kg_seq_grad(p: *f64, w: *f64, st: *f64, toks: *i64, losses: *f64, n_items: i64, slen: i64) -> void {
+    let item = @group_id()
+    if item >= n_items { return }
+    let lid = @local_id()
+    let it = g_at(st, item * ITEM_STRIDE)
+    let arh = g_at(it, S_ARH)
+    var rk: i64 = lid
+    while rk < GL * GH * GDH {
+        var c: i64 = 0
+        let rr = rk % GDH
+        while c < GDH {
+            if c == rr {
+                arh[rk * GDH + c] = 1.0
+            } else {
+                arh[rk * GDH + c] = 0.0
+            }
+            c = c + 1
+        }
+        rk = rk + G_L
+    }
+    let counts = g_ij(it, S_COUNTS)
+    if lid < GL * GE {
+        counts[lid] = 0
+    }
+    let grad = g_at(it, S_GRAD)
+    var gi: i64 = lid
+    while gi < GN_PARAMS {
+        grad[gi] = 0.0
+        gi = gi + G_L
+    }
+    @barrier()
+    let h = g_at(it, S_H)
+    let lin = g_at(it, S_LIN)
+    var loss_sum: f64 = 0.0
+    var t: i64 = 0
+    while t < slen - 1 {
+        let tok = toks[item * slen + t]
+        let target = toks[item * slen + t + 1]
+        h[lid] = w[tok * GD + lid]
+        var l: i64 = 0
+        while l < GL {
+            lin[l * GD + lid] = h[lid]
+            @barrier()
+            if l % 4 == 3 {
+                gp_mla_mix(w, it, t, lid)
+            } else {
+                gp_arh_mix(w, it, l, lid)
+            }
+            gp_ffn(w, p, it, l, lid)
+            gp_slerp_read(p, w, it, l, lid)
+            l = l + 1
+        }
+        let loss_t = gp_head(p, it, target, lid)
+        if lid == 0 {
+            loss_sum = loss_sum + loss_t
+        }
+        var ll: i64 = GL
+        while ll > 0 {
+            ll = ll - 1
+            gp_back_layer(p, w, it, ll, lid)
+        }
+        t = t + 1
+    }
+    if lid == 0 {
+        losses[item] = loss_sum / ((slen - 1) as f64)
+    }
+}
+
+// One work-item per parameter: average the per-sequence gradients of the
+// batch into grad_out (divide by total token transitions).
+@kernel
+fn kg_reduce_grad(st: *f64, grad_out: *f64, n_items: i64, slen: i64) -> void {
+    let idx = @work_item_id()
+    if idx >= GN_PARAMS { return }
+    var acc: f64 = 0.0
+    var b: i64 = 0
+    while b < n_items {
+        let gb = g_at(st, b * ITEM_STRIDE + S_GRAD + idx)
+        acc = acc + gb[0]
+        b = b + 1
+    }
+    grad_out[idx] = acc / ((n_items * (slen - 1)) as f64)
+}
+
+// Deterministic per-(step, group, phase) RNG seed for stochastic rounding,
+// so the 171 optimizer groups run in parallel without sharing a state.
+fn g_seed_state(seed: i64, step: i64, grp: i64, phase: i64) -> i64 {
+    var s: u64 = seed as u64
+    s = s + (step as u64) * G_SP_GOLDEN
+    s = s ^ ((grp as u64) << 17) ^ (phase as u64)
+    s = s + G_SP_GOLDEN
+    var z: u64 = s
+    z = (z ^ (z >> 30)) * G_SP_MIX1
+    z = (z ^ (z >> 27)) * G_SP_MIX2
+    z = z ^ (z >> 31)
+    return (z >> 1) as i64
+}
+
+// 8-bit SR quantization of one 64-value group (scale = max_abs / 127).
+fn g_quant_group(x: *f64, q: *i8, scale_out: *f64, rngp: *i64, g: i64) {
+    var m0: f64 = 0.0
+    var i: i64 = 0
+    while i < g {
+        let a = g_abs(x[i])
+        if a > m0 { m0 = a }
+        i = i + 1
+    }
+    var scale = 1.0
+    if m0 != 0.0 { scale = m0 / 127.0 }
+    scale_out[0] = scale
+    i = 0
+    while i < g {
+        let xq = x[i] / scale
+        let fl = @floor(xq)
+        var qv = fl as i64
+        if g_rng_unit(rngp) < xq - fl { qv = qv + 1 }
+        if qv > 127 { qv = 127 }
+        if qv < -127 { qv = -127 }
+        q[i] = qv as i8
+        i = i + 1
+    }
+}
+
+// One work-item per 64-value optimizer group: dequantize the 8-bit moments,
+// apply the WSD + AdamW update, and requantize with stochastic rounding.
+// meta[0..8]: n_items, slen, step (0-based), total, warmup, decay_start,
+// bits(lr_max), bits(lr_min), bits(wd).
+@kernel
+fn kg_apply_step(p: *f64, grad: *f64, w: *f64, os: *u8, meta: *i64) -> void {
+    let grp = @work_item_id()
+    if grp >= GN_PARAMS / GG { return }
+    let step = meta[2]
+    let total = meta[3]
+    let warmup = meta[4]
+    let decay_start = meta[5]
+    let lr_max = @f64_from_bits(meta[6])
+    let lr_min = @f64_from_bits(meta[7])
+    let wd = @f64_from_bits(meta[8])
+    let lr = g_wsd_lr(step + 1, total, warmup, decay_start, lr_max, lr_min)
+    let base = grp * GG
+    let mq = @ptr_add(os, OS_MQ + base) as *i8
+    let vq = @ptr_add(os, OS_VQ + base) as *i8
+    let ms = @ptr_add(os, OS_MS + grp * 8) as *f64
+    let vs = @ptr_add(os, OS_VS + grp * 8) as *f64
+    let mb = @ptr_add(os, OS_M + base * 8) as *f64
+    let vb = @ptr_add(os, OS_V + base * 8) as *f64
+    let seedp = @ptr_add(os, OS_RNG) as *i64
+    let seed = seedp[0]
+    let b1: f64 = 0.9
+    let b2: f64 = 0.999
+    let eps: f64 = 1e-8
+    let bc1 = 1.0 - g_pow_int(b1, step + 1)
+    let bc2 = 1.0 - g_pow_int(b2, step + 1)
+    let sm = ms[0]
+    let sv = vs[0]
+    var i: i64 = 0
+    while i < GG {
+        let gval = grad[base + i]
+        let oldm = (g_i8signed(mq[i]) as f64) * sm
+        let oldv = (g_i8signed(vq[i]) as f64) * sv
+        let mm = b1 * oldm + (1.0 - b1) * gval
+        let vv = b2 * oldv + (1.0 - b2) * gval * gval
+        let mh = mm / bc1
+        let vh = vv / bc2
+        let wv = p[base + i]
+        p[base + i] = wv - lr * (mh / (@sqrt(vh) + eps) + wd * wv)
+        mb[i] = mm
+        vb[i] = vv
+        i = i + 1
+    }
+    let rngm = @ptr_add(os, OS_RNG2 + (grp * 2) * 8) as *i64
+    rngm[0] = g_seed_state(seed, step, grp, 0)
+    g_quant_group(mb, mq, ms, rngm, GG)
+    let rngv = @ptr_add(os, OS_RNG2 + (grp * 2 + 1) * 8) as *i64
+    rngv[0] = g_seed_state(seed, step, grp, 1)
+    g_quant_group(vb, vq, vs, rngv, GG)
+}
+
+// One work-item per (layer, expert): auxiliary-loss-free MoE bias update over
+// the batch routes. Each pair owns a distinct bias slot, so the 16 updates are
+// independent and race-free.
+@kernel
+fn kg_update_bias(w: *f64, st: *f64, n_items: i64, slen: i64) -> void {
+    let idx = @work_item_id()
+    if idx >= GL * GE { return }
+    let l = idx / GE
+    let e = idx % GE
+    let avg = (((n_items * (slen - 1)) * GK) as f64) / (GE as f64)
+    var cnt: i64 = 0
+    var b2: i64 = 0
+    while b2 < n_items {
+        let itb = g_at(st, b2 * ITEM_STRIDE)
+        let cp = g_ij(itb, S_COUNTS)
+        cnt = cnt + cp[l * GE + e]
+        b2 = b2 + 1
+    }
+    let diff = avg - (cnt as f64)
+    let bp = g_at(w, W_BIAS + l * GE + e)
+    if diff > 0.0 {
+        bp[0] = bp[0] + 1e-3
+    }
+    if diff < 0.0 {
+        bp[0] = bp[0] - 1e-3
+    }
+}
+
+fn main() -> i64 {
+    return 0
+}

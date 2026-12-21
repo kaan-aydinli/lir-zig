@@ -1,0 +1,584 @@
+// Fair executed active-parameter comparison: Table 10's %9 vs %22 regime
+// (PDF Ch. 9/12, MoE active fraction) at reference scale.
+//
+// Both models have exactly the same parameter count T = F + E*B = 102400
+// and the same architecture V = 32, D = 32, E = 96, B = D^2 = 1024,
+// F = 4*B = 4096. The only difference is the routed top-k:
+//
+//   k = 5  -> active fraction (F + 5*B) / T  = 9216 / 102400 =  9.0%
+//   k = 18 -> active fraction (F + 18*B) / T = 22528 / 102400 = 22.0%
+//
+// A model that saw fewer active parameters per token would normally do
+// less work; to keep the comparison honest we execute the full expert
+// loops for both fractions and measure the actual loss trajectory rather
+// than forcing the monograph's 200 -> 140 step claim. The deterministic
+// relation c = (a*13 + b*29 + ((a^b)*5)) mod V supplies both training and
+// held-out pairs, the two runs share the same seed, pairs and AdamW
+// hyperparameters, and evaluation uses the same 256 held-out pairs.
+//
+// The tied embedding/head, sigmoid router, tanh experts and AdamW update
+// mirror the standalone prototype used during development; gradients are
+// zeroed once per batch before accumulation (the prototype's old
+// zero-per-example bug is not carried over).
+
+const PCMP_V: i64 = 32
+const PCMP_D: i64 = 32
+const PCMP_E: i64 = 96
+const PCMP_B: i64 = PCMP_D * PCMP_D
+const PCMP_F: i64 = 4 * PCMP_B
+const PCMP_T: i64 = PCMP_F + PCMP_E * PCMP_B
+const PCMP_K5: i64 = 5
+const PCMP_K18: i64 = 18
+const PCMP_NPAIRS: i64 = 2048
+const PCMP_NVAL: i64 = 256
+const PCMP_MAXK: i64 = 18
+
+struct PcmpModel {
+    p: *f64
+    m: *f64
+    v: *f64
+    g: *f64
+    step: i64
+}
+
+struct PcmpScratch {
+    x: *f64
+    r: *f64
+    s: *f64
+    order: *i64
+    w: *f64
+    zs: *f64
+    azs: *f64
+    h: *f64
+    logits: *f64
+    probs: *f64
+    dlog: *f64
+    dh: *f64
+    dx: *f64
+    dz: *f64
+    gw: *f64
+    used: *i64
+}
+
+struct PcmpData {
+    pa: *i64
+    pb: *i64
+    pc: *i64
+    npairs: i64
+    va: *i64
+    vb: *i64
+    vc: *i64
+    nval: i64
+}
+
+struct PcmpTrainCfg {
+    k: i64
+    act: i64
+    steps: i64
+    lr: f64
+    batch: i64
+    seed: i64
+    eval_every: i64
+    target: f64
+}
+
+struct PcmpTrainStats {
+    first_loss: f64
+    final_loss: f64
+    steps_to_target: i64
+}
+
+struct PcmpCompareResult {
+    params: i64
+    active9: f64
+    active22: f64
+    first9: f64
+    first22: f64
+    loss9: f64
+    loss22: f64
+    steps9: i64
+    steps22: i64
+    target: f64
+}
+
+fn pcmp_active_pct(k: i64) -> f64 {
+    return ((PCMP_F + k * PCMP_B) as f64) * 100.0 / (PCMP_T as f64)
+}
+
+fn pcmp_tanh(x: f64) -> f64 {
+    return 2.0 * kineta_sigmoid(2.0 * x) - 1.0
+}
+
+fn pcmp_act(z: f64, act: i64) -> f64 {
+    if act == 0 { return kineta_sigmoid(z) }
+    if act == 1 { return pcmp_tanh(z) }
+    if z > 0.0 { return z }
+    return 0.0
+}
+
+fn pcmp_act_deriv(z: f64, act: i64) -> f64 {
+    if act == 0 {
+        let s = kineta_sigmoid(z)
+        return s * (1.0 - s)
+    }
+    if act == 1 {
+        let t = pcmp_tanh(z)
+        return 1.0 - t * t
+    }
+    if z > 0.0 { return 1.0 }
+    return 0.0
+}
+
+fn pcmp_pow(base: f64, e: i64) -> f64 {
+    var r: f64 = 1.0
+    var k: i64 = 0
+    while k < e {
+        r = r * base
+        k = k + 1
+    }
+    return r
+}
+
+fn pcmp_make_pairs(pa: *i64, pb: *i64, pc: *i64, n: i64, seed: i64) {
+    var rng: i64 = seed
+    var i: i64 = 0
+    while i < n {
+        let a = kineta_rng_below(&rng, PCMP_V)
+        let b = kineta_rng_below(&rng, PCMP_V)
+        let c = (a * 13 + b * 29 + ((a ^ b) * 5)) % PCMP_V
+        pa[i] = a
+        pb[i] = b
+        pc[i] = c
+        i = i + 1
+    }
+}
+
+fn pcmp_model_init(mo: *PcmpModel, seed: i64) {
+    mo.p = @malloc(8 * PCMP_T) as *f64
+    mo.m = @malloc(8 * PCMP_T) as *f64
+    mo.v = @malloc(8 * PCMP_T) as *f64
+    mo.g = @malloc(8 * PCMP_T) as *f64
+    var rng: i64 = seed
+    var i: i64 = 0
+    while i < PCMP_T {
+        mo.p[i] = (kineta_rng_unit(&rng) * 2.0 - 1.0) * 0.08
+        mo.m[i] = 0.0
+        mo.v[i] = 0.0
+        mo.g[i] = 0.0
+        i = i + 1
+    }
+    mo.step = 0
+}
+
+fn pcmp_model_free(mo: *PcmpModel) {
+    @free(mo.p as *u8)
+    @free(mo.m as *u8)
+    @free(mo.v as *u8)
+    @free(mo.g as *u8)
+}
+
+fn pcmp_scratch_make() -> PcmpScratch {
+    return PcmpScratch {
+        x: @malloc(8 * PCMP_D) as *f64,
+        r: @malloc(8 * PCMP_E) as *f64,
+        s: @malloc(8 * PCMP_E) as *f64,
+        order: @malloc(8 * PCMP_MAXK) as *i64,
+        w: @malloc(8 * PCMP_MAXK) as *f64,
+        zs: @malloc(8 * PCMP_MAXK * PCMP_D) as *f64,
+        azs: @malloc(8 * PCMP_MAXK * PCMP_D) as *f64,
+        h: @malloc(8 * PCMP_D) as *f64,
+        logits: @malloc(8 * PCMP_V) as *f64,
+        probs: @malloc(8 * PCMP_V) as *f64,
+        dlog: @malloc(8 * PCMP_V) as *f64,
+        dh: @malloc(8 * PCMP_D) as *f64,
+        dx: @malloc(8 * PCMP_D) as *f64,
+        dz: @malloc(8 * PCMP_D) as *f64,
+        gw: @malloc(8 * PCMP_MAXK) as *f64,
+        used: @malloc(8 * PCMP_E) as *i64
+    }
+}
+
+fn pcmp_scratch_free(sc: *PcmpScratch) {
+    @free(sc.x as *u8)
+    @free(sc.r as *u8)
+    @free(sc.s as *u8)
+    @free(sc.order as *u8)
+    @free(sc.w as *u8)
+    @free(sc.zs as *u8)
+    @free(sc.azs as *u8)
+    @free(sc.h as *u8)
+    @free(sc.logits as *u8)
+    @free(sc.probs as *u8)
+    @free(sc.dlog as *u8)
+    @free(sc.dh as *u8)
+    @free(sc.dx as *u8)
+    @free(sc.dz as *u8)
+    @free(sc.gw as *u8)
+    @free(sc.used as *u8)
+}
+
+// Forward (and optionally accumulate dL/dp) for one (a, b) -> c example.
+fn pcmp_forward(mo: *PcmpModel, sc: *PcmpScratch, t0: i64, t1: i64, tgt: i64, k: i64, act: i64, dograd: i64) -> f64 {
+    let p = mo.p
+    var d: i64 = 0
+    while d < PCMP_D {
+        sc.x[d] = p[t0 * PCMP_D + d] + p[t1 * PCMP_D + d]
+        d = d + 1
+    }
+    // Sigmoid router.
+    var e: i64 = 0
+    while e < PCMP_E {
+        var acc: f64 = 0.0
+        let rb = PCMP_V * PCMP_D + e * PCMP_D
+        d = 0
+        while d < PCMP_D {
+            acc = acc + p[rb + d] * sc.x[d]
+            d = d + 1
+        }
+        sc.r[e] = acc
+        sc.s[e] = kineta_sigmoid(acc)
+        e = e + 1
+    }
+    @memset(sc.used as *u8, 0, 8 * PCMP_E)
+    var j: i64 = 0
+    while j < k {
+        var best: i64 = 0
+        var bv: f64 = -1e300
+        e = 0
+        while e < PCMP_E {
+            if sc.used[e] == 0 and sc.s[e] > bv {
+                bv = sc.s[e]
+                best = e
+            }
+            e = e + 1
+        }
+        sc.used[best] = 1
+        sc.order[j] = best
+        j = j + 1
+    }
+    var ssum: f64 = 0.0
+    j = 0
+    while j < k {
+        ssum = ssum + sc.s[sc.order[j]]
+        j = j + 1
+    }
+    j = 0
+    while j < k {
+        sc.w[j] = sc.s[sc.order[j]] / ssum
+        j = j + 1
+    }
+    d = 0
+    while d < PCMP_D {
+        sc.h[d] = sc.x[d]
+        d = d + 1
+    }
+    // Routed tanh experts.
+    j = 0
+    while j < k {
+        let ex = sc.order[j]
+        let base = PCMP_F + ex * PCMP_B
+        var o: i64 = 0
+        while o < PCMP_D {
+            var acc: f64 = 0.0
+            let row = base + o * PCMP_D
+            d = 0
+            while d < PCMP_D {
+                acc = acc + p[row + d] * sc.x[d]
+                d = d + 1
+            }
+            sc.zs[j * PCMP_D + o] = acc
+            let a = pcmp_act(acc, act)
+            sc.azs[j * PCMP_D + o] = a
+            sc.h[o] = sc.h[o] + sc.w[j] * a
+            o = o + 1
+        }
+        j = j + 1
+    }
+    // Tied embedding / LM head softmax cross-entropy.
+    var mx: f64 = -1e300
+    var vv: i64 = 0
+    while vv < PCMP_V {
+        var acc: f64 = 0.0
+        d = 0
+        while d < PCMP_D {
+            acc = acc + p[vv * PCMP_D + d] * sc.h[d]
+            d = d + 1
+        }
+        sc.logits[vv] = acc
+        if acc > mx { mx = acc }
+        vv = vv + 1
+    }
+    var sm: f64 = 0.0
+    vv = 0
+    while vv < PCMP_V {
+        sc.probs[vv] = kineta_exp(sc.logits[vv] - mx)
+        sm = sm + sc.probs[vv]
+        vv = vv + 1
+    }
+    vv = 0
+    while vv < PCMP_V {
+        sc.probs[vv] = sc.probs[vv] / sm
+        vv = vv + 1
+    }
+    let loss = mx + kineta_log(sm) - sc.logits[tgt]
+    if dograd == 0 { return loss }
+    let g = mo.g
+    vv = 0
+    while vv < PCMP_V {
+        sc.dlog[vv] = sc.probs[vv]
+        vv = vv + 1
+    }
+    sc.dlog[tgt] = sc.dlog[tgt] - 1.0
+    d = 0
+    while d < PCMP_D {
+        sc.dh[d] = 0.0
+        d = d + 1
+    }
+    vv = 0
+    while vv < PCMP_V {
+        let gv = sc.dlog[vv]
+        if gv != 0.0 {
+            d = 0
+            while d < PCMP_D {
+                g[vv * PCMP_D + d] = g[vv * PCMP_D + d] + gv * sc.h[d]
+                sc.dh[d] = sc.dh[d] + gv * p[vv * PCMP_D + d]
+                d = d + 1
+            }
+        }
+        vv = vv + 1
+    }
+    d = 0
+    while d < PCMP_D {
+        sc.dx[d] = sc.dh[d]
+        d = d + 1
+    }
+    j = 0
+    while j < k {
+        let ex = sc.order[j]
+        let base = PCMP_F + ex * PCMP_B
+        var sdot: f64 = 0.0
+        var o: i64 = 0
+        while o < PCMP_D {
+            sdot = sdot + sc.dh[o] * sc.azs[j * PCMP_D + o]
+            o = o + 1
+        }
+        sc.gw[j] = sdot
+        let wj = sc.w[j]
+        o = 0
+        while o < PCMP_D {
+            let der = pcmp_act_deriv(sc.zs[j * PCMP_D + o], act)
+            sc.dz[o] = wj * sc.dh[o] * der
+            o = o + 1
+        }
+        o = 0
+        while o < PCMP_D {
+            let gv = sc.dz[o]
+            if gv != 0.0 {
+                let row = base + o * PCMP_D
+                d = 0
+                while d < PCMP_D {
+                    g[row + d] = g[row + d] + gv * sc.x[d]
+                    d = d + 1
+                }
+            }
+            o = o + 1
+        }
+        d = 0
+        while d < PCMP_D {
+            var acc: f64 = 0.0
+            o = 0
+            while o < PCMP_D {
+                acc = acc + p[base + o * PCMP_D + d] * sc.dz[o]
+                o = o + 1
+            }
+            sc.dx[d] = sc.dx[d] + acc
+            d = d + 1
+        }
+        j = j + 1
+    }
+    var mgw: f64 = 0.0
+    j = 0
+    while j < k {
+        mgw = mgw + sc.gw[j] * sc.w[j]
+        j = j + 1
+    }
+    j = 0
+    while j < k {
+        let ex = sc.order[j]
+        let ds = (sc.gw[j] - mgw) / ssum
+        let dr = ds * sc.s[ex] * (1.0 - sc.s[ex])
+        let rb = PCMP_V * PCMP_D + ex * PCMP_D
+        d = 0
+        while d < PCMP_D {
+            g[rb + d] = g[rb + d] + dr * sc.x[d]
+            sc.dx[d] = sc.dx[d] + dr * p[rb + d]
+            d = d + 1
+        }
+        j = j + 1
+    }
+    d = 0
+    while d < PCMP_D {
+        g[t0 * PCMP_D + d] = g[t0 * PCMP_D + d] + sc.dx[d]
+        g[t1 * PCMP_D + d] = g[t1 * PCMP_D + d] + sc.dx[d]
+        d = d + 1
+    }
+    return loss
+}
+
+fn pcmp_eval(mo: *PcmpModel, sc: *PcmpScratch, va: *i64, vb: *i64, vc: *i64, n: i64, k: i64, act: i64) -> f64 {
+    var sum: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        sum = sum + pcmp_forward(mo, sc, va[i], vb[i], vc[i], k, act, 0)
+        i = i + 1
+    }
+    return sum / (n as f64)
+}
+
+fn pcmp_train_one(dat: *PcmpData, cfg: *PcmpTrainCfg) -> PcmpTrainStats {
+    var mo = PcmpModel { p: 0 as *f64, m: 0 as *f64, v: 0 as *f64, g: 0 as *f64, step: 0 }
+    pcmp_model_init(&mo, cfg.seed)
+    var sc = pcmp_scratch_make()
+    let first = pcmp_eval(&mo, &sc, dat.va, dat.vb, dat.vc, dat.nval, cfg.k, cfg.act)
+    var last_eval = first
+    var hit: i64 = -1
+    var rng: i64 = cfg.seed + 999
+    var step: i64 = 1
+    while step <= cfg.steps {
+        @memset(mo.g as *u8, 0, 8 * PCMP_T)
+        var bi: i64 = 0
+        while bi < cfg.batch {
+            let idx = kineta_rng_below(&rng, dat.npairs)
+            let _dummy = pcmp_forward(&mo, &sc, dat.pa[idx], dat.pb[idx], dat.pc[idx], cfg.k, cfg.act, 1)
+            bi = bi + 1
+        }
+        let bc1 = 1.0 - pcmp_pow(0.9, step)
+        let bc2 = 1.0 - pcmp_pow(0.999, step)
+        let inv = 1.0 / (cfg.batch as f64)
+        var i: i64 = 0
+        while i < PCMP_T {
+            let gi = mo.g[i] * inv
+            mo.m[i] = 0.9 * mo.m[i] + 0.1 * gi
+            mo.v[i] = 0.999 * mo.v[i] + 0.001 * gi * gi
+            mo.p[i] = mo.p[i] - cfg.lr * ((mo.m[i] / bc1) / (@sqrt(mo.v[i] / bc2) + 1e-8))
+            i = i + 1
+        }
+        mo.step = step
+        let should_eval = (step == cfg.steps) or (cfg.eval_every > 0 and step % cfg.eval_every == 0)
+        if should_eval {
+            last_eval = pcmp_eval(&mo, &sc, dat.va, dat.vb, dat.vc, dat.nval, cfg.k, cfg.act)
+            if hit < 0 and last_eval <= cfg.target { hit = step }
+        }
+        step = step + 1
+    }
+    pcmp_scratch_free(&sc)
+    pcmp_model_free(&mo)
+    return PcmpTrainStats {
+        first_loss: first,
+        final_loss: last_eval,
+        steps_to_target: hit
+    }
+}
+
+fn pcmp_run(steps: i64, batch: i64, lr: f64, seed: i64, eval_every: i64, target: f64) -> PcmpCompareResult {
+    let pa = @malloc(8 * PCMP_NPAIRS) as *i64
+    let pb = @malloc(8 * PCMP_NPAIRS) as *i64
+    let pc = @malloc(8 * PCMP_NPAIRS) as *i64
+    let va = @malloc(8 * PCMP_NVAL) as *i64
+    let vb = @malloc(8 * PCMP_NVAL) as *i64
+    let vc = @malloc(8 * PCMP_NVAL) as *i64
+    pcmp_make_pairs(pa, pb, pc, PCMP_NPAIRS, seed)
+    pcmp_make_pairs(va, vb, vc, PCMP_NVAL, seed + 101)
+    var dat = PcmpData {
+        pa: pa,
+        pb: pb,
+        pc: pc,
+        npairs: PCMP_NPAIRS,
+        va: va,
+        vb: vb,
+        vc: vc,
+        nval: PCMP_NVAL
+    }
+    var c5 = PcmpTrainCfg {
+        k: PCMP_K5,
+        act: 1,
+        steps: steps,
+        lr: lr,
+        batch: batch,
+        seed: seed,
+        eval_every: eval_every,
+        target: target
+    }
+    var c18 = PcmpTrainCfg {
+        k: PCMP_K18,
+        act: 1,
+        steps: steps,
+        lr: lr,
+        batch: batch,
+        seed: seed,
+        eval_every: eval_every,
+        target: target
+    }
+    let s5 = pcmp_train_one(&dat, &c5)
+    let s18 = pcmp_train_one(&dat, &c18)
+    @free(pa as *u8) @free(pb as *u8) @free(pc as *u8)
+    @free(va as *u8) @free(vb as *u8) @free(vc as *u8)
+    return PcmpCompareResult {
+        params: PCMP_T,
+        active9: pcmp_active_pct(PCMP_K5),
+        active22: pcmp_active_pct(PCMP_K18),
+        first9: s5.first_loss,
+        first22: s18.first_loss,
+        loss9: s5.final_loss,
+        loss22: s18.final_loss,
+        steps9: s5.steps_to_target,
+        steps22: s18.steps_to_target,
+        target: target
+    }
+}
+
+// Central finite-difference check of the hand-written backward pass at four
+// coordinates (input/head, selected router row, first and last expert).
+// Returns the worst absolute gradient discrepancy.
+fn pcmp_grad_check(seed: i64) -> f64 {
+    var mo = PcmpModel { p: 0 as *f64, m: 0 as *f64, v: 0 as *f64, g: 0 as *f64, step: 0 }
+    pcmp_model_init(&mo, seed)
+    var sc = pcmp_scratch_make()
+    const T0: i64 = 1
+    const T1: i64 = 2
+    const TGT: i64 = 3
+    const K: i64 = 5
+    @memset(mo.g as *u8, 0, 8 * PCMP_T)
+    let _loss0 = pcmp_forward(&mo, &sc, T0, T1, TGT, K, 1, 1)
+    let idx = @malloc(8 * 4) as *i64
+    let ana = @malloc(8 * 4) as *f64
+    idx[0] = T0 * PCMP_D + 0
+    idx[1] = PCMP_V * PCMP_D + sc.order[0] * PCMP_D + 0
+    idx[2] = PCMP_F + sc.order[0] * PCMP_B + 0
+    idx[3] = PCMP_F + sc.order[K - 1] * PCMP_B + (PCMP_D - 1) * PCMP_D + (PCMP_D - 1)
+    var i: i64 = 0
+    while i < 4 {
+        ana[i] = mo.g[idx[i]]
+        i = i + 1
+    }
+    var worst: f64 = 0.0
+    i = 0
+    while i < 4 {
+        let at = idx[i]
+        let orig = mo.p[at]
+        const EPS: f64 = 1e-6
+        mo.p[at] = orig + EPS
+        let lp = pcmp_forward(&mo, &sc, T0, T1, TGT, K, 1, 0)
+        mo.p[at] = orig - EPS
+        let lm = pcmp_forward(&mo, &sc, T0, T1, TGT, K, 1, 0)
+        mo.p[at] = orig
+        let num = (lp - lm) / (2.0 * EPS)
+        let err = kineta_abs(num - ana[i])
+        if err > worst { worst = err }
+        i = i + 1
+    }
+    @free(idx as *u8) @free(ana as *u8)
+    pcmp_scratch_free(&sc)
+    pcmp_model_free(&mo)
+    return worst
+}

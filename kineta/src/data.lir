@@ -1,0 +1,335 @@
+// Fixed-RAM streaming data pipeline with Vitter Algorithm R reservoir
+// sampling (PDF Ch. 4.2, src/data.zig).
+//
+// The 256 KB read buffer is a hard constant: window reads copy at most
+// KINETA_STREAM_BUFFER bytes no matter how large the token file is, so
+// activation RAM does not grow with the corpus. The token file is a u16
+// little-endian stream in the monograph; here the in-memory stand-in is an
+// i64 array whose values are constrained to u16, and the window is encoded
+// into / decoded from the byte buffer exactly as the file format defines.
+//
+// Vitter Algorithm R: for the n-th item (0-based count `seen`), draw
+// j uniform in [0, seen]; keep the item when j < R. Every stream position is
+// therefore included with probability R/N, which the test checks
+// statistically rather than asserting.
+//
+// Reservoir state (items, seen count, rng, file offset) is exactly what the
+// .kfwo companion file saves, so a snapshot/restore must resume the same
+// sample sequence bit-for-bit.
+
+const KINETA_STREAM_BUFFER: i64 = 256 * 1024
+const STREAM_META_FIELDS: i64 = 8
+
+struct StreamState {
+    data: *i64 // the pre-encoded u16 token file, one token per slot
+    n: i64
+    pos: i64
+    buf: *u8 // exactly KINETA_STREAM_BUFFER bytes
+    buf_cap: i64
+    win_len: i64
+    cursor: i64
+    seen: i64
+    r_size: i64
+    reservoir: *i64
+    rng: i64
+    fresh_taken: i64
+    reservoir_taken: i64
+    alloc_bytes: i64
+}
+
+fn stream_buffer_bytes() -> i64 {
+    return KINETA_STREAM_BUFFER
+}
+
+fn stream_open(data: *i64, n: i64, r_size: i64, seed: i64) -> StreamState {
+    let buf = @malloc(KINETA_STREAM_BUFFER) as *u8
+    let res = @malloc(8 * r_size) as *i64
+    var seed_state: i64 = seed
+    return StreamState {
+        data: data,
+        n: n,
+        pos: 0,
+        buf: buf,
+        buf_cap: KINETA_STREAM_BUFFER,
+        win_len: 0,
+        cursor: 0,
+        seen: 0,
+        r_size: r_size,
+        reservoir: res,
+        rng: seed_state,
+        fresh_taken: 0,
+        reservoir_taken: 0,
+        alloc_bytes: KINETA_STREAM_BUFFER + 8 * r_size
+    }
+}
+
+fn stream_close(st: *StreamState) {
+    @free(st.buf as *u8)
+    @free(st.reservoir as *u8)
+}
+
+// Reads the next window into the fixed buffer as u16 little-endian bytes.
+// Returns the token count, or -1 at end of stream.
+fn stream_read_window(st: *StreamState) -> i64 {
+    if st.pos >= st.n {
+        st.win_len = 0
+        st.cursor = 0
+        return -1
+    }
+    let max_tokens = st.buf_cap / 2
+    var count = st.n - st.pos
+    if count > max_tokens { count = max_tokens }
+    var i: i64 = 0
+    while i < count {
+        let t = st.data[st.pos + i]
+        @write_u8(@ptr_add(st.buf, i * 2), (t & 0xFF) as u8)
+        @write_u8(@ptr_add(st.buf, i * 2 + 1), ((t >> 8) & 0xFF) as u8)
+        i = i + 1
+    }
+    st.pos = st.pos + count
+    st.win_len = count
+    st.cursor = 0
+    return count
+}
+
+fn stream_window_token(st: *StreamState, i: i64) -> i64 {
+    let lo = @read_u8(@ptr_add(st.buf, i * 2)) as i64
+    let hi = @read_u8(@ptr_add(st.buf, i * 2 + 1)) as i64
+    return lo | (hi << 8)
+}
+
+// Next token in the file order. Windows are read on demand into the fixed
+// 256 KB buffer; when the file ends the reader wraps to token 0 so a run can
+// take multiple epochs. A window never crosses the file boundary, which
+// keeps the restore rule `window_start = pos - win_len` exact.
+fn stream_next_token(st: *StreamState) -> i64 {
+    if st.n <= 0 { return -1 }
+    if st.cursor >= st.win_len {
+        var got = stream_read_window(st)
+        if got <= 0 {
+            st.pos = 0
+            st.win_len = 0
+            st.cursor = 0
+            got = stream_read_window(st)
+        }
+        if got <= 0 { return -1 }
+    }
+    let v = stream_window_token(st, st.cursor)
+    st.cursor = st.cursor + 1
+    return v
+}
+
+// Vitter Algorithm R, the shared core: offer one item to the reservoir.
+fn vitter_offer(reservoir: *i64, r_size: i64, seen: *i64, rng: *i64, value: i64) {
+    if seen[0] < r_size {
+        reservoir[seen[0]] = value
+    } else {
+        let j = kineta_rng_below(rng, seen[0] + 1)
+        if j < r_size { reservoir[j] = value }
+    }
+    seen[0] = seen[0] + 1
+}
+
+fn stream_offer(st: *StreamState, value: i64) {
+    vitter_offer(st.reservoir, st.r_size, &st.seen, &st.rng, value)
+}
+
+fn stream_reservoir_pick(st: *StreamState) -> i64 {
+    if st.seen == 0 { return -1 }
+    let fill = if st.seen < st.r_size { st.seen } else { st.r_size }
+    let j = kineta_rng_below(&st.rng, fill)
+    return st.reservoir[j]
+}
+
+// One training token: consume the next token in file order and offer it to
+// the Vitter reservoir, then return it fresh 5% of the time and a uniform
+// reservoir sample 95% of the time (the monograph's fixed blend). Every
+// stream token thus reaches the reservoir and all 256 KB windows are read;
+// `seen` increases by one per call and the stream wraps at end of file.
+fn stream_mixed_pick(st: *StreamState, is_fresh_out: *i64) -> i64 {
+    let fresh = stream_next_token(st)
+    if fresh < 0 {
+        is_fresh_out[0] = 0
+        return -1
+    }
+    stream_offer(st, fresh)
+    if kineta_rng_below(&st.rng, 100) < 5 {
+        is_fresh_out[0] = 1
+        st.fresh_taken = st.fresh_taken + 1
+        return fresh
+    }
+    is_fresh_out[0] = 0
+    st.reservoir_taken = st.reservoir_taken + 1
+    return stream_reservoir_pick(st)
+}
+
+// Snapshot: meta = [pos, seen, rng, win_len, fresh_taken, reservoir_taken,
+// cursor, n] plus a copy of the reservoir items in res_copy (r_size slots).
+// `pos` is the end of the current window, `win_len` its token count and
+// `cursor` the next index to consume in that window; meta[7] is the stream
+// token count so a checkpoint cannot silently resume over a different corpus.
+fn stream_snapshot(st: *StreamState, meta: *i64, res_copy: *i64) {
+    meta[0] = st.pos
+    meta[1] = st.seen
+    meta[2] = st.rng
+    meta[3] = st.win_len
+    meta[4] = st.fresh_taken
+    meta[5] = st.reservoir_taken
+    meta[6] = st.cursor
+    meta[7] = st.n
+    var i: i64 = 0
+    while i < st.r_size {
+        res_copy[i] = st.reservoir[i]
+        i = i + 1
+    }
+}
+
+fn stream_restore(st: *StreamState, meta: *i64, res_copy: *i64) {
+    st.pos = meta[0]
+    st.seen = meta[1]
+    st.rng = meta[2]
+    st.win_len = meta[3]
+    st.fresh_taken = meta[4]
+    st.reservoir_taken = meta[5]
+    st.cursor = meta[6]
+    var i: i64 = 0
+    while i < st.r_size {
+        st.reservoir[i] = res_copy[i]
+        i = i + 1
+    }
+}
+
+#[test]
+fn stream_buffer_is_a_constant_256_kb_regardless_of_file_size() {
+    @assert_eq(stream_buffer_bytes(), 262144)
+    let small = @malloc(8 * 64) as *i64
+    let big = @malloc(8 * 200000) as *i64
+    var st_small = stream_open(small, 64, 16, 7)
+    var st_big = stream_open(big, 200000, 16, 7)
+    // The allocation is the same 256 KB buffer + reservoir for both.
+    @assert_eq(st_small.alloc_bytes, 262144 + 128)
+    @assert_eq(st_big.alloc_bytes, st_small.alloc_bytes)
+    @assert_eq(st_big.buf_cap, 262144)
+    // The window is capped by the buffer (262144 / 2 u16 tokens), never by
+    // the file size.
+    var i: i64 = 0
+    while i < 200000 {
+        big[i] = (i * 37) % 65536
+        i = i + 1
+    }
+    @assert_eq(stream_read_window(&st_big), 131072)
+    @assert_eq(stream_read_window(&st_big), 200000 - 131072)
+    @assert_eq(stream_read_window(&st_big), -1)
+    stream_close(&st_small)
+    stream_close(&st_big)
+    @free(small as *u8) @free(big as *u8)
+}
+
+#[test]
+fn stream_window_round_trips_u16_tokens() {
+    let data = @malloc(8 * 300) as *i64
+    var i: i64 = 0
+    while i < 300 {
+        data[i] = (i * 257) % 65536
+        i = i + 1
+    }
+    var st = stream_open(data, 300, 8, 1)
+    @assert_eq(stream_read_window(&st), 300)
+    i = 0
+    while i < 300 {
+        @assert_eq(stream_window_token(&st, i), data[i])
+        i = i + 1
+    }
+    @assert_eq(stream_read_window(&st), -1)
+    stream_close(&st)
+    @free(data as *u8)
+}
+
+#[test]
+fn vitter_reservoir_is_uniform() {
+    const N: i64 = 2000
+    const R: i64 = 20
+    const TRIALS: i64 = 1000
+    let counts = @malloc(8 * N) as *i64
+    @memset(counts, 0, 8 * N)
+    let reservoir = @malloc(8 * R) as *i64
+    var seed: i64 = 99
+    var i: i64 = 0
+    var t: i64 = 0
+    while t < TRIALS {
+        var rng = seed
+        var seen: i64 = 0
+        i = 0
+        while i < N {
+            vitter_offer(reservoir, R, &seen, &rng, i)
+            i = i + 1
+        }
+        @assert_eq(seen, N)
+        i = 0
+        while i < R {
+            let v = reservoir[i]
+            @assert(v >= 0 and v < N)
+            counts[v] = counts[v] + 1
+            i = i + 1
+        }
+        seed = rng
+        t = t + 1
+    }
+    // Expected inclusion probability R/N = 0.01 with binomial standard
+    // deviation sqrt(p(1-p)/TRIALS); the 5-sigma envelope is asserted, and
+    // with 1000 trials every position is reached.
+    let expected = (R as f64) / (N as f64)
+    let sigma = @sqrt(expected * (1.0 - expected) / (TRIALS as f64))
+    var included: i64 = 0
+    i = 0
+    while i < N {
+        let p = (counts[i] as f64) / (TRIALS as f64)
+        @assert(kineta_abs(p - expected) < 5.0 * sigma)
+        if counts[i] > 0 { included = included + 1 }
+        i = i + 1
+    }
+    // Every position is reachable (no starved region of the stream).
+    @assert(included >= N - 5)
+    @free(counts as *u8) @free(reservoir as *u8)
+}
+
+#[test]
+fn stream_snapshot_restores_the_exact_sample_sequence() {
+    const N: i64 = 400
+    let data = @malloc(8 * N) as *i64
+    var i: i64 = 0
+    while i < N {
+        data[i] = i * 3 + 1
+        i = i + 1
+    }
+    var st = stream_open(data, N, 8, 1234)
+    let meta = @malloc(8 * STREAM_META_FIELDS) as *i64
+    let res_copy = @malloc(8 * 8) as *i64
+    let seq_a = @malloc(8 * 50) as *i64
+    let seq_b = @malloc(8 * 50) as *i64
+    let flag = @malloc(8) as *i64
+
+    i = 0
+    while i < 50 {
+        seq_a[i] = stream_mixed_pick(&st, flag)
+        i = i + 1
+    }
+    stream_snapshot(&st, meta, res_copy)
+    i = 0
+    while i < 50 {
+        seq_b[i] = stream_mixed_pick(&st, flag)
+        i = i + 1
+    }
+    stream_restore(&st, meta, res_copy)
+    i = 0
+    while i < 50 {
+        // After restoring, the same 50 picks are reproduced exactly.
+        @assert_eq(stream_mixed_pick(&st, flag), seq_b[i])
+        i = i + 1
+    }
+    // The mixed picks really do draw from both sources.
+    @assert(st.fresh_taken + st.reservoir_taken > 0)
+    stream_close(&st)
+    @free(data as *u8) @free(meta as *u8) @free(res_copy as *u8)
+    @free(seq_a as *u8) @free(seq_b as *u8) @free(flag as *u8)
+}

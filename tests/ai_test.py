@@ -85,7 +85,6 @@ class CatalogueTests(unittest.TestCase):
         probes = {
             "pipe": "fn main() -> i64 { return 5 |> 3 }",
             "async": "async fn f() -> i64 { return 1 }\nfn main() -> i64 { return 0 }",
-            "extern": "extern fn puts(s: string) -> i64\nfn main() -> i64 { return 0 }",
             "mod": "mod foo\nfn main() -> i64 { return 0 }",
             "unsafe": "fn main() -> i64 { unsafe { } return 0 }",
             "asm": 'fn main() -> i64 { asm("nop") return 0 }',
@@ -395,7 +394,6 @@ class DocsClaimTests(unittest.TestCase):
                 "zero-init struct": "struct P { x: i64, y: i64 }\nfn main() -> i64 { let p: P = P { } return p.x }",
                 "for &x in xs": "fn main() -> i64 { let mut a = [1,2] for &x in a { } return 0 }",
                 "vector/matrix types": "fn main() -> i64 { let m: matrix[2,2]f32 = 0 return 0 }",
-                "extern FFI": 'extern fn puts(s: string) -> i64\nfn main() -> i64 { return 0 }',
                 "method on alias": "type Meters = i64\nimpl Meters { fn d(self) -> i64 { return 1 } }\nfn main() -> i64 { return 0 }",
                 "println with a number": "fn main() -> i64 { println(42) return 0 }",
                 "inheritance": "struct A { x: i64 }\nstruct B : A { y: i64 }\nfn main() -> i64 { return 0 }",
@@ -411,6 +409,9 @@ class DocsClaimTests(unittest.TestCase):
 
             # Claims of the form "LIR supports X".
             supported = {
+                # extern "C" declarations parse and check; only a *call* needs
+                # the C11 backend's linker (see docs/LANGUAGE_REFERENCE.md).
+                "extern FFI": 'extern "C" fn puts(s: string) -> i32\nfn main() -> i64 { return 0 }',
                 "closures": "fn main() -> i64 { let k = 3 let f = |x: i64| x + k return f(4) }",
                 "multiple returns": "fn d(a: i64, b: i64) -> (i64, i64) { return (a / b, a % b) }\nfn main() -> i64 { let (q, r) = d(7, 2) return q + r }",
                 "traits and dyn dispatch": "trait T { fn m(self) -> i64 }\nstruct S { v: i64 }\nimpl T for S { fn m(self) -> i64 { return self.v } }\nfn f(x: dyn T) -> i64 { return x.m() }\nfn main() -> i64 { let s = S { v: 4 } return f(s) }",

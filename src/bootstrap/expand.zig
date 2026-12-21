@@ -135,7 +135,7 @@ const ComptimeEval = struct {
             },
             .unary_expr => {
                 const sub = self.evalExpr(n.child0, env) orelse return null;
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 return switch (sub) {
                     .int => |iv| switch (op) {
                         .plus => .{ .int = iv },
@@ -152,7 +152,7 @@ const ComptimeEval = struct {
                 };
             },
             .binary_expr => {
-                const op: TokenKind = @enumFromInt(n.op);
+                const op: TokenKind = @fromBackingInt(@intCast(n.op));
                 if (op == .and_and) {
                     const lv = self.evalExpr(n.child0, env) orelse return null;
                     const lb = switch (lv) {
@@ -332,7 +332,7 @@ const ComptimeEval = struct {
                     if (node.text_len == 0) return null;
                     const v = self.evalExpr(node.child0, env) orelse return null;
                     const name = self.ast.nodeText(st);
-                    const op: TokenKind = @enumFromInt(node.op);
+                    const op: TokenKind = @fromBackingInt(@intCast(node.op));
                     if (op == .assign) {
                         env.set(name, v);
                     } else {
@@ -624,7 +624,11 @@ fn evalComptimeAll(ast: *AST, diag: *DiagList) void {
                 offset += if (f.type_tag == .fixed_array) flen * 8 else 8;
             }
         }
-        if (!sd.is_union) sd.total_size = offset;
+        if (!sd.is_union) {
+            // Preserve an explicit `@align(N)` from the parser: the layout
+            // recompute must not shrink the padded size back.
+            sd.total_size = if (sd.align_bytes > 1) std.mem.alignForward(u32, offset, sd.align_bytes) else offset;
+        }
     }
 
     // 2. Replace comptime_expr nodes and comptime fn const initializers with literals
@@ -677,6 +681,9 @@ fn formatTypeName(ast: *const AST, t: ParsedType, buf: []u8) []const u8 {
         .u64, .usize => "u64",
         .f32 => "f32",
         .f64 => "f64",
+        .bf16 => "bf16",
+        .f16 => "f16",
+        .fp8 => "fp8",
         .bool => "bool",
         .string => "string",
         .void => "void",
@@ -693,8 +700,8 @@ fn formatTypeName(ast: *const AST, t: ParsedType, buf: []u8) []const u8 {
         .generic_inst => if (t.extra > 0 and t.extra < ast.type_desc_count) blk: {
             const td = ast.type_descs[t.extra];
             const base = ast.nodeTextSrcFrom(td.base_name.start, td.base_name.len, td.base_name.source_id);
-            var fbs = std.io.fixedBufferStream(buf);
-            const writer = fbs.writer();
+            var fbs = std.Io.Writer.fixed(buf);
+            const writer = &fbs;
             writer.writeAll(base) catch {};
             for (0..td.param_count) |pi| {
                 var arg_buf: [128]u8 = undefined;
@@ -705,7 +712,7 @@ fn formatTypeName(ast: *const AST, t: ParsedType, buf: []u8) []const u8 {
                     .elem_type = td.param_elems[pi],
                 }, &arg_buf)) catch {};
             }
-            break :blk fbs.getWritten();
+            break :blk fbs.buffered();
         } else "generic",
         .fn_ptr => "fn",
         .tuple => "tuple",
@@ -717,15 +724,15 @@ fn formatTypeName(ast: *const AST, t: ParsedType, buf: []u8) []const u8 {
 
 fn buildMangledName(ast: *AST, base: []const u8, args: []const ParsedType) TextSpan {
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const w = fbs.writer();
+    var fbs = std.Io.Writer.fixed(&buf);
+    const w = &fbs;
     w.writeAll(base) catch {};
     for (args) |a| {
         var tmp: [128]u8 = undefined;
         w.writeAll("__") catch {};
         w.writeAll(formatTypeName(ast, a, &tmp)) catch {};
     }
-    return ast.addSynthText(fbs.getWritten());
+    return ast.addSynthText(fbs.buffered());
 }
 
 fn cloneParamList(ast: *AST, head: u32) u32 {
@@ -943,7 +950,12 @@ fn instantiateGenericType(ast: *AST, base_name: []const u8, args: []const Parsed
                 offset += if (f.type_tag == .fixed_array) flen * 8 else 8;
             }
         }
-        if (!ast.struct_defs[new_si].is_union) ast.struct_defs[new_si].total_size = offset;
+        if (!ast.struct_defs[new_si].is_union) {
+            ast.struct_defs[new_si].total_size = if (ast.struct_defs[new_si].align_bytes > 1)
+                std.mem.alignForward(u32, offset, ast.struct_defs[new_si].align_bytes)
+            else
+                offset;
+        }
 
         const sd_node = ast.addNode(.struct_decl, gsd.line);
         if (sd_node != 0) {
@@ -1245,7 +1257,7 @@ fn markPatternSubtree(ast: *const AST, root: u32, marked: *[parser_mod.MAX_AST_N
     }
 }
 
-fn monomorphizeAll(ast: *AST) void {
+fn monomorphizeAll(ast: *AST, diag: *DiagList) void {
     var pass: u32 = 0;
     while (pass < 6) : (pass += 1) {
         var changed = false;
@@ -1385,7 +1397,7 @@ fn monomorphizeAll(ast: *AST) void {
                     if (gt.kind == .fn_t) {
                         const gname = ast.nodeTextSrcFrom(gt.name.start, gt.name.len, gt.name.source_id);
                         if (std.mem.eql(u8, gname, callee_name)) {
-                            var targs: [4]ParsedType = .{ParsedType{ .tag = .i64 }} ** 4;
+                            var targs: [4]ParsedType = @splat(ParsedType{ .tag = .i64 });
                             var tcount: usize = gt.param_count;
                             if ((n.flags & 32) != 0 and n.extra > 0 and n.extra < ast.type_desc_count) {
                                 const td = ast.type_descs[n.extra];
@@ -1421,6 +1433,10 @@ fn monomorphizeAll(ast: *AST) void {
                         }
                     }
                 }
+                // Value-based comptime parameters: monomorphize per value.
+                if (findFreeFnDecl(ast, callee_name)) |fd| {
+                    if (instantiateComptimeFn(ast, @intCast(i), fd, diag)) changed = true;
+                }
             }
         }
         if (!changed) break;
@@ -1436,7 +1452,7 @@ fn monomorphizeAll(ast: *AST) void {
     }
 
     // Collect match_arm pattern roots so standalone Some/Ok/Err fallback never corrupts match patterns
-    var is_match_pat: [parser_mod.MAX_AST_NODES]bool = [_]bool{false} ** parser_mod.MAX_AST_NODES;
+    var is_match_pat: [parser_mod.MAX_AST_NODES]bool = @splat(false);
     for (1..ast.count) |mi| {
         if (ast.nodes[mi].kind == .match_arm) {
             markPatternSubtree(ast, ast.nodes[mi].child0, &is_match_pat);
@@ -1534,6 +1550,7 @@ fn monomorphizeAll(ast: *AST) void {
                     .i16, .u16 => 2,
                     .i32, .u32, .f32 => 4,
                     .void, .never => 1,
+                    .struct_type => if (ty.extra > 0 and ty.extra - 1 < ast.struct_count) @max(ast.struct_defs[ty.extra - 1].align_bytes, 8) else 8,
                     else => 8,
                 };
                 n.kind = .int_literal;
@@ -1651,10 +1668,304 @@ fn synthesizeTestRunner(ast: *AST) void {
     ast.nodes[mfn].child2 = blk;
 }
 
+
+// ---------------------------------------------------------------------------
+// Value-based comptime parameters.
+//
+// `fn f(comptime N: i64, x: i64)` is monomorphized per constant value: each
+// call with a literal argument clones the function, substitutes `N` in the
+// body with the literal and drops the comptime argument. The instance is
+// named `f__c<N>` (several params join with `_`), so ordinary name resolution
+// finds it. A comptime parameter may not be shadowed by a local of the same
+// name in the body (v1 restriction, documented in `lir lang attr_comptime`).
+// ---------------------------------------------------------------------------
+
+fn findFreeFnDecl(ast: *AST, name: []const u8) ?u32 {
+    var i: u32 = 1;
+    while (i < ast.count) : (i += 1) {
+        const n = ast.nodes[i];
+        if (n.kind != .fn_decl or n.extra != 0) continue;
+        if ((n.flags & 64) != 0) continue; // generic template
+        if (std.mem.eql(u8, ast.nodeText(i), name)) return i;
+    }
+    return null;
+}
+
+fn comptimeArgValue(ast: *AST, arg_wrap: u32) ?i64 {
+    if (arg_wrap == 0 or arg_wrap >= ast.count) return null;
+    const e = ast.nodes[arg_wrap].child0;
+    if (e == 0 or e >= ast.count) return null;
+    const n = ast.nodes[e];
+    if (n.kind == .int_literal) return n.int_val;
+    if (n.kind == .unary_expr and n.child0 != 0) {
+        const op = ast.nodeText(e);
+        if (std.mem.eql(u8, op, "-")) {
+            const inner = ast.nodes[n.child0];
+            if (inner.kind == .int_literal) return -inner.int_val;
+        }
+    }
+    return null;
+}
+
+fn substComptimeValue(ast: *AST, root: u32, name_start: u32, name_len: u32, source_id: u32, value: i64) void {
+    if (root == 0 or root >= ast.count) return;
+    const n = &ast.nodes[root];
+    if (n.kind == .identifier) {
+        const t = ast.nodeTextSrcFrom(n.text_start, n.text_len, n.source_id);
+        const p = ast.nodeTextSrcFrom(name_start, name_len, source_id);
+        if (std.mem.eql(u8, t, p)) {
+            n.kind = .int_literal;
+            n.int_val = value;
+            n.flags = 0;
+            return;
+        }
+    }
+    if (n.child0 != 0) substComptimeValue(ast, n.child0, name_start, name_len, source_id, value);
+    if (n.child1 != 0) substComptimeValue(ast, n.child1, name_start, name_len, source_id, value);
+    if (n.child2 != 0) substComptimeValue(ast, n.child2, name_start, name_len, source_id, value);
+    if (ast.stmt_chains[root] != 0) substComptimeValue(ast, ast.stmt_chains[root], name_start, name_len, source_id, value);
+}
+
+fn instantiateComptimeFn(ast: *AST, call_idx: u32, gen_fn_node: u32, diag: *DiagList) bool {
+    const call_n = &ast.nodes[call_idx];
+    const base_name = ast.nodeText(gen_fn_node);
+    var ct_positions: [8]u32 = @splat(0);
+    var ct_values: [8]i64 = @splat(0);
+    var ct_count: usize = 0;
+    var ct_names: [8]TextSpan = @splat(TextSpan{});
+
+    // Match arguments to parameters by position.
+    var p = ast.nodes[gen_fn_node].child0;
+    var a = call_n.child2;
+    var pos: u32 = 0;
+    while (p != 0 and a != 0) : ({
+        p = ast.nodes[p].child1;
+        a = ast.nodes[a].child1;
+        pos += 1;
+    }) {
+        const pn = ast.nodes[p];
+        if ((pn.flags & 32) == 0) continue;
+        if (ct_count >= 8) return false;
+        const val = comptimeArgValue(ast, a);
+        if (val == null) {
+            diag.addAt(.err, ast.nodes[a].source_id, ast.nodes[a].line, ast.nodes[a].col, 1, "comptime argument must be a constant integer literal");
+            return false;
+        }
+        ct_positions[ct_count] = pos;
+        ct_values[ct_count] = val.?;
+        ct_names[ct_count] = .{ .start = pn.text_start, .len = pn.text_len, .source_id = pn.source_id };
+        ct_count += 1;
+    }
+    if (ct_count == 0) return false;
+
+    // Mangled instance name: f__c4 or f__c4_2.
+    var buf: [256]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&buf);
+    const w = &fbs;
+    w.writeAll(base_name) catch return false;
+    for (0..ct_count) |i| {
+        if (i == 0) {
+            w.writeAll("__c") catch return false;
+        } else {
+            w.writeAll("_") catch return false;
+        }
+        w.printInt(ct_values[i], 10, .lower, .{}) catch return false;
+    }
+    const mangled_sp = ast.addSynthText(fbs.buffered());
+
+    // Reuse an existing instance or clone the template.
+    var cloned: u32 = 0;
+    const mangled = ast.nodeTextSrcFrom(mangled_sp.start, mangled_sp.len, mangled_sp.source_id);
+    var i: u32 = 1;
+    while (i < ast.count) : (i += 1) {
+        if (ast.nodes[i].kind == .fn_decl and ast.nodes[i].extra == 0 and std.mem.eql(u8, ast.nodeText(i), mangled)) {
+            cloned = i;
+            break;
+        }
+    }
+    if (cloned == 0) {
+        cloned = cloneNodeSubtree(ast, gen_fn_node);
+        if (cloned == 0) {
+            ast.overflowed = true;
+            return false;
+        }
+        ast.nodes[cloned].text_start = mangled_sp.start;
+        ast.nodes[cloned].text_len = mangled_sp.len;
+        ast.nodes[cloned].source_id = mangled_sp.source_id;
+        // Substitute each comptime parameter in the body.
+        for (0..ct_count) |ci| {
+            substComptimeValue(ast, ast.nodes[cloned].child2, ct_names[ci].start, ct_names[ci].len, ct_names[ci].source_id, ct_values[ci]);
+        }
+        // Drop the comptime parameters from the instance's parameter list.
+        var prev_p: u32 = 0;
+        var pp = ast.nodes[cloned].child0;
+        while (pp != 0) {
+            const next_p = ast.nodes[pp].child1;
+            if ((ast.nodes[pp].flags & 32) != 0) {
+                if (prev_p == 0) {
+                    ast.nodes[cloned].child0 = next_p;
+                } else {
+                    ast.nodes[prev_p].child1 = next_p;
+                }
+                if (ast.nodes[cloned].int_val > 0) ast.nodes[cloned].int_val -= 1;
+            } else {
+                prev_p = pp;
+            }
+            pp = next_p;
+        }
+    }
+
+    // Rewrite the call: new callee name, comptime arguments unlinked.
+    ast.nodes[call_n.child0].text_start = mangled_sp.start;
+    ast.nodes[call_n.child0].text_len = mangled_sp.len;
+    ast.nodes[call_n.child0].source_id = mangled_sp.source_id;
+    var prev_a: u32 = 0;
+    var cur = call_n.child2;
+    var idx: u32 = 0;
+    while (cur != 0) {
+        const next_a = ast.nodes[cur].child1;
+        var drop = false;
+        for (0..ct_count) |ci| {
+            if (ct_positions[ci] == idx) drop = true;
+        }
+        if (drop) {
+            if (prev_a == 0) {
+                call_n.child2 = next_a;
+            } else {
+                ast.nodes[prev_a].child1 = next_a;
+            }
+        } else {
+            prev_a = cur;
+        }
+        cur = next_a;
+        idx += 1;
+    }
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// @async_stream(N) expr: real stream execution on an OS thread.
+//
+// `let h = @async_stream(N) expr` becomes
+//     let __as_ch_<i> = @chan_new()
+//     let h = (__as_ch_<i>, spawn { @chan_send(__as_ch_<i>, expr) })
+// and `h.wait()` (sema/IRGen) receives the value then joins the thread. The
+// stream id N is validated by the parser (1..16) and groups the work
+// logically; different streams are different threads and overlap naturally.
+// Only the let-initializer form exists (the language has no block
+// expressions to desugar other positions into).
+// ---------------------------------------------------------------------------
+
+fn asIdent(ast: *AST, text: []const u8, line: u32) u32 {
+    const sp = ast.addSynthText(text);
+    const id = ast.addNode(.identifier, line);
+    if (id == 0) {
+        ast.overflowed = true;
+        return 0;
+    }
+    ast.nodes[id].text_start = sp.start;
+    ast.nodes[id].text_len = sp.len;
+    ast.nodes[id].source_id = sp.source_id;
+    return id;
+}
+
+fn asArg(ast: *AST, expr: u32, line: u32) u32 {
+    const a = ast.addNode(.expr_stmt, line);
+    if (a == 0) {
+        ast.overflowed = true;
+        return 0;
+    }
+    ast.nodes[a].child0 = expr;
+    return a;
+}
+
+// call name(a1) or name(a1, a2); a2 == 0 means one argument.
+fn asCall(ast: *AST, name: []const u8, a1: u32, a2: u32, line: u32) u32 {
+    const id = asIdent(ast, name, line);
+    const arg1 = asArg(ast, a1, line);
+    if (a2 != 0) ast.nodes[arg1].child1 = asArg(ast, a2, line);
+    const c = ast.addNode(.call_expr, line);
+    if (c == 0) {
+        ast.overflowed = true;
+        return 0;
+    }
+    ast.nodes[c].child0 = id;
+    ast.nodes[c].child2 = arg1;
+    return c;
+}
+
+fn rewriteAsyncStreams(ast: *AST) void {
+    var i: u32 = 1;
+    while (i < ast.count) : (i += 1) {
+        const ln = &ast.nodes[i];
+        if (ln.kind != .let_stmt or ln.child0 == 0) continue;
+        if (ast.nodes[ln.child0].kind != .async_stream_expr) continue;
+        const operand = ast.nodes[ln.child0].child0;
+        const line = ln.line;
+        const h_start = ln.text_start;
+        const h_len = ln.text_len;
+        const h_src = ln.source_id;
+
+        var nb: [40]u8 = undefined;
+        const hname = std.fmt.bufPrint(&nb, "__as_ch_{d}", .{i}) catch return;
+        const ch_new = asCall(ast, "@chan_new", 0, 0, line);
+        if (ch_new == 0) return;
+        const hsp = ast.addSynthText(hname);
+        // The original let now declares the channel.
+        ln.text_start = hsp.start;
+        ln.text_len = hsp.len;
+        ln.source_id = hsp.source_id;
+        ln.child0 = ch_new;
+
+        // spawn { @chan_send(__as_ch_i, expr) }
+        const ch_send_ref = asIdent(ast, hname, line);
+        const send = asCall(ast, "@chan_send", ch_send_ref, operand, line);
+        const blk = ast.addNode(.block, line);
+        const cl = ast.addNode(.closure_expr, line);
+        const sp = ast.addNode(.spawn_expr, line);
+        if (blk == 0 or cl == 0 or sp == 0) {
+            ast.overflowed = true;
+            return;
+        }
+        ast.nodes[blk].child0 = send;
+        ast.nodes[cl].child2 = blk;
+        ast.nodes[sp].child0 = cl;
+
+        // (__as_ch_i, spawn)
+        const ch_tuple_ref = asIdent(ast, hname, line);
+        const t1 = asArg(ast, ch_tuple_ref, line);
+        const t2 = asArg(ast, sp, line);
+        ast.nodes[t1].child1 = t2;
+        const tu = ast.addNode(.tuple_lit, line);
+        if (tu == 0) {
+            ast.overflowed = true;
+            return;
+        }
+        ast.nodes[tu].child0 = t1;
+        ast.nodes[tu].int_val = 2;
+
+        // let h = tuple
+        const let2 = ast.addNode(.let_stmt, line);
+        if (let2 == 0) {
+            ast.overflowed = true;
+            return;
+        }
+        ast.nodes[let2].text_start = h_start;
+        ast.nodes[let2].text_len = h_len;
+        ast.nodes[let2].source_id = h_src;
+        ast.nodes[let2].child0 = tu;
+        ast.stmt_chains[let2] = ast.stmt_chains[i];
+        ast.stmt_chains[i] = let2;
+    }
+}
+
 pub fn expand(ast: *AST, diag: *DiagList, test_mode: bool) !void {
     injectStdGenerics(ast);
     evalComptimeAll(ast, diag);
     if (diag.hasErrors()) return error.InvalidComptime;
-    monomorphizeAll(ast);
+    monomorphizeAll(ast, diag);
+    if (diag.hasErrors()) return error.InvalidComptime;
+    rewriteAsyncStreams(ast);
     if (test_mode) synthesizeTestRunner(ast);
 }

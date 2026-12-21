@@ -231,6 +231,23 @@ Keep a baseline artifact and compare on stable runners. Use broad regression thr
 A feature is complete only when its semantics are documented, errors are explicit, tests cover positive/negative/boundary cases, CI passes, and its implementation is integrated end-to-end. A compiler is not production-ready merely because it builds, emits ELF, or passes a few example programs.
 
 
+## Fixed-capacity limits and the 2 GiB struct rule
+
+The compiler uses fixed-capacity tables (`MAX_AST_NODES`, `MAX_FNS`,
+`MAX_VREG_COUNT`, ...) instead of growing arenas. Two consequences are explicit:
+
+- Every table indexed by a vreg must be sized from the single
+  `MAX_VREG_COUNT` (in `kor/ir.zig`), never from an ad-hoc smaller number. A
+  pass that silently skips a vreg beyond its table is a silent miscompile:
+  dead-code elimination once deleted the live definitions above 4096 because
+  its liveness table was hardcoded to that size. The IR verifier now rejects
+  any function above the shared ceiling.
+- The native x86-64 emitter encodes struct field and array offsets as signed
+  32-bit displacements. A struct larger than `INT32_MAX` bytes therefore
+  wraps the effective address and faults. `MAX_FNS` is chosen so `IRModule`
+  stays below that bound; raise it only together with a fix to the large-
+  displacement encoding.
+
 ## String interning performance
 
 The IR module and native code generator intern strings with fixed-capacity open-addressed hash tables (512 buckets for at most 256 entries). FNV-1a hashes narrow candidate matches, while length and byte equality remain the final correctness check. This changes repeated string lookup from a linear scan of all prior literals to expected constant-time lookup without heap allocation; capacity and byte-buffer bounds remain explicitly checked.

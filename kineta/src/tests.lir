@@ -1,0 +1,129 @@
+// KINETA reference tests: `lir test kineta`.
+import "all.lir"
+
+#[test]
+fn arch_config_round_trips_every_field() {
+    var cfg = arch_config_alite()
+    @assert_eq(arch_get_u32(&cfg, 0x00), 4096) // d_model
+    @assert_eq(arch_get_u16(&cfg, 0x04), 32) // n_layers
+    @assert_eq(arch_get_u16(&cfg, 0x06), 64) // monarch b
+    @assert_eq(arch_get_u8(&cfg, 0x0C), 2) // n_h
+    @assert_eq(arch_get_u8(&cfg, 0x0D), 64) // chunk
+    @assert_eq(arch_get_u16(&cfg, 0x10), 512) // d_c
+    @assert_eq(arch_get_u16(&cfg, 0x12), 64) // d_rope
+    @assert_eq(arch_get_u32(&cfg, 0x18), 65536) // vocab
+    @assert_eq(arch_get_u32(&cfg, 0x1C), 8192) // shortlist
+    @assert_eq(arch_get_u16(&cfg, 0x24), 64) // kv group
+    @assert_eq(arch_get_u8(&cfg, 0x26), 4) // pc iters (Table 3)
+    // Neighbour fields are not clobbered by 16-bit writes.
+    arch_set_u16(&cfg, 0x0A, 1234)
+    @assert_eq(arch_get_u16(&cfg, 0x0A), 1234)
+    @assert_eq(arch_get_u8(&cfg, 0x0C), 2)
+    @assert_eq(arch_get_u16(&cfg, 0x08), 16)
+}
+
+#[test]
+fn arch_config_validates_and_pinpoints_violations() {
+    var cfg = arch_config_alite()
+    @assert_eq(arch_config_validate(&cfg), 0)
+    // monarch_b^2 != d_model
+    arch_set_u16(&cfg, 0x06, 8)
+    @assert_eq(arch_config_validate(&cfg), 1)
+    var cfg2 = arch_config_alite()
+    arch_set_u8(&cfg2, 0x0C, 1) // n_h must be 2
+    @assert_eq(arch_config_validate(&cfg2), 2)
+    var cfg3 = arch_config_alite()
+    arch_set_u16(&cfg3, 0x24, 48) // kv group must be a power of two
+    @assert_eq(arch_config_validate(&cfg3), 4)
+    var cfg4 = arch_config_alite()
+    arch_set_u32(&cfg4, 0x1C, 70000) // shortlist > vocab
+    @assert_eq(arch_config_validate(&cfg4), 8)
+}
+
+#[test]
+fn arch_profiles_match_table_3() {
+    var tiny = arch_config_tiny()
+    var lite = arch_config_alite()
+    var pro = arch_config_apro()
+    var rb = arch_config_rejim_b()
+    @assert_eq(arch_config_validate(&tiny), 0)
+    @assert_eq(arch_config_validate(&lite), 0)
+    @assert_eq(arch_config_validate(&pro), 0)
+    @assert_eq(arch_config_validate(&rb), 0)
+    @assert_eq(arch_get_u32(&tiny, 0x00), 64)
+    @assert_eq(arch_get_u16(&tiny, 0x06), 8)
+    @assert_eq(arch_get_u8(&tiny, 0x0D), 16) // chunk
+    @assert_eq(arch_get_u16(&tiny, 0x12), 16) // d_rope
+    @assert_eq(arch_get_u16(&tiny, 0x24), 16) // kv group
+    @assert_eq(arch_get_u32(&tiny, 0x1C), 0) // shortlist off
+    @assert_eq(arch_get_u16(&lite, 0x14), 16)
+    @assert_eq(arch_get_u16(&lite, 0x16), 2)
+    @assert_eq(arch_get_u16(&lite, 0x20), 8) // adapter rank
+    @assert_eq(arch_get_u16(&lite, 0x28), 2) // cold 2-bit KV flag
+    @assert_eq(arch_get_u16(&pro, 0x20), 0) // no adapter
+    @assert_eq(arch_get_u16(&pro, 0x22), 32) // 32 unique layers
+    @assert_eq(arch_get_u32(&rb, 0x00), 7168)
+    @assert_eq(arch_get_u16(&rb, 0x06), 0) // cluster profile
+    @assert_eq(arch_get_u16(&rb, 0x08), 32)
+    @assert_eq(arch_get_u16(&rb, 0x0A), 128)
+    @assert_eq(arch_get_u16(&rb, 0x14), 256)
+    @assert_eq(arch_get_u16(&rb, 0x16), 8)
+    @assert_eq(arch_get_u32(&rb, 0x1C), 0)
+    // The v0.9 text profile differs from Table 3 exactly where documented.
+    var v09 = arch_config_alite_v09()
+    @assert_eq(arch_config_validate(&v09), 0)
+    @assert_eq(arch_get_u16(&v09, 0x14), 32)
+    @assert_eq(arch_get_u16(&v09, 0x16), 5)
+    @assert_eq(arch_get_u8(&v09, 0x26), 1)
+    // B = 0 means cluster tiling and is only valid at cluster scale.
+    var bad = arch_config_tiny()
+    arch_set_u16(&bad, 0x06, 0)
+    @assert_eq(arch_config_validate(&bad), 1)
+}
+
+#[test]
+fn fwht_is_orthogonal_and_involutive() {
+    let v = @malloc(8 * 512) as *f64
+    var i: i64 = 0
+    while i < 512 {
+        v[i] = ((i * 37) % 101) as f64 - 50.0
+        i = i + 1
+    }
+    let before = kineta_vec_norm_sq(v, 512)
+    @assert_eq(fwht_normalized(v, 512), 0)
+    let after = kineta_vec_norm_sq(v, 512)
+    // Parseval: the norm is preserved up to fp rounding.
+    @assert(kineta_abs(before - after) < 1e-6 * before)
+    // Involution: applying H twice returns the input.
+    @assert_eq(fwht_normalized(v, 512), 0)
+    let back = kineta_vec_norm_sq(v, 512)
+    @assert(kineta_abs(before - back) < 1e-6 * before)
+    // The unnormalized transform squares the norm (factor n).
+    @assert_eq(fwht_inplace(v, 512), 0)
+    let unnormalized = kineta_vec_norm_sq(v, 512)
+    @assert(kineta_abs(unnormalized - before * 512.0) < 1e-4 * unnormalized)
+    // Non-power-of-two sizes are rejected, not miscomputed.
+    @assert_eq(fwht_inplace(v, 500), -2)
+    @free(v as *u8)
+}
+
+#[test]
+fn wsd_schedule_warms_plateaus_and_decays() {
+    let total: i64 = 1000
+    let warmup: i64 = 100
+    let decay_start: i64 = 900
+    let max: f64 = 6e-4
+    let min: f64 = 6e-5
+    @assert_eq(wsd_lr(0, total, warmup, decay_start, max, min), 0.0)
+    @assert(kineta_abs(wsd_lr(50, total, warmup, decay_start, max, min) - max * 0.5) < 1e-12)
+    @assert_eq(wsd_lr(100, total, warmup, decay_start, max, min), max)
+    @assert_eq(wsd_lr(500, total, warmup, decay_start, max, min), max)
+    @assert_eq(wsd_lr(900, total, warmup, decay_start, max, min), max)
+    @assert_eq(wsd_lr(1000, total, warmup, decay_start, max, min), min)
+    // Strictly inside the decay branch the rate is between min and max and
+    // decreasing.
+    let a = wsd_lr(925, total, warmup, decay_start, max, min)
+    let b = wsd_lr(950, total, warmup, decay_start, max, min)
+    @assert(a > b)
+    @assert(a < max and a > min)
+}

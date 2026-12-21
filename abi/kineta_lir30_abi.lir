@@ -1,0 +1,116 @@
+// ============================================================================
+// Lir-30 ABI - KINETA-FW v0.9-Velocity dual-backend primitive contract
+// ============================================================================
+//
+// This file is the ABI *contract*: the 30 primitive identities of the
+// monograph (Ch. 15), each mapped to what this compiler actually provides
+// today. It is a .lir module so the mapping is checked by the same compiler
+// that claims it (`lir check abi/kineta_lir30_abi.lir`), not by prose.
+//
+// The shipped plain-Lir references live in kineta/src/ (one module per
+// chapter: arh, mla, monarch, moe, pc_trainer, kv_cache, ce_head, optim,
+// layerskip, server, tokenizer, data, shortlist, verify, nn); the two
+// collective primitives need a multi-GPU runtime; BLAKE3 is a plain-Lir
+// reference (kineta/src/blake3.lir) rather than a builtin.
+//
+// Status codes (LIR_ABI_*):
+//   IMPLEMENTED  the primitive is expressible in plain Lir today and the
+//                shipped code is the reference (no stub).
+//   HOST_KERNEL  a native x86-64 kernel exists behind a runtime-dispatched
+//                builtin (AVX-512 / AVX2 blob with a scalar fallback).
+//   GPU_ONLY     only the NVPTX backend (--target=nvptx-sm90a) lowers it;
+//                host backends reject it at compile time.
+//   MULTI_GPU    needs a multi-GPU runtime (NCCL); single-process Lir has
+//                no lowering and says so instead of faking one.
+//   UNSUPPORTED  no honest implementation exists in this compiler yet.
+//
+// Regime A (x86-64) and Regime B (sm_90a PTX) share the identities; the
+// status column records where each one can actually run. A caller must
+// consult `lir_abi_status` rather than assume.
+
+const LIR_ABI_IMPLEMENTED: i64 = 0
+const LIR_ABI_HOST_KERNEL: i64 = 1
+const LIR_ABI_GPU_ONLY: i64 = 2
+const LIR_ABI_MULTI_GPU: i64 = 3
+const LIR_ABI_UNSUPPORTED: i64 = 4
+
+// Primitive identities, in monograph order.
+const LIR_ABI_RMSNORM_FWD: i64 = 1
+const LIR_ABI_SLERP_RESIDUAL: i64 = 2
+const LIR_ABI_MONARCH_FUSED_FWD: i64 = 3
+const LIR_ABI_MONARCH_LORA_ADD: i64 = 4
+const LIR_ABI_ARH_TOKEN_NH2: i64 = 5
+const LIR_ABI_ARH_CHUNK_WY_FWD: i64 = 6
+const LIR_ABI_ARH_SHADOW_IO: i64 = 7
+const LIR_ABI_MLA_PROJ_ABSORB: i64 = 8
+const LIR_ABI_MLA_DECODE_V_ABSORB: i64 = 9
+const LIR_ABI_FWHT_64: i64 = 10
+const LIR_ABI_KV_QUANT4_PACK: i64 = 11
+const LIR_ABI_KV_PRUNE_16TOK: i64 = 12
+const LIR_ABI_ROPE_LUT_APPLY: i64 = 13
+const LIR_ABI_MOE_ROUTE_SIGMOID: i64 = 14
+const LIR_ABI_MOE_FFN_Q4_VNNI: i64 = 15
+const LIR_ABI_PKVEM_SOFT_LOOKUP: i64 = 16
+const LIR_ABI_LNHEAD_SHORTLIST8K: i64 = 17
+const LIR_ABI_PC_INFER_RELAX: i64 = 18
+const LIR_ABI_PC_LOCAL_HEBB_UPD: i64 = 19
+const LIR_ABI_INFOPRO_AUX_STEP: i64 = 20
+const LIR_ABI_DHFA_DIRECT_FB: i64 = 21
+const LIR_ABI_ADAMW_WSD_STEP: i64 = 22
+const LIR_ABI_BPE64K_ENCODE: i64 = 23
+const LIR_ABI_BLAKE3_HASH: i64 = 24
+const LIR_ABI_ALLREDUCE_NCCL: i64 = 25
+const LIR_ABI_ALLTOALL_EP: i64 = 26
+const LIR_ABI_ALR_LATENT_STEP: i64 = 27
+const LIR_ABI_ALR_HALT_PROBE: i64 = 28
+const LIR_ABI_FUSED_CHUNKED_CE: i64 = 29
+const LIR_ABI_ADAMW_8BIT_SR_FUSED: i64 = 30
+
+fn lir_abi_primitive_count() -> i64 {
+    return 30
+}
+
+// Status of one primitive id (1..30). Unknown ids return UNSUPPORTED: the
+// contract never upgrades an unknown request into a claim.
+fn lir_abi_status(id: i64) -> i64 {
+    return match id {
+        // Pure-Lir reference implementations: formulas are in plain code
+        // (see the monograph chapters and this repo's Lir modules).
+        LIR_ABI_RMSNORM_FWD | LIR_ABI_SLERP_RESIDUAL | LIR_ABI_MONARCH_FUSED_FWD | LIR_ABI_ARH_TOKEN_NH2 => LIR_ABI_IMPLEMENTED,
+        LIR_ABI_ARH_CHUNK_WY_FWD | LIR_ABI_ARH_SHADOW_IO | LIR_ABI_MLA_PROJ_ABSORB | LIR_ABI_MLA_DECODE_V_ABSORB => LIR_ABI_IMPLEMENTED,
+        LIR_ABI_FWHT_64 | LIR_ABI_KV_QUANT4_PACK | LIR_ABI_KV_PRUNE_16TOK | LIR_ABI_ROPE_LUT_APPLY => LIR_ABI_IMPLEMENTED,
+        LIR_ABI_MOE_ROUTE_SIGMOID | LIR_ABI_PKVEM_SOFT_LOOKUP | LIR_ABI_LNHEAD_SHORTLIST8K | LIR_ABI_PC_INFER_RELAX => LIR_ABI_IMPLEMENTED,
+        LIR_ABI_PC_LOCAL_HEBB_UPD | LIR_ABI_INFOPRO_AUX_STEP | LIR_ABI_DHFA_DIRECT_FB | LIR_ABI_ADAMW_WSD_STEP => LIR_ABI_IMPLEMENTED,
+        LIR_ABI_ALR_LATENT_STEP | LIR_ABI_ALR_HALT_PROBE | LIR_ABI_FUSED_CHUNKED_CE | LIR_ABI_ADAMW_8BIT_SR_FUSED => LIR_ABI_IMPLEMENTED,
+        LIR_ABI_MONARCH_LORA_ADD => LIR_ABI_IMPLEMENTED,
+
+        // Native runtime-dispatched kernels: @vnni_dot_u8_i8 is the
+        // vpdpbusd u8 x i8 contract with an AVX-512_VNNI blob + scalar
+        // fallback; @gemm_f64 and @sha256 back the matmul and digest paths.
+        LIR_ABI_MOE_FFN_Q4_VNNI => LIR_ABI_HOST_KERNEL,
+        // BLAKE3 is shipped as a plain-Lir reference (kineta/src/blake3.lir,
+        // checked against the official test vectors).
+        LIR_ABI_BLAKE3_HASH => LIR_ABI_IMPLEMENTED,
+        // KFT-BPE-64K is shipped as a plain-Lir reference:
+        // kineta/src/tokenizer.lir (byte fallback + learned merges + decode).
+        LIR_ABI_BPE64K_ENCODE => LIR_ABI_IMPLEMENTED,
+        // Collectives need a multi-GPU runtime (NCCL); @wgmma itself lowers
+        // only on --target=nvptx-sm90a.
+        LIR_ABI_ALLREDUCE_NCCL | LIR_ABI_ALLTOALL_EP => LIR_ABI_MULTI_GPU,
+        else => LIR_ABI_UNSUPPORTED,
+    }
+}
+
+fn main() -> i64 {
+    // Self-check: the table describes exactly 30 primitives and never
+    // reports an id outside the documented status set.
+    let n = lir_abi_primitive_count()
+    if n != 30 { return 1 }
+    var id: i64 = 1
+    while id <= n {
+        let s = lir_abi_status(id)
+        if s < LIR_ABI_IMPLEMENTED or s > LIR_ABI_UNSUPPORTED { return 2 }
+        id = id + 1
+    }
+    return 0
+}

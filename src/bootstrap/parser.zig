@@ -55,6 +55,10 @@ pub const NodeKind = enum {
     deref,
     // Module import
     module_import,
+    // Module declaration (`module a::b;`)
+    module_decl,
+    // `@async_stream(N) expr`
+    async_stream_expr,
     // Iteration & advanced expressions
     for_stmt,
     index_expr,
@@ -84,6 +88,7 @@ pub const NodeKind = enum {
     spawn_expr,
     interp_string,
     generic_call,
+    simd_expr,
 };
 
 pub const TypeTag = enum(u8) {
@@ -118,6 +123,9 @@ pub const TypeTag = enum(u8) {
     generic_param = 28,
     generic_inst = 29,
     slice = 30,
+    bf16 = 31,
+    f16 = 32,
+    fp8 = 33,
 
     pub fn isUnsigned(self: TypeTag) bool {
         return switch (self) {
@@ -156,9 +164,9 @@ pub const TextSpan = struct {
 pub const TypeDesc = struct {
     kind: TypeTag = .none,
     param_count: u8 = 0,
-    param_tags: [8]TypeTag = .{.none} ** 8,
-    param_extras: [8]u32 = .{0} ** 8,
-    param_elems: [8]TypeTag = .{.none} ** 8,
+    param_tags: [8]TypeTag = @splat(.none),
+    param_extras: [8]u32 = @splat(0),
+    param_elems: [8]TypeTag = @splat(.none),
     ret_tag: TypeTag = .void,
     ret_extra: u32 = 0,
     ret_elem: TypeTag = .none,
@@ -182,9 +190,9 @@ pub const TraitMethod = struct {
     name: TextSpan = .{},
     self_tag: SelfConvention = .none,
     param_count: u8 = 0,
-    param_tags: [8]TypeTag = .{.none} ** 8,
-    param_extras: [8]u32 = .{0} ** 8,
-    param_elems: [8]TypeTag = .{.none} ** 8,
+    param_tags: [8]TypeTag = @splat(.none),
+    param_extras: [8]u32 = @splat(0),
+    param_elems: [8]TypeTag = @splat(.none),
     ret_tag: TypeTag = .void,
     ret_extra: u32 = 0,
     ret_elem: TypeTag = .none,
@@ -200,7 +208,7 @@ pub const TraitDef = struct {
 pub const TraitImpl = struct {
     trait_idx: u32 = 0,
     struct_idx: u32 = 0,
-    method_fn_nodes: [16]u32 = .{0} ** 16,
+    method_fn_nodes: [16]u32 = @splat(0),
 };
 
 pub const GenericTemplate = struct {
@@ -253,9 +261,13 @@ pub const StructDef = struct {
     fields: [32]StructField,
     field_count: u32,
     total_size: u32,
+    /// `@align(N)` before the declaration: total_size is rounded up to a
+    /// multiple of N so a value of this type can be placed at an N-aligned
+    /// address (0 = no explicit alignment requested).
+    align_bytes: u32 = 0,
     is_union: bool = false,
     is_generic: bool = false,
-    generic_params: [4]TextSpan = .{TextSpan{}} ** 4,
+    generic_params: [4]TextSpan = @splat(TextSpan{}),
     generic_param_count: u8 = 0,
 };
 
@@ -264,9 +276,9 @@ pub const EnumVariant = struct {
     name_len: u32,
     value: i64,
     payload_count: u8 = 0,
-    payload_tags: [8]TypeTag = .{.none} ** 8,
-    payload_extras: [8]u32 = .{0} ** 8,
-    payload_elems: [8]TypeTag = .{.none} ** 8,
+    payload_tags: [8]TypeTag = @splat(.none),
+    payload_extras: [8]u32 = @splat(0),
+    payload_elems: [8]TypeTag = @splat(.none),
 };
 
 pub const EnumDef = struct {
@@ -278,7 +290,7 @@ pub const EnumDef = struct {
     variant_count: u32,
     has_payloads: bool = false,
     is_generic: bool = false,
-    generic_params: [4]TextSpan = .{TextSpan{}} ** 4,
+    generic_params: [4]TextSpan = @splat(TextSpan{}),
     generic_param_count: u8 = 0,
 };
 
@@ -301,6 +313,34 @@ pub const FnContract = struct {
     is_pure: bool = false,
 };
 
+/// Accelerator annotations for one function, from `@kernel(...)`, `@simd(N)`,
+/// `@vnni`, `@wgmma(...)` (or the `#[kernel(...)]` spellings), plus the
+/// `extern "C"` declaration marker. Stored in a side table like FnContract
+/// so ASTNode's packed flags layout does not change. Numeric ranges are
+/// validated by the parser when the attribute is read (see parseAccelAttr);
+/// IRGen copies the entry onto the IRFn.
+pub const FnAccel = struct {
+    fn_node: u32 = 0,
+    is_extern: bool = false,
+    is_kernel: bool = false,
+    kernel_cluster: u32 = 0,
+    kernel_smem_bytes: u32 = 0,
+    simd_width: u32 = 0,
+    is_vnni: bool = false,
+    is_wgmma: bool = false,
+    wgmma_m: u32 = 0,
+    wgmma_n: u32 = 0,
+    wgmma_k: u32 = 0,
+    unroll_factor: u32 = 0,
+    // bit0 @fuse, bit1 @fuse_opt (forced kernel fusion by inlining)
+    fuse: u8 = 0,
+
+    pub fn any(self: FnAccel) bool {
+        return self.is_extern or self.is_kernel or self.simd_width != 0 or
+            self.is_vnni or self.is_wgmma or self.unroll_factor != 0 or self.fuse != 0;
+    }
+};
+
 pub const AST = struct {
     nodes: [MAX_AST_NODES]ASTNode,
     count: u32,
@@ -314,6 +354,8 @@ pub const AST = struct {
     alias_count: u32,
     contracts: [256]FnContract = undefined,
     contract_count: u32 = 0,
+    accel: [256]FnAccel = undefined,
+    accel_count: u32 = 0,
     type_descs: [MAX_TYPE_DESCS]TypeDesc,
     type_desc_count: u32,
     trait_defs: [MAX_TRAITS]TraitDef,
@@ -340,10 +382,19 @@ pub const AST = struct {
         self.trait_count = 0;
         self.trait_impl_count = 0;
         self.generic_count = 0;
+        self.accel_count = 0;
         self.synth_len = 0;
         self.source_count = 0;
         self.sources[SYNTH_SOURCE_ID] = self.synth_buf[0..0];
         self.nodes[0] = .{ .kind = .identifier, .line = 0 };
+    }
+
+    pub fn findAccel(self: *const AST, fn_node: u32) ?FnAccel {
+        const count = @min(@as(usize, self.accel_count), self.accel.len);
+        for (0..count) |i| {
+            if (self.accel[i].fn_node == fn_node) return self.accel[i];
+        }
+        return null;
     }
 
     pub fn findContract(self: *const AST, fn_node: u32) ?FnContract {
@@ -517,7 +568,7 @@ pub const AST = struct {
 
     pub fn copySubtree(self: *AST, other: *const AST, root: u32, source_id: u32) u32 {
         if (root == 0 or root >= other.count) return 0;
-        var remap: [MAX_AST_NODES]u32 = .{@as(u32, 0)} ** MAX_AST_NODES;
+        var remap: [MAX_AST_NODES]u32 = @splat(@as(u32, 0));
         var queue: [MAX_AST_NODES]u32 = undefined;
         var qhead: u32 = 0;
         var qtail: u32 = 0;
@@ -617,12 +668,15 @@ pub const Parser = struct {
     unsupported_float_literal: bool = false,
     in_cond_header: bool = false,
     in_match_pattern: bool = false,
-    active_gen_params: [4]parser_mod_TextSpan = .{parser_mod_TextSpan{}} ** 4,
+    active_gen_params: [4]parser_mod_TextSpan = @splat(parser_mod_TextSpan{}),
     active_gen_count: u8 = 0,
     pending_fn_flags: u8 = 0,
     pending_pre_expr: u32 = 0,
     pending_post_expr: u32 = 0,
     pending_is_pure: bool = false,
+    pending_accel: FnAccel = .{},
+    pending_is_extern: bool = false,
+    pending_struct_align: u32 = 0,
     recursion_depth: u32 = 0,
     /// A lexer-level `>>` token can close two nested generic argument lists.
     /// The type parser consumes one `>` and leaves the other as this virtual
@@ -637,6 +691,156 @@ pub const Parser = struct {
         self.pending_pre_expr = 0;
         self.pending_post_expr = 0;
         self.pending_is_pure = false;
+        self.pending_accel = .{};
+        self.pending_is_extern = false;
+    }
+
+    /// Reads one accelerator attribute body after its name: `@kernel(...)`,
+    /// `@simd(N)`, `@vnni`, `@wgmma(...)`. Shared by the `@name` spelling at
+    /// top level and the `#[name(...)]` spelling in the attribute loop.
+    /// Ranges are validated here, fail-closed with a coded diagnostic:
+    /// smem_max must fit the 228 KiB/SM Hopper shared-memory limit, cluster
+    /// is 1..16, the simd width a power of two in 4..64, and wgmma shapes
+    /// the documented m64 / n-multiple-of-8 / k16 family.
+    fn parseAccelAttrBody(self: *Parser, name: []const u8, name_tok: Token) void {
+        const is_kernel = std.mem.eql(u8, name, "kernel");
+        const is_simd = std.mem.eql(u8, name, "simd");
+        const is_vnni = std.mem.eql(u8, name, "vnni");
+        const is_wgmma = std.mem.eql(u8, name, "wgmma");
+        const is_unroll = std.mem.eql(u8, name, "unroll");
+        const is_fuse = std.mem.eql(u8, name, "fuse");
+        const is_fuse_opt = std.mem.eql(u8, name, "fuse_opt");
+        if (!is_kernel and !is_simd and !is_vnni and !is_wgmma and !is_unroll and !is_fuse and !is_fuse_opt) {
+            self.reportErr(name_tok, "unknown accelerator attribute '@{s}' (expected @kernel, @simd, @vnni, @wgmma, @unroll, @fuse, or @fuse_opt)", .{name});
+            return;
+        }
+        if (is_fuse or is_fuse_opt) {
+            // @fuse(stage_a, stage_b, ...) / @fuse_opt(pass, key = value):
+            // the argument list names what to fuse; it is consumed and
+            // validated structurally (balanced parentheses, identifiers as
+            // stage names), the fusion itself is the forced inlining of
+            // this function into its callers.
+            if (is_fuse) self.pending_accel.fuse |= 1 else self.pending_accel.fuse |= 2;
+            if (self.match(.lparen)) {
+                _ = self.advance();
+                var depth: u32 = 1;
+                while (depth > 0 and !self.match(.eof)) {
+                    if (self.match(.lparen)) depth += 1;
+                    if (self.match(.rparen)) depth -= 1;
+                    _ = self.advance();
+                }
+            }
+            return;
+        }
+        if (is_unroll) {
+            if (!self.match(.lparen)) {
+                self.reportErr(self.peek(), "@unroll requires a repetition count, e.g. @unroll(4)", .{});
+                return;
+            }
+            _ = self.advance();
+            const u_tok = self.expect(.int_literal);
+            const u = std.fmt.parseInt(u32, self.lex.text(u_tok), 10) catch 0;
+            _ = self.expect(.rparen);
+            if (u < 1 or u > 8) {
+                self.reportErr(u_tok, "@unroll must be in 1..8 (1 keeps the loop rolled), got '{s}'", .{self.lex.text(u_tok)});
+                return;
+            }
+            self.pending_accel.unroll_factor = u;
+            return;
+        }
+        if (is_vnni) {
+            self.pending_accel.is_vnni = true;
+            if (self.match(.lparen)) {
+                _ = self.advance();
+                _ = self.expect(.rparen);
+            }
+            return;
+        }
+        if (is_simd) {
+            if (!self.match(.lparen)) {
+                self.reportErr(self.peek(), "@simd requires a lane width, e.g. @simd(16)", .{});
+                return;
+            }
+            _ = self.advance();
+            const w = self.expect(.int_literal);
+            var width: i64 = 0;
+            if (w.len > 0 and w.start + w.len <= self.lex.src.len) {
+                width = std.fmt.parseInt(i64, self.lex.text(w), 10) catch -1;
+            }
+            _ = self.expect(.rparen);
+            const valid = width == 4 or width == 8 or width == 16 or width == 32 or width == 64;
+            if (!valid) {
+                self.reportErr(w, "@simd width must be a power of two in 4..64, got '{s}'", .{self.lex.text(w)});
+                return;
+            }
+            self.pending_accel.simd_width = @intCast(width);
+            return;
+        }
+        // @kernel(...) / @wgmma(...): key = value pairs.
+        self.pending_accel.is_kernel = self.pending_accel.is_kernel or is_kernel;
+        self.pending_accel.is_wgmma = self.pending_accel.is_wgmma or is_wgmma;
+        if (!self.match(.lparen)) {
+            if (is_kernel) return; // bare @kernel: no cluster/smem requested
+            self.reportErr(self.peek(), "@wgmma requires a shape, e.g. @wgmma(m = 64, n = 32, k = 16)", .{});
+            return;
+        }
+        _ = self.advance();
+        while (!self.match(.rparen) and !self.match(.eof)) {
+            self.skipOnlyNewlines();
+            if (self.match(.rparen)) break;
+            const key_tok = self.expect(.identifier);
+            const key = self.lex.text(key_tok);
+            _ = self.expect(.assign);
+            const val_tok = self.expect(.int_literal);
+            var value: i64 = std.fmt.parseInt(i64, self.lex.text(val_tok), 10) catch -1;
+            if (value >= 0 and self.match(.identifier)) {
+                const suf = self.lex.text(self.advance());
+                if (std.mem.eql(u8, suf, "KB")) {
+                    value *= 1024;
+                } else if (std.mem.eql(u8, suf, "MB")) {
+                    value *= 1024 * 1024;
+                } else if (std.mem.eql(u8, suf, "B")) {
+                    // plain bytes
+                } else {
+                    self.reportErr(val_tok, "unknown size suffix '{s}' for '{s}' (expected KB, MB, or B)", .{ suf, key });
+                }
+            }
+            if (is_kernel and std.mem.eql(u8, key, "cluster")) {
+                if (value < 1 or value > 16) {
+                    self.reportErr(val_tok, "@kernel cluster must be in 1..16, got {d}", .{value});
+                } else {
+                    self.pending_accel.kernel_cluster = @intCast(value);
+                }
+            } else if (is_kernel and (std.mem.eql(u8, key, "smem_max") or std.mem.eql(u8, key, "smem") or std.mem.eql(u8, key, "shared_mem"))) {
+                if (value < 0 or value > 228 * 1024) {
+                    self.reportErr(val_tok, "@kernel smem_max {d} exceeds the H100 limit of 228 KiB (233472 bytes) per SM", .{value});
+                } else {
+                    self.pending_accel.kernel_smem_bytes = @intCast(value);
+                }
+            } else if (is_wgmma and std.mem.eql(u8, key, "m")) {
+                self.pending_accel.wgmma_m = @intCast(@max(value, 0));
+            } else if (is_wgmma and std.mem.eql(u8, key, "n")) {
+                self.pending_accel.wgmma_n = @intCast(@max(value, 0));
+            } else if (is_wgmma and std.mem.eql(u8, key, "k")) {
+                self.pending_accel.wgmma_k = @intCast(@max(value, 0));
+            } else {
+                self.reportErr(key_tok, "unknown @{s} key '{s}'", .{ name, key });
+                while (!self.match(.comma) and !self.match(.rparen) and !self.match(.eof)) _ = self.advance();
+            }
+            self.skipOnlyNewlines();
+            if (self.match(.comma)) {
+                _ = self.advance();
+            } else break;
+        }
+        _ = self.expect(.rparen);
+        if (is_wgmma) {
+            const m = self.pending_accel.wgmma_m;
+            const n = self.pending_accel.wgmma_n;
+            const k = self.pending_accel.wgmma_k;
+            if ((m != 0 and m != 64) or (k != 0 and k != 16) or (n != 0 and (n < 8 or n > 256 or n % 8 != 0))) {
+                self.reportErr(name_tok, "@wgmma shape must be m=64, n a multiple of 8 in 8..256, k=16 (got m={d} n={d} k={d})", .{ m, n, k });
+            }
+        }
     }
 
     fn newNode(self: *Parser, kind: NodeKind, line: u32) u32 {
@@ -758,14 +962,62 @@ pub const Parser = struct {
             const loop_start = self.pos;
             self.skipNewlines();
             if (self.match(.eof)) break;
+            // `@align(N)` only applies to the struct declaration right after
+            // it; anything else consumes and rejects it instead of silently
+            // aligning some later struct.
+            if (self.pending_struct_align != 0 and !self.match(.kw_struct)) {
+                self.reportErr(self.peek(), "@align only applies to the next struct declaration", .{});
+                self.pending_struct_align = 0;
+            }
 
-            if (self.match(.hash)) {
+            if (self.match(.at)) {
+                // Annotations on the following declaration:
+                //   @kernel(cluster = 4, smem_max = 228KB)
+                //   @simd(16)  @vnni  @wgmma(m = 64, n = 32, k = 16)
+                //   @comptime const NAME = expr   @comptime fn ...
+                //   @align(64) struct S { ... }
+                _ = self.advance();
+                const at_tok = self.peek();
+                const at_name = self.lex.text(self.advance());
+                if (std.mem.eql(u8, at_name, "comptime")) {
+                    if (self.match(.kw_const)) {
+                        _ = self.parseConstDecl();
+                    } else if (self.match(.kw_fn)) {
+                        self.pending_fn_flags |= 16;
+                        _ = self.parseFnDecl(0);
+                        self.clearPendingAttrs();
+                    } else {
+                        self.reportErr(self.peek(), "@comptime must be followed by 'const' or 'fn'", .{});
+                        self.skipToStmtEnd();
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, at_name, "align")) {
+                    if (!self.match(.lparen)) {
+                        self.reportErr(self.peek(), "@align requires a byte count, e.g. @align(64)", .{});
+                        continue;
+                    }
+                    _ = self.advance();
+                    const n_tok = self.expect(.int_literal);
+                    const n = std.fmt.parseInt(u32, self.lex.text(n_tok), 10) catch 0;
+                    _ = self.expect(.rparen);
+                    if (n == 0 or n > 4096 or (n & (n - 1)) != 0) {
+                        self.reportErr(n_tok, "@align must be a power of two in 1..4096, got '{s}'", .{self.lex.text(n_tok)});
+                    } else {
+                        self.pending_struct_align = n;
+                    }
+                    continue;
+                }
+                self.parseAccelAttrBody(at_name, at_tok);
+                continue;
+            } else if (self.match(.hash)) {
                 _ = self.advance();
                 if (self.match(.lbracket)) {
                     _ = self.advance();
                     while (!self.match(.rbracket) and !self.match(.eof)) {
                         if (self.match(.identifier)) {
-                            const attr = self.lex.text(self.advance());
+                            const attr_tok = self.advance();
+                            const attr = self.lex.text(attr_tok);
                             if (std.mem.eql(u8, attr, "test")) {
                                 self.pending_fn_flags |= 4;
                             } else if (std.mem.eql(u8, attr, "inline")) {
@@ -787,6 +1039,10 @@ pub const Parser = struct {
                                     self.pending_post_expr = self.parseExpr();
                                     _ = self.expect(.rparen);
                                 }
+                            } else if (std.mem.eql(u8, attr, "kernel") or std.mem.eql(u8, attr, "simd") or std.mem.eql(u8, attr, "vnni") or std.mem.eql(u8, attr, "wgmma") or std.mem.eql(u8, attr, "unroll")) {
+                                // #[kernel(...)] etc: same annotations as the
+                                // canonical @kernel spelling.
+                                self.parseAccelAttrBody(attr, attr_tok);
                             }
                         } else {
                             _ = self.advance();
@@ -865,7 +1121,54 @@ pub const Parser = struct {
             } else if (self.match(.kw_type)) {
                 self.clearPendingAttrs();
                 _ = self.parseTypeAliasDecl();
-            } else if (self.match(.kw_mod) or self.match(.kw_extern)) {
+            } else if (self.match(.kw_extern)) {
+                // `extern "C" fn name(params) -> ret` — a body-less declaration
+                // resolved by the C11 backend's linker. A body after it is an
+                // error (checked in parseFnDecl via pending_is_extern).
+                _ = self.advance();
+                if (self.match(.string_literal)) {
+                    const abi_tok = self.advance();
+                    const abi = self.lex.text(abi_tok);
+                    // abi text includes the quotes: "\"C\""
+                    if (abi.len < 2 or !std.mem.eql(u8, abi[1 .. abi.len - 1], "C")) {
+                        self.reportErr(abi_tok, "unsupported extern ABI '{s}' (only \"C\" is supported)", .{abi});
+                    }
+                }
+                self.pending_is_extern = true;
+                if (self.match(.kw_fn)) {
+                    _ = self.parseFnDecl(0);
+                } else {
+                    self.reportErr(self.peek(), "expected fn after extern", .{});
+                    self.skipToStmtEnd();
+                }
+                self.clearPendingAttrs();
+            } else if (self.match(.identifier) and std.mem.eql(u8, self.lex.text(self.peek()), "module")) {
+                // Natural-Lir module declaration: `module kineta::pretrain_fused;`
+                // It names the namespace of this source file; qualified calls
+                // `kineta::pretrain_fused::f()` resolve through it.
+                const mod_tok = self.advance();
+                if (!self.match(.identifier)) {
+                    self.reportErr(self.peek(), "expected a module name after 'module'", .{});
+                    self.skipToStmtEnd();
+                    continue;
+                }
+                const first_seg = self.advance();
+                var end_pos: u32 = first_seg.start + first_seg.len;
+                while (self.match(.colon_colon)) {
+                    _ = self.advance();
+                    if (self.match(.identifier)) {
+                        const seg = self.advance();
+                        end_pos = seg.start + seg.len;
+                    } else {
+                        self.reportErr(self.peek(), "expected module name after '::'", .{});
+                        break;
+                    }
+                }
+                const node = self.newNode(.module_decl, mod_tok.line);
+                self.ast.nodes[node].col = mod_tok.col;
+                self.ast.nodes[node].text_start = first_seg.start;
+                self.ast.nodes[node].text_len = end_pos - first_seg.start;
+            } else if (self.match(.kw_mod)) {
                 self.clearPendingAttrs();
                 const t = self.peek();
                 self.reportCoded(.parse_unsupported_declaration, t, "unsupported top-level declaration '{s}'", .{@tagName(t.kind)});
@@ -999,6 +1302,29 @@ pub const Parser = struct {
             });
             return .{ .tag = .generic_inst, .extra = td };
         }
+        if (tok.kind == .at) {
+            // @Vector(N, T): the SIMD vector type of the monograph's Vec16.
+            // It is the fixed-array representation (N 8-byte slots) with
+            // elementwise arithmetic; N is a compile-time literal in 1..64.
+            const name_tok = self.lex.get(self.pos + 1);
+            if (name_tok.kind == .identifier and std.mem.eql(u8, self.lex.text(name_tok), "Vector")) {
+                _ = self.advance(); // @
+                _ = self.advance(); // Vector
+                _ = self.expect(.lparen);
+                const len_tok = self.expect(.int_literal);
+                const len_val = self.parseIntLiteralToken(len_tok);
+                _ = self.expect(.comma);
+                const elem = self.parseTypeSpec(false);
+                _ = self.expect(.rparen);
+                if (len_val < 1 or len_val > 64) {
+                    self.reportErr(len_tok, "@Vector length must be between 1 and 64", .{});
+                }
+                if (!(elem.tag.isInteger() or elem.tag.isFloat())) {
+                    self.reportErr(len_tok, "@Vector element type must be numeric", .{});
+                }
+                return .{ .tag = .fixed_array, .extra = @intCast(@max(len_val, 1)), .elem_type = elem.tag };
+            }
+        }
         if (tok.kind == .lbracket) {
             _ = self.advance();
             if (self.match(.rbracket)) {
@@ -1130,6 +1456,18 @@ pub const Parser = struct {
             if (std.mem.eql(u8, name, "anyopaque")) {
                 _ = self.advance();
                 return .{ .tag = .void };
+            }
+            if (std.mem.eql(u8, name, "bf16")) {
+                _ = self.advance();
+                return .{ .tag = .bf16 };
+            }
+            if (std.mem.eql(u8, name, "f16")) {
+                _ = self.advance();
+                return .{ .tag = .f16 };
+            }
+            if (std.mem.eql(u8, name, "fp8")) {
+                _ = self.advance();
+                return .{ .tag = .fp8 };
             }
             if (std.mem.eql(u8, name, "Map")) {
                 _ = self.advance();
@@ -1730,6 +2068,12 @@ pub const Parser = struct {
                 if (self.match(.rparen)) break;
             }
             var pflags: u8 = 0;
+            if (self.match(.kw_comptime)) {
+                // Value-based comptime parameter: the argument must be a
+                // constant and the function is monomorphized per value.
+                _ = self.advance();
+                pflags |= 32;
+            }
             if (param_count == 0 and owner_struct_plus1 > 0 and self.match(.amp)) {
                 _ = self.advance();
                 if (self.match(.kw_mut)) {
@@ -1797,7 +2141,15 @@ pub const Parser = struct {
             while (!self.match(.lbrace) and !self.match(.eof)) _ = self.advance();
         }
         self.skipOnlyNewlines();
-        const body = self.parseBlock();
+        var body: u32 = 0;
+        if (self.pending_is_extern) {
+            if (self.match(.lbrace)) {
+                self.reportErr(self.peek(), "extern declaration '{s}' cannot have a body; remove the body or drop extern", .{self.lex.text(name)});
+                body = self.parseBlock();
+            }
+        } else {
+            body = self.parseBlock();
+        }
         const node = self.newNode(.fn_decl, tok.line);
         self.ast.nodes[node].col = tok.col;
         self.ast.nodes[node].text_start = name.start;
@@ -1810,6 +2162,24 @@ pub const Parser = struct {
         self.ast.nodes[node].extra = owner_struct_plus1;
         self.ast.nodes[node].flags |= self.pending_fn_flags;
         if (owner_struct_plus1 > 0) self.ast.nodes[node].flags |= 2;
+        // Attach accelerator annotations recorded by @kernel/@simd/@vnni/
+        // @wgmma (or extern) before the contract block below can clear the
+        // pending state.
+        if (self.pending_is_extern or self.pending_accel.any()) {
+            if (self.pending_accel.is_wgmma and !self.pending_accel.is_kernel) {
+                self.reportErr(tok, "@wgmma requires @kernel on the same function", .{});
+            }
+            if (self.pending_is_extern and self.pending_accel.any()) {
+                self.reportErr(tok, "extern declarations cannot carry @kernel/@simd/@vnni/@wgmma annotations", .{});
+            }
+            if (self.ast.accel_count < self.ast.accel.len) {
+                var entry = self.pending_accel;
+                entry.fn_node = node;
+                entry.is_extern = self.pending_is_extern;
+                self.ast.accel[self.ast.accel_count] = entry;
+                self.ast.accel_count += 1;
+            }
+        }
         if (ret_type.tag == .struct_type or ret_type.tag == .enum_type or
             ret_type.tag == .tuple or ret_type.tag == .fn_ptr or ret_type.tag == .generic_inst or
             ret_type.tag == .dyn_trait or ret_type.tag == .map or ret_type.tag == .slice)
@@ -1951,6 +2321,11 @@ pub const Parser = struct {
             stmt = self.newNode(.defer_stmt, dtok.line);
             self.ast.nodes[stmt].col = dtok.col;
             self.ast.nodes[stmt].child0 = body;
+        } else if (self.match(.identifier) and std.mem.eql(u8, self.lex.text(self.peek()), "inline") and self.lex.get(self.pos + 1).kind == .kw_for) {
+            // `inline for i in a..b`: compile-time unrolled range loop.
+            _ = self.advance(); // inline (parseFor consumes `for`)
+            stmt = self.parseFor();
+            self.ast.nodes[stmt].flags = self.ast.nodes[stmt].flags | 2;
         } else if (self.match(.kw_for)) {
             stmt = self.parseFor();
         } else if (self.match(.kw_loop)) {
@@ -1993,12 +2368,14 @@ pub const Parser = struct {
         } else {
             const expr = self.parseExpr();
             const pk = self.peek().kind;
-            const is_assign = pk == .assign or pk == .plus_eq or pk == .minus_eq or
+            const is_assign = pk == .assign or pk == .colon_equal or pk == .plus_eq or pk == .minus_eq or
                 pk == .star_eq or pk == .star_star_eq or pk == .slash_eq or pk == .percent_eq or
                 pk == .amp_eq or pk == .pipe_eq or pk == .caret_eq or
                 pk == .lshift_eq or pk == .rshift_eq;
             if (is_assign) {
                 const op_tok = self.advance();
+                // ':=' is the monograph's spelling of a plain assignment.
+                const op_kind: TokenKind = if (op_tok.kind == .colon_equal) .assign else op_tok.kind;
                 const rhs = self.parseExpr();
                 const lhs_node = self.ast.nodes[expr];
                 if (lhs_node.kind == .identifier) {
@@ -2007,13 +2384,13 @@ pub const Parser = struct {
                     self.ast.nodes[stmt].text_start = lhs_node.text_start;
                     self.ast.nodes[stmt].text_len = lhs_node.text_len;
                     self.ast.nodes[stmt].child0 = rhs;
-                    self.ast.nodes[stmt].op = @intFromEnum(op_tok.kind);
+                    self.ast.nodes[stmt].op = @backingInt(op_kind);
                 } else if (lhs_node.kind == .deref or lhs_node.kind == .field_access or lhs_node.kind == .index_expr) {
                     stmt = self.newNode(.assign_stmt, lhs_node.line);
                     self.ast.nodes[stmt].col = lhs_node.col;
                     self.ast.nodes[stmt].child0 = expr;
                     self.ast.nodes[stmt].child1 = rhs;
-                    self.ast.nodes[stmt].op = @intFromEnum(op_tok.kind);
+                    self.ast.nodes[stmt].op = @backingInt(op_kind);
                 } else {
                     self.reportErr(op_tok, "invalid assignment target", .{});
                     stmt = expr;
@@ -2273,7 +2650,7 @@ pub const Parser = struct {
         self.ast.nodes[n].col = op.col;
         self.ast.nodes[n].child0 = left;
         self.ast.nodes[n].child1 = right;
-        self.ast.nodes[n].op = @intFromEnum(op.kind);
+        self.ast.nodes[n].op = @backingInt(op.kind);
         return n;
     }
 
@@ -2305,7 +2682,7 @@ pub const Parser = struct {
             const n = self.newNode(.unary_expr, op.line);
             self.ast.nodes[n].col = op.col;
             self.ast.nodes[n].child0 = operand;
-            self.ast.nodes[n].op = @intFromEnum(op.kind);
+            self.ast.nodes[n].op = @backingInt(op.kind);
             return n;
         }
         return self.parsePower();
@@ -3098,6 +3475,42 @@ pub const Parser = struct {
             self.ast.nodes[n].col = at_tok.col;
             self.ast.nodes[n].text_start = full_name_start;
             self.ast.nodes[n].text_len = full_name_len;
+            if (std.mem.eql(u8, bname, "@async_stream") and self.match(.lparen)) {
+                // @async_stream(N) expr: runs expr on its own stream (an OS
+                // thread) and yields an (channel, thread) handle whose
+                // .wait() joins the stream and returns the value.
+                _ = self.advance(); // '('
+                const id_tok = self.expect(.int_literal);
+                const sid = self.parseIntLiteralToken(id_tok);
+                _ = self.expect(.rparen);
+                if (sid < 1 or sid > 16) {
+                    self.reportErr(id_tok, "@async_stream id must be in 1..16, got {d}", .{sid});
+                }
+                const operand = self.parseExpr();
+                const an = self.newNode(.async_stream_expr, at_tok.line);
+                self.ast.nodes[an].col = at_tok.col;
+                self.ast.nodes[an].child0 = operand;
+                self.ast.nodes[an].int_val = sid;
+                return an;
+            }
+            if (std.mem.eql(u8, bname, "@simd") and self.match(.lparen)) {
+                // Expression-level SIMD hint: @simd(N) expr. It raises the
+                // enclosing function's vector width hint (the vectorizer is
+                // function-scoped) and otherwise evaluates expr unchanged.
+                _ = self.advance(); // '('
+                const width_tok = self.expect(.int_literal);
+                const width = self.parseIntLiteralToken(width_tok);
+                _ = self.expect(.rparen);
+                if (width < 4 or width > 64 or (width & (width - 1)) != 0) {
+                    self.reportErr(width_tok, "@simd width must be a power of two in 4..64", .{});
+                }
+                const operand = self.parseUnary();
+                const sn = self.newNode(.simd_expr, at_tok.line);
+                self.ast.nodes[sn].col = at_tok.col;
+                self.ast.nodes[sn].child0 = operand;
+                self.ast.nodes[sn].int_val = width;
+                return sn;
+            }
             if (self.match(.lparen)) {
                 if (std.mem.eql(u8, bname, "@size_of") or std.mem.eql(u8, bname, "@align_of") or std.mem.eql(u8, bname, "@type_name")) {
                     _ = self.advance(); // '('
@@ -3330,7 +3743,7 @@ pub const Parser = struct {
         }
         self.in_cond_header = saved;
         const cond = self.newNode(.unary_expr, tok.line);
-        self.ast.nodes[cond].op = @intFromEnum(TokenKind.bang);
+        self.ast.nodes[cond].op = @backingInt(TokenKind.bang);
         self.ast.nodes[cond].child0 = raw_cond;
         self.skipOnlyNewlines();
         const then_b = self.parseBlock();
@@ -3360,7 +3773,7 @@ pub const Parser = struct {
         }
         self.in_cond_header = saved;
         const cond = self.newNode(.unary_expr, tok.line);
-        self.ast.nodes[cond].op = @intFromEnum(TokenKind.bang);
+        self.ast.nodes[cond].op = @backingInt(TokenKind.bang);
         self.ast.nodes[cond].child0 = raw_cond;
         self.skipOnlyNewlines();
         const body = self.parseBlock();
@@ -3388,7 +3801,7 @@ pub const Parser = struct {
         self.skipOnlyNewlines();
         const else_b = if (self.match(.lbrace)) self.parseBlock() else self.parseSingleStatement();
         const cond = self.newNode(.unary_expr, tok.line);
-        self.ast.nodes[cond].op = @intFromEnum(TokenKind.bang);
+        self.ast.nodes[cond].op = @backingInt(TokenKind.bang);
         self.ast.nodes[cond].child0 = raw_cond;
         const n = self.newNode(.if_stmt, tok.line);
         self.ast.nodes[n].col = tok.col;
@@ -3487,7 +3900,9 @@ pub const Parser = struct {
 
             const sd = &self.ast.struct_defs[si];
             if (@as(usize, sd.field_count) >= sd.fields.len) {
-                self.ast.overflowed = true;
+                // A specific diagnostic instead of a generic AST-capacity
+                // failure far from the cause.
+                self.reportErr(field_name, "struct '{s}' has more than {d} fields (compiler limit)", .{ self.lex.text(name_tok), sd.fields.len });
             } else {
                 sd.fields[sd.field_count] = .{
                     .name_start = field_name.start,
@@ -3504,7 +3919,15 @@ pub const Parser = struct {
             field_offset += if (ftype.tag == .fixed_array) fa_len * 8 else 8;
             if (self.pos == loop_pos) _ = self.advance();
         }
+        const align_req = self.pending_struct_align;
+        self.pending_struct_align = 0;
+        if (align_req > 1) {
+            // Round the size up so an array element or heap block of this
+            // type keeps every element N-aligned; field offsets stay 8-based.
+            field_offset = std.mem.alignForward(u32, field_offset, align_req);
+        }
         self.ast.struct_defs[si].total_size = field_offset;
+        self.ast.struct_defs[si].align_bytes = align_req;
         _ = self.expect(.rbrace);
 
         const node = self.newNode(.struct_decl, tok.line);

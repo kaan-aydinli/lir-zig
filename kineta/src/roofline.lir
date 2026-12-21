@@ -1,0 +1,95 @@
+// Roofline and Batch=1 Amdahl arithmetic (PDF Ch. 10.1 Table 8, Ch. 14.1).
+//
+// These are the monograph's own inputs run through the same formulas it
+// states, so the test pins the published numbers instead of restating them:
+//
+//   arithmetic intensity  AI = 2 M N K / ((M N + M K + N K) * elem_bytes)
+//   Monarch working set   blocks * 2 * B^3 * elem_bytes   (M1 and M2)
+//   decode amortization   group_ms / tokens
+//   Batch=1 latency       total_MB / BW_GBs   (MB / (GB/s) = ms)
+//
+// None of this is a hardware measurement; where the monograph's quoted
+// latency cannot be derived from its own byte budget that is asserted too.
+
+// FLOPs over bytes for one GEMM (M x K) * (K x N): 2 M N K FLOPs against
+// the weight matrix, the input tile and the output tile.
+fn roofline_ai(m: i64, n: i64, k: i64, elem_bytes: i64) -> f64 {
+    let flops = 2 * m * n * k
+    let bytes = (m * n + m * k + n * k) * elem_bytes
+    return (flops as f64) / (bytes as f64)
+}
+
+// Working set of `blocks` Monarch-2 layers: each layer holds M1 and M2, each
+// B x B x B (B = sqrt(D)).
+fn monarch_working_set_bytes(blocks: i64, b: i64, elem_bytes: i64) -> i64 {
+    return blocks * 2 * b * b * b * elem_bytes
+}
+
+fn decode_ms_per_token(group_ms: f64, tokens: i64) -> f64 {
+    return group_ms / (tokens as f64)
+}
+
+fn amdahl_total_mb(lm: f64, moe: f64, kv: f64) -> f64 {
+    return lm + moe + kv
+}
+
+// MB / (GB/s) = ms: 602 MB at 40 GB/s is 15.05 ms.
+fn amdahl_latency_ms(total_mb: f64, bw_gbs: f64) -> f64 {
+    return total_mb / bw_gbs
+}
+
+#[test]
+fn roofline_ai_matches_the_monarch_group_intensity() {
+    // B = 64 tokens, 16-token group, one 64 x 64 Monarch tile: the PDF's
+    // corrected AI is 5.33-8.0 FLOP/B (not the old 32).
+    let ai = roofline_ai(64, 64, 16, 4)
+    @assert(kineta_abs(ai - 16.0 / 3.0) < 1e-12)
+    @assert(ai >= 5.33 and ai <= 8.0)
+    // Halving the element width doubles the intensity (BF16/INT8 paths).
+    let ai_bf16 = roofline_ai(64, 64, 16, 2)
+    @assert(kineta_abs(ai_bf16 - 2.0 * ai) < 1e-12)
+}
+
+#[test]
+fn monarch_working_set_is_the_fp32_bf16_int8_ladder() {
+    const B: i64 = 64
+    const MIB: i64 = 1048576
+    // 4 blocks x 2 matrices x 64^3 elements: 8 MiB in FP32, 4 in BF16,
+    // 2 in INT8 -- the L3 -> L2 ladder of Figure 17.
+    @assert_eq(monarch_working_set_bytes(4, B, 4), 8 * MIB)
+    @assert_eq(monarch_working_set_bytes(4, B, 2), 4 * MIB)
+    @assert_eq(monarch_working_set_bytes(4, B, 1), 2 * MIB)
+    // 32 layers would not fit: the 4-block working set is why L2 residency
+    // is claimed for 4 blocks, not for the whole 32-layer backbone.
+    @assert(monarch_working_set_bytes(32, B, 1) > 8 * MIB)
+}
+
+#[test]
+fn decode_group_latency_amortizes_to_0_185_ms() {
+    // 2.96 ms for a 16-token group -> 0.185 ms/token.
+    let per_tok = decode_ms_per_token(2.96, 16)
+    @assert(kineta_abs(per_tok - 0.185) < 1e-12)
+}
+
+#[test]
+fn amdahl_table_8_totals_and_latencies_are_arithmetic() {
+    const BW: f64 = 40.0
+    // Table 8, Total column.
+    let naive = amdahl_total_mb(512.0, 82.0, 8.0)
+    let int8_int4 = amdahl_total_mb(256.0, 22.5, 5.2)
+    let v08 = amdahl_total_mb(16.0, 40.5, 4.9)
+    let v08_skip = amdahl_total_mb(16.0, 28.2, 3.8)
+    @assert(kineta_abs(naive - 602.0) < 1e-9)
+    @assert(kineta_abs(int8_int4 - 283.7) < 1e-9)
+    @assert(kineta_abs(v08 - 61.4) < 1e-9)
+    @assert(kineta_abs(v08_skip - 48.0) < 1e-9)
+    // Latency at the monograph's 40 GB/s: 15.05 / 7.0925 / 1.535 / 1.2 ms.
+    @assert(kineta_abs(amdahl_latency_ms(naive, BW) - 15.05) < 1e-9)
+    @assert(kineta_abs(amdahl_latency_ms(int8_int4, BW) - 7.0925) < 1e-9)
+    @assert(kineta_abs(amdahl_latency_ms(v08, BW) - 1.535) < 1e-9)
+    @assert(kineta_abs(amdahl_latency_ms(v08_skip, BW) - 1.2) < 1e-9)
+    // The quoted 1.05 ms/BPE-tok cannot come from 48 MB at 40 GB/s; it is a
+    // target (the c_verify = 1.05 factor), so the arithmetic is reported
+    // and the gap asserted rather than smoothed over.
+    @assert(amdahl_latency_ms(v08_skip, BW) > 1.05)
+}

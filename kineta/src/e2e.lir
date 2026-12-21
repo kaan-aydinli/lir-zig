@@ -1,0 +1,839 @@
+// End-to-end KINETA reference model (PDF Ch. 2 model assembly at the
+// tiny-verify scale): KFT-BPE ids -> embedding -> L hybrid blocks
+// (3 x ARH-DeltaProduct n_h = 2 : 1 x decoupled MLA) with Monarch-2 FFN +
+// Sigmoid/L1 MoE + nGPT SLERP -> shortlist LM head -> cross-entropy, plus
+//
+//   * a 4-bit FWHT-rotated packed KV cache that grows token by token,
+//   * Zero-BP local PC training (the CE error is propagated through each
+//     layer's own readout with a one-step spectral chain, and every readout
+//     and the head receive Hebbian-delta updates -- no global backward graph),
+//   * LayerSkip draft + shadow-buffer rollback of the recurrent ARH state,
+//   * ALR latent reasoning with the halting head and one LM-head commit,
+//   * greedy generation.
+//
+// The point is composition: every piece below is the same algorithm as its
+// chapter module, wired with consistent shapes, and the tests check the
+// end-to-end properties (sphere, recall, loss decrease, rollback bit-exact).
+
+const E2E_V: i64 = 300 // KFT byte ids are 9..264
+const E2E_D: i64 = 16
+const E2E_B: i64 = 4 // Monarch-2: D = B * B
+const E2E_L: i64 = 4 // 3 ARH + 1 MLA (the 3:1 hybrid)
+const E2E_H: i64 = 2 // ARH heads
+const E2E_DH: i64 = 16 // ARH head state (matches KINETA_ARH_DH)
+const E2E_DC: i64 = 16 // MLA latent width
+const E2E_DROPE: i64 = 8
+const E2E_E: i64 = 4 // MoE experts
+const E2E_K: i64 = 2 // routed per token
+const E2E_G: i64 = 8 // KV quantization group
+const E2E_NC: i64 = 4 // shortlist clusters
+const E2E_ROWS: i64 = E2E_V / E2E_NC // 75 rows per cluster
+// Long-context support: the RoPE table covers up to E2E_MAXT absolute
+// positions, while the MLA KV cache keeps only a fixed sliding window of
+// E2E_WIN recent positions. For sequences <= E2E_WIN this is identical to the
+// original full causal cache; beyond it, attention stays O(1) per token and
+// the 3 recurrent ARH blocks carry the longer history.
+const E2E_MAXT: i64 = 8192
+const E2E_WIN: i64 = 32
+
+// The struct field limit of this compiler is 32, so related tensors share
+// one allocation with a documented flat layout.
+struct E2EModel {
+    emb: *f64 // V x D
+    w_head: *f64 // V x D
+    w_cluster: *f64 // NC x D
+    w_halt: *f64 // D
+    alpha: *f64 // D
+    w_router: *f64 // L x E x D
+    moe_bias: *f64 // L x E
+    w_expert: *f64 // L x E x D x D
+    w_shared: *f64 // L x D x D
+    monarch: *f64 // L x 2 x B*B*B (M1 then M2)
+    gamma: *f64 // L x D
+    w_read: *f64 // L x D x D
+    w_kv: *f64 // L x H x 4 x D (k1, k2, v1, v2)
+    w_mix: *f64 // L x D x (H*DH)
+    arh_state: *f64 // L x H x DH x DH
+    arh_shadow: *f64 // L x H x DH x DH
+    w_Q: *f64 // D x D
+    w_QR: *f64 // DROPE x D
+    w_DKV: *f64 // DC x D
+    w_KR: *f64 // DROPE x D
+    w_UK: *f64 // D x DC
+    w_UV: *f64 // DC x DC
+    w_O: *f64 // D x DC
+    rope_cos: *f64 // MAXT x DROPE/2
+    rope_sin: *f64 // MAXT x DROPE/2
+    kv_raw: *u8 // MAXT x DC/2 packed 4-bit
+    kv_scale: *f64 // MAXT x DC/G
+    kv_rope: *f64 // MAXT x DROPE
+    kv_len: i64
+    kv_f64: *f64 // MAXT x DC unpacked keys, one row per cached position
+}
+
+fn e2e_fill(a: *f64, n: i64, scale: f64, rng: *i64) {
+    var i: i64 = 0
+    while i < n {
+        a[i] = (kineta_rng_unit(rng) * 2.0 - 1.0) * scale
+        i = i + 1
+    }
+}
+
+fn e2e_make(seed: i64) -> E2EModel {
+    let m_emb = @malloc(8 * E2E_V * E2E_D) as *f64
+    let m_head = @malloc(8 * E2E_V * E2E_D) as *f64
+    let m_cluster = @malloc(8 * E2E_NC * E2E_D) as *f64
+    let m_halt = @malloc(8 * E2E_D) as *f64
+    let m_alpha = @malloc(8 * E2E_D) as *f64
+    let m_router = @malloc(8 * E2E_L * E2E_E * E2E_D) as *f64
+    let m_bias = @malloc(8 * E2E_L * E2E_E) as *f64
+    let m_expert = @malloc(8 * E2E_L * E2E_E * E2E_D * E2E_D) as *f64
+    let m_shared = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let m_monarch = @malloc(8 * E2E_L * 2 * E2E_B * E2E_B * E2E_B) as *f64
+    let m_gamma = @malloc(8 * E2E_L * E2E_D) as *f64
+    let m_read = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let m_kv = @malloc(8 * E2E_L * E2E_H * 4 * E2E_D) as *f64
+    let m_mix = @malloc(8 * E2E_L * E2E_D * (E2E_H * E2E_DH)) as *f64
+    let m_state = @malloc(8 * E2E_L * E2E_H * E2E_DH * E2E_DH) as *f64
+    let m_shadow = @malloc(8 * E2E_L * E2E_H * E2E_DH * E2E_DH) as *f64
+    let m_Q = @malloc(8 * E2E_D * E2E_D) as *f64
+    let m_QR = @malloc(8 * E2E_DROPE * E2E_D) as *f64
+    let m_DKV = @malloc(8 * E2E_DC * E2E_D) as *f64
+    let m_KR = @malloc(8 * E2E_DROPE * E2E_D) as *f64
+    let m_UK = @malloc(8 * E2E_D * E2E_DC) as *f64
+    let m_UV = @malloc(8 * E2E_DC * E2E_DC) as *f64
+    let m_O = @malloc(8 * E2E_D * E2E_DC) as *f64
+    let m_rc = @malloc(8 * E2E_MAXT * (E2E_DROPE / 2)) as *f64
+    let m_rs = @malloc(8 * E2E_MAXT * (E2E_DROPE / 2)) as *f64
+    let m_kraw = @malloc(E2E_WIN * (E2E_DC / 2)) as *u8
+    let m_kscale = @malloc(8 * E2E_WIN * (E2E_DC / E2E_G)) as *f64
+    let m_krope = @malloc(8 * E2E_WIN * E2E_DROPE) as *f64
+    let m_kvf64 = @malloc(8 * E2E_WIN * E2E_DC) as *f64
+
+    var rng: i64 = seed
+    e2e_fill(m_emb, E2E_V * E2E_D, 0.35, &rng)
+    e2e_fill(m_cluster, E2E_NC * E2E_D, 0.5, &rng)
+    // The head has real cluster structure (centre + small noise), which is
+    // what the shortlist stage-1 routing relies on.
+    var t: i64 = 0
+    while t < E2E_V {
+        let cl = t / E2E_ROWS
+        var i: i64 = 0
+        while i < E2E_D {
+            m_head[t * E2E_D + i] = m_cluster[cl * E2E_D + i] + (kineta_rng_unit(&rng) * 2.0 - 1.0) * 0.05
+            i = i + 1
+        }
+        t = t + 1
+    }
+    e2e_fill(m_halt, E2E_D, 0.5, &rng)
+    e2e_fill(m_alpha, E2E_D, 0.2, &rng)
+    var i: i64 = 0
+    while i < E2E_D {
+        m_alpha[i] = 0.5 + m_alpha[i]
+        i = i + 1
+    }
+    e2e_fill(m_router, E2E_L * E2E_E * E2E_D, 0.4, &rng)
+    @memset(m_bias, 0, 8 * E2E_L * E2E_E)
+    e2e_fill(m_expert, E2E_L * E2E_E * E2E_D * E2E_D, 0.25, &rng)
+    e2e_fill(m_shared, E2E_L * E2E_D * E2E_D, 0.25, &rng)
+    e2e_fill(m_monarch, E2E_L * 2 * E2E_B * E2E_B * E2E_B, 0.25, &rng)
+    e2e_fill(m_gamma, E2E_L * E2E_D, 0.2, &rng)
+    i = 0
+    while i < E2E_L * E2E_D {
+        m_gamma[i] = 1.0 + m_gamma[i]
+        i = i + 1
+    }
+    // Readouts start near the identity so the untrained model is stable.
+    i = 0
+    while i < E2E_L * E2E_D * E2E_D {
+        m_read[i] = (kineta_rng_unit(&rng) * 2.0 - 1.0) * 0.1
+        i = i + 1
+    }
+    var l: i64 = 0
+    while l < E2E_L {
+        var r: i64 = 0
+        while r < E2E_D {
+            m_read[(l * E2E_D + r) * E2E_D + r] = 1.0
+            r = r + 1
+        }
+        l = l + 1
+    }
+    e2e_fill(m_kv, E2E_L * E2E_H * 4 * E2E_D, 0.4, &rng)
+    e2e_fill(m_mix, E2E_L * E2E_D * (E2E_H * E2E_DH), 0.15, &rng)
+    // ARH state starts at the identity in every head.
+    @memset(m_state, 0, 8 * E2E_L * E2E_H * E2E_DH * E2E_DH)
+    i = 0
+    while i < E2E_L * E2E_H {
+        var r2: i64 = 0
+        while r2 < E2E_DH {
+            m_state[(i * E2E_DH + r2) * E2E_DH + r2] = 1.0
+            r2 = r2 + 1
+        }
+        i = i + 1
+    }
+    @memset(m_shadow, 0, 8 * E2E_L * E2E_H * E2E_DH * E2E_DH)
+    e2e_fill(m_Q, E2E_D * E2E_D, 0.3, &rng)
+    e2e_fill(m_QR, E2E_DROPE * E2E_D, 0.3, &rng)
+    e2e_fill(m_DKV, E2E_DC * E2E_D, 0.3, &rng)
+    e2e_fill(m_KR, E2E_DROPE * E2E_D, 0.3, &rng)
+    e2e_fill(m_UK, E2E_D * E2E_DC, 0.3, &rng)
+    e2e_fill(m_UV, E2E_DC * E2E_DC, 0.3, &rng)
+    e2e_fill(m_O, E2E_D * E2E_DC, 0.3, &rng)
+    rope_table_fill(E2E_MAXT, E2E_DROPE, 1.0, m_rc, m_rs)
+    @memset(m_kraw, 0, E2E_WIN * (E2E_DC / 2))
+    @memset(m_kscale, 0, 8 * E2E_WIN * (E2E_DC / E2E_G))
+    @memset(m_krope, 0, 8 * E2E_WIN * E2E_DROPE)
+    @memset(m_kvf64, 0, 8 * E2E_WIN * E2E_DC)
+
+    return E2EModel {
+        emb: m_emb,
+        w_head: m_head,
+        w_cluster: m_cluster,
+        w_halt: m_halt,
+        alpha: m_alpha,
+        w_router: m_router,
+        moe_bias: m_bias,
+        w_expert: m_expert,
+        w_shared: m_shared,
+        monarch: m_monarch,
+        gamma: m_gamma,
+        w_read: m_read,
+        w_kv: m_kv,
+        w_mix: m_mix,
+        arh_state: m_state,
+        arh_shadow: m_shadow,
+        w_Q: m_Q,
+        w_QR: m_QR,
+        w_DKV: m_DKV,
+        w_KR: m_KR,
+        w_UK: m_UK,
+        w_UV: m_UV,
+        w_O: m_O,
+        rope_cos: m_rc,
+        rope_sin: m_rs,
+        kv_raw: m_kraw,
+        kv_scale: m_kscale,
+        kv_rope: m_krope,
+        kv_len: 0,
+        kv_f64: m_kvf64
+    }
+}
+
+fn e2e_free(m: *E2EModel) {
+    @free(m.emb as *u8)
+    @free(m.w_head as *u8)
+    @free(m.w_cluster as *u8)
+    @free(m.w_halt as *u8)
+    @free(m.alpha as *u8)
+    @free(m.w_router as *u8)
+    @free(m.moe_bias as *u8)
+    @free(m.w_expert as *u8)
+    @free(m.w_shared as *u8)
+    @free(m.monarch as *u8)
+    @free(m.gamma as *u8)
+    @free(m.w_read as *u8)
+    @free(m.w_kv as *u8)
+    @free(m.w_mix as *u8)
+    @free(m.arh_state as *u8)
+    @free(m.arh_shadow as *u8)
+    @free(m.w_Q as *u8)
+    @free(m.w_QR as *u8)
+    @free(m.w_DKV as *u8)
+    @free(m.w_KR as *u8)
+    @free(m.w_UK as *u8)
+    @free(m.w_UV as *u8)
+    @free(m.w_O as *u8)
+    @free(m.rope_cos as *u8)
+    @free(m.rope_sin as *u8)
+    @free(m.kv_raw as *u8)
+    @free(m.kv_scale as *u8)
+    @free(m.kv_rope as *u8)
+    @free(m.kv_f64 as *u8)
+}
+
+
+fn e2e_reset_cache(m: *E2EModel) {
+    m.kv_len = 0
+}
+
+// Fresh session: empty KV cache and ARH state back to the identity.
+fn e2e_reset(m: *E2EModel) {
+    m.kv_len = 0
+    @memset(m.arh_state, 0, 8 * E2E_L * E2E_H * E2E_DH * E2E_DH)
+    var i: i64 = 0
+    while i < E2E_L * E2E_H {
+        var r: i64 = 0
+        while r < E2E_DH {
+            m.arh_state[(i * E2E_DH + r) * E2E_DH + r] = 1.0
+            r = r + 1
+        }
+        i = i + 1
+    }
+}
+
+// h normalized to the sqrt(D) nGPT sphere.
+fn e2e_sphere(v: *f64, D: i64, out: *f64) {
+    var n2: f64 = 0.0
+    var i: i64 = 0
+    while i < D {
+        n2 = n2 + v[i] * v[i]
+        i = i + 1
+    }
+    let n = @sqrt(n2)
+    let s = @sqrt(D as f64)
+    i = 0
+    while i < D {
+        out[i] = v[i] * s / n
+        i = i + 1
+    }
+}
+
+// One ARH mixer: H heads, each with an n_h = 2 double-Householder state.
+fn e2e_arh_mix(m: *E2EModel, l: i64, h: *f64, out: *f64) {
+    var k1b: [E2E_DH]f64 = [0.0; E2E_DH]
+    var k2b: [E2E_DH]f64 = [0.0; E2E_DH]
+    var v1b: [E2E_DH]f64 = [0.0; E2E_DH]
+    var v2b: [E2E_DH]f64 = [0.0; E2E_DH]
+    var ohb: [E2E_DH]f64 = [0.0; E2E_DH]
+    var mixb: [E2E_H * E2E_DH]f64 = [0.0; E2E_H * E2E_DH]
+    let k1: *f64 = &k1b[0]
+    let k2: *f64 = &k2b[0]
+    let v1: *f64 = &v1b[0]
+    let v2: *f64 = &v2b[0]
+    let oh: *f64 = &ohb[0]
+    let mixbuf: *f64 = &mixb[0]
+    var hd: i64 = 0
+    while hd < E2E_H {
+        // w_kv layout: [l][hd][k1, k2, v1, v2][D].
+        let base = ((l * E2E_H + hd) * 4) * E2E_D
+        mv(@ptr_add(m.w_kv, base * 8), 1, E2E_D, h, k1)
+        mv(@ptr_add(m.w_kv, (base + E2E_D) * 8), 1, E2E_D, h, k2)
+        mv(@ptr_add(m.w_kv, (base + 2 * E2E_D) * 8), 1, E2E_D, h, v1)
+        mv(@ptr_add(m.w_kv, (base + 3 * E2E_D) * 8), 1, E2E_D, h, v2)
+        let n1 = norm2(k1, E2E_D)
+        let n2 = norm2(k2, E2E_D)
+        var i: i64 = 0
+        while i < E2E_D {
+            k1[i] = k1[i] / n1
+            k2[i] = k2[i] / n2
+            i = i + 1
+        }
+        let st = @ptr_add(m.arh_state, ((l * E2E_H + hd) * E2E_DH * E2E_DH) * 8)
+        arh_head_reflect(st, k1, v1, 2.0, k2, v2, 2.0, 0.0)
+        arh_head_out(st, h, oh)
+        i = 0
+        while i < E2E_DH {
+            mixbuf[hd * E2E_DH + i] = oh[i]
+            i = i + 1
+        }
+        hd = hd + 1
+    }
+    mv(@ptr_add(m.w_mix, l * E2E_D * (E2E_H * E2E_DH) * 8), E2E_D, E2E_H * E2E_DH, mixbuf, out)
+}
+
+// One MLA mixer: latent key/value goes into the packed 4-bit cache, the
+// query is absorbed (W_UK^T q) and attention runs in latent space over the
+// most recent E2E_WIN positions (ring-indexed cache slots).
+fn e2e_mla_mix(m: *E2EModel, pos: i64, h: *f64, out: *f64) {
+    var cb: [E2E_DC]f64 = [0.0; E2E_DC]
+    var krawb: [E2E_DROPE]f64 = [0.0; E2E_DROPE]
+    var qb: [E2E_D]f64 = [0.0; E2E_D]
+    var qab: [E2E_DC]f64 = [0.0; E2E_DC]
+    var qrb: [E2E_DROPE]f64 = [0.0; E2E_DROPE]
+    var scoresb: [E2E_WIN]f64 = [0.0; E2E_WIN]
+    var probsb: [E2E_WIN]f64 = [0.0; E2E_WIN]
+    var accb: [E2E_DC]f64 = [0.0; E2E_DC]
+    var vb: [E2E_DC]f64 = [0.0; E2E_DC]
+    let c: *f64 = &cb[0]
+    let kraw: *f64 = &krawb[0]
+    let q: *f64 = &qb[0]
+    let qa: *f64 = &qab[0]
+    let qr: *f64 = &qrb[0]
+    let scores: *f64 = &scoresb[0]
+    let probs: *f64 = &probsb[0]
+    let acc: *f64 = &accb[0]
+    let v: *f64 = &vb[0]
+    let slot = pos % E2E_WIN
+    mv(m.w_DKV, E2E_DC, E2E_D, h, c)
+    // Orthogonal FWHT spreads K/V outliers over all channels before the
+    // 4-bit pack (inner products are preserved exactly).
+    @assert_eq(fwht_normalized(c, E2E_DC), 0)
+    mv(m.w_KR, E2E_DROPE, E2E_D, h, kraw)
+    rope_lut_apply(kraw, pos, E2E_DROPE, m.rope_cos, m.rope_sin, @ptr_add(m.kv_rope, slot * E2E_DROPE * 8))
+    // 4-bit group pack into the ring cache slot.
+    var grp: i64 = 0
+    while grp < E2E_DC / E2E_G {
+        let sc = kv_pack_group(@ptr_add(c, grp * E2E_G * 8), E2E_G, @ptr_add(m.kv_raw, slot * (E2E_DC / 2) + grp * (E2E_G / 2)))
+        m.kv_scale[slot * (E2E_DC / E2E_G) + grp] = sc
+        grp = grp + 1
+    }
+    // Keep the unpacked row for this slot: every later token reuses it
+    // instead of re-decoding the packed cache (identical values).
+    grp = 0
+    while grp < E2E_DC / E2E_G {
+        kv_unpack_group(@ptr_add(m.kv_raw, slot * (E2E_DC / 2) + grp * (E2E_G / 2)), E2E_G, m.kv_scale[slot * (E2E_DC / E2E_G) + grp], @ptr_add(m.kv_f64 as *u8, (slot * E2E_DC + grp * E2E_G) * 8) as *f64)
+        grp = grp + 1
+    }
+    mv(m.w_Q, E2E_D, E2E_D, h, q)
+    mtv(m.w_UK, E2E_D, E2E_DC, q, qa)
+    @assert_eq(fwht_normalized(qa, E2E_DC), 0)
+    mv(m.w_QR, E2E_DROPE, E2E_D, h, qr)
+    rope_lut_apply(qr, pos, E2E_DROPE, m.rope_cos, m.rope_sin, qr)
+    var start = pos - (E2E_WIN - 1)
+    if start < 0 { start = 0 }
+    let nkeys = pos - start + 1
+    var u: i64 = 0
+    while u < nkeys {
+        let tau = start + u
+        let kslot = tau % E2E_WIN
+        let kb = @ptr_add(m.kv_f64 as *u8, kslot * E2E_DC * 8) as *f64
+        scores[u] = (dotv(qa, kb, E2E_DC) + dotv(qr, @ptr_add(m.kv_rope, kslot * E2E_DROPE * 8), E2E_DROPE)) / @sqrt(E2E_D as f64)
+        u = u + 1
+    }
+    mla_softmax(scores, nkeys, probs)
+    var j: i64 = 0
+    while j < E2E_DC {
+        acc[j] = 0.0
+        j = j + 1
+    }
+    u = 0
+    while u < nkeys {
+        let kslot = (start + u) % E2E_WIN
+        @vec_axpy(acc, probs[u], @ptr_add(m.kv_f64 as *u8, kslot * E2E_DC * 8) as *f64, E2E_DC)
+        u = u + 1
+    }
+    // The accumulated values are in the rotated basis: H is its own inverse.
+    @assert_eq(fwht_normalized(acc, E2E_DC), 0)
+    mv(m.w_UV, E2E_DC, E2E_DC, acc, v)
+    mv(m.w_O, E2E_D, E2E_DC, v, out)
+    m.kv_len = m.kv_len + 1
+}
+
+// Monarch-2 dense FFN + Sigmoid/L1 MoE, summed.
+fn e2e_ffn(m: *E2EModel, l: i64, h: *f64, out: *f64) {
+    var denseb: [E2E_D]f64 = [0.0; E2E_D]
+    var rlb: [E2E_E]f64 = [0.0; E2E_E]
+    var idxb: [E2E_K]i64 = [0; E2E_K]
+    var wtsb: [E2E_K]f64 = [0.0; E2E_K]
+    var mob: [E2E_D]f64 = [0.0; E2E_D]
+    var exb: [E2E_D]f64 = [0.0; E2E_D]
+    var shb: [E2E_D]f64 = [0.0; E2E_D]
+    let dense: *f64 = &denseb[0]
+    let rl: *f64 = &rlb[0]
+    let idx: *i64 = &idxb[0]
+    let wts: *f64 = &wtsb[0]
+    let mo: *f64 = &mob[0]
+    let ex: *f64 = &exb[0]
+    let sh: *f64 = &shb[0]
+    // monarch layout: [l][M1, M2][B*B*B].
+    let mb = E2E_B * E2E_B * E2E_B
+    monarch2_forward(h, @ptr_add(m.monarch, (l * 2) * mb * 8), @ptr_add(m.monarch, (l * 2 + 1) * mb * 8), @ptr_add(m.gamma, l * E2E_D * 8), E2E_B, dense)
+    mv(@ptr_add(m.w_router, l * E2E_E * E2E_D * 8), E2E_E, E2E_D, h, rl)
+    if (moe_route(rl, @ptr_add(m.moe_bias, l * E2E_E * 8), E2E_E, E2E_K, idx, wts) != 0) {
+        mat_zero(mo, E2E_D)
+    } else {
+        mat_zero(mo, E2E_D)
+        var s: i64 = 0
+        while s < E2E_K {
+            let e = idx[s]
+            mv(@ptr_add(m.w_expert, ((l * E2E_E + e) * E2E_D * E2E_D) * 8), E2E_D, E2E_D, h, ex)
+            var i: i64 = 0
+            while i < E2E_D {
+                mo[i] = mo[i] + wts[s] * ex[i]
+                i = i + 1
+            }
+            s = s + 1
+        }
+    }
+    mv(@ptr_add(m.w_shared, l * E2E_D * E2E_D * 8), E2E_D, E2E_D, h, sh)
+    var i: i64 = 0
+    while i < E2E_D {
+        out[i] = dense[i] + mo[i] + sh[i]
+        i = i + 1
+    }
+}
+
+// One full block: mixer -> FFN -> SLERP residual -> readout -> sphere.
+// `rin` receives the readout input (the post-SLERP state) for the local PC
+// update; callers that do not train pass a scratch buffer.
+fn e2e_block(m: *E2EModel, l: i64, pos: i64, h: *f64, rin: *f64) {
+    var mixbuf: [E2E_D]f64 = [0.0; E2E_D]
+    var fbuf: [E2E_D]f64 = [0.0; E2E_D]
+    var rbuf: [E2E_D]f64 = [0.0; E2E_D]
+    let mix = &mixbuf[0]
+    let f = &fbuf[0]
+    let r = &rbuf[0]
+    if (l % 4 == 3) {
+        e2e_mla_mix(m, pos, h, mix)
+    } else {
+        e2e_arh_mix(m, l, h, mix)
+    }
+    e2e_ffn(m, l, mix, f)
+    if (ngpt_slerp_step(h, f, m.alpha, E2E_D, h) != 0) { return }
+    var i: i64 = 0
+    while i < E2E_D {
+        rin[i] = h[i]
+        i = i + 1
+    }
+    mv(@ptr_add(m.w_read, l * E2E_D * E2E_D * 8), E2E_D, E2E_D, h, r)
+    e2e_sphere(r, E2E_D, h)
+}
+
+fn e2e_forward(m: *E2EModel, tok: i64, pos: i64, hout: *f64) -> i64 {
+    if (tok < 0 or tok >= E2E_V) { return -1 }
+    if (pos < 0 or pos >= E2E_MAXT) { return -2 }
+    var i: i64 = 0
+    while i < E2E_D {
+        hout[i] = m.emb[tok * E2E_D + i]
+        i = i + 1
+    }
+    let rin = @malloc(8 * E2E_D) as *f64
+    defer @free(rin as *u8)
+    var l: i64 = 0
+    while l < E2E_L {
+        e2e_block(m, l, pos, hout, rin)
+        l = l + 1
+    }
+    return 0
+}
+
+fn e2e_logits(m: *E2EModel, h: *f64, logits: *f64) {
+    mv(m.w_head, E2E_V, E2E_D, h, logits)
+}
+
+// Two-stage shortlist at reference scale: score the NC cluster centres,
+// keep the best two clusters, and score only those rows exactly. Returns
+// the number of rows scored and writes their ids/scores.
+fn e2e_shortlist(m: *E2EModel, h: *f64, cand: *i64, scores: *f64) -> i64 {
+    let cscore = @malloc(8 * E2E_NC) as *f64
+    let used = @malloc(8 * E2E_NC) as *i64
+    defer {
+        @free(cscore as *u8)
+        @free(used as *u8)
+    }
+    mv(m.w_cluster, E2E_NC, E2E_D, h, cscore)
+    @memset(used, 0, 8 * E2E_NC)
+    var cl: i64 = 0
+    var n: i64 = 0
+    while cl < 2 {
+        var best: i64 = 0
+        var bv: f64 = -1e300
+        var c: i64 = 0
+        while c < E2E_NC {
+            if used[c] == 0 and cscore[c] > bv {
+                bv = cscore[c]
+                best = c
+            }
+            c = c + 1
+        }
+        used[best] = 1
+        var r: i64 = 0
+        while r < E2E_ROWS {
+            let t = best * E2E_ROWS + r
+            cand[n] = t
+            scores[n] = dotv(@ptr_add(m.w_head, t * E2E_D * 8), h, E2E_D)
+            n = n + 1
+            r = r + 1
+        }
+        cl = cl + 1
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Shadow-buffer rollback of the recurrent ARH state (PDF Ch. 5.3/10.3).
+// The committed state is snapshotted before a draft run; a rejected draft
+// restores it by pointer copy, so no matrix inversion is ever attempted.
+// ---------------------------------------------------------------------------
+
+fn e2e_shadow_save_all(m: *E2EModel) {
+    ls_copy(m.arh_shadow, m.arh_state, E2E_L * E2E_H * E2E_DH * E2E_DH)
+}
+
+fn e2e_shadow_restore_all(m: *E2EModel) {
+    ls_copy(m.arh_state, m.arh_shadow, E2E_L * E2E_H * E2E_DH * E2E_DH)
+}
+
+// Runs layers [l0, l1) on h in place, recording nothing.
+fn e2e_run_layers(m: *E2EModel, l0: i64, l1: i64, pos: i64, h: *f64) {
+    let rin = @malloc(8 * E2E_D) as *f64
+    defer @free(rin as *u8)
+    var l: i64 = l0
+    while l < l1 {
+        e2e_block(m, l, pos, h, rin)
+        l = l + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-BP local PC training (PDF Ch. 3/13.2). For each token the CE error is
+// turned into dL/dh through the head, then one top-down spectral chain
+// propagates it through each layer's own readout:
+//
+//   W_head  -= lr * (softmax - onehot) h_L^T
+//   delta    = W_head^T (softmax - onehot)
+//   W_read[l] -= lr * rin_l delta_{l+1}^T ,  delta_l = W_read[l]^T delta_{l+1}
+//
+// The shared expert and the routed experts of the layer receive the same
+// local Hebbian-delta update. There is no global backward graph: each layer
+// only sees its own readout and its local delta.
+// ---------------------------------------------------------------------------
+
+// Compute the local PC gradients for one token sequence `toks[0..n-1]`
+// without touching the weights. The g_* buffers receive the per-token
+// gradient sums; the caller scales by 1/(n-1), which lets a driver feed the
+// gradients to any optimizer (8-bit SR AdamW in pretrain_driver.lir) while
+// e2e_train_step keeps its plain-SGD reference path.
+fn e2e_pc_grad(m: *E2EModel, toks: *i64, n: i64, g_head: *f64, g_read: *f64, g_shared: *f64, g_expert: *f64, counts: *i64) -> f64 {
+    if n < 2 { return 0.0 }
+    @memset(counts, 0, 8 * E2E_L * E2E_E)
+    @memset(g_head, 0, 8 * E2E_V * E2E_D)
+    @memset(g_read, 0, 8 * E2E_L * E2E_D * E2E_D)
+    @memset(g_shared, 0, 8 * E2E_L * E2E_D * E2E_D)
+    @memset(g_expert, 0, 8 * E2E_L * E2E_E * E2E_D * E2E_D)
+    return e2e_pc_grad_into(m, toks, n, g_head, g_read, g_shared, g_expert, counts)
+}
+
+// Same computation, but the gradient buffers are accumulated into instead of
+// being zeroed first. A caller that owns the accumulation (pretrain_step)
+// zeroes them once per optimizer step, so the per-token 87 KB of memset and
+// the copy into the flat gradient disappear; the addition order per element
+// is unchanged, so the result is bit-identical.
+fn e2e_pc_grad_into(m: *E2EModel, toks: *i64, n: i64, g_head: *f64, g_read: *f64, g_shared: *f64, g_expert: *f64, counts: *i64) -> f64 {
+    if n < 2 { return 0.0 }
+    let h = @malloc(8 * E2E_D) as *f64
+    let lin = @malloc(8 * E2E_L * E2E_D) as *f64
+    let rin = @malloc(8 * E2E_L * E2E_D) as *f64
+    let logits = @malloc(8 * E2E_V) as *f64
+    let probs = @malloc(8 * E2E_V) as *f64
+    let delta = @malloc(8 * E2E_D) as *f64
+    let delta2 = @malloc(8 * E2E_D) as *f64
+    let rl = @malloc(8 * E2E_E) as *f64
+    let idx = @malloc(8 * E2E_K) as *i64
+    let wts = @malloc(8 * E2E_K) as *f64
+    defer {
+        @free(h as *u8)
+        @free(lin as *u8)
+        @free(rin as *u8)
+        @free(logits as *u8)
+        @free(probs as *u8)
+        @free(delta as *u8)
+        @free(delta2 as *u8)
+        @free(rl as *u8)
+        @free(idx as *u8)
+        @free(wts as *u8)
+    }
+    e2e_reset(m)
+    var loss_sum: f64 = 0.0
+    var t: i64 = 0
+    while t < n - 1 {
+        let tok = toks[t]
+        let target = toks[t + 1]
+        var i: i64 = 0
+        while i < E2E_D {
+            h[i] = m.emb[tok * E2E_D + i]
+            i = i + 1
+        }
+        var l: i64 = 0
+        while l < E2E_L {
+            i = 0
+            while i < E2E_D {
+                lin[l * E2E_D + i] = h[i]
+                i = i + 1
+            }
+            e2e_block(m, l, t, h, @ptr_add(rin, l * E2E_D * 8))
+            l = l + 1
+        }
+        e2e_logits(m, h, logits)
+        var mx = logits[0]
+        var m1 = logits[0]
+        var m2 = logits[0]
+        var m3 = logits[0]
+        var vi: i64 = 1
+        while vi + 3 < E2E_V {
+            if (logits[vi] > mx) { mx = logits[vi] }
+            if (logits[vi + 1] > m1) { m1 = logits[vi + 1] }
+            if (logits[vi + 2] > m2) { m2 = logits[vi + 2] }
+            if (logits[vi + 3] > m3) { m3 = logits[vi + 3] }
+            vi = vi + 4
+        }
+        while vi < E2E_V {
+            if (logits[vi] > mx) { mx = logits[vi] }
+            vi = vi + 1
+        }
+        if (m1 > mx) { mx = m1 }
+        if (m2 > mx) { mx = m2 }
+        if (m3 > mx) { mx = m3 }
+        var psum: f64 = 0.0
+        vi = 0
+        while vi < E2E_V {
+            probs[vi] = kineta_exp(logits[vi] - mx)
+            psum = psum + probs[vi]
+            vi = vi + 1
+        }
+        loss_sum = loss_sum + (mx + kineta_log(psum) - logits[target])
+        let inv_psum = 1.0 / psum
+        vi = 0
+        while vi < E2E_V {
+            probs[vi] = probs[vi] * inv_psum
+            vi = vi + 1
+        }
+        probs[target] = probs[target] - 1.0 // dL/dlogits
+        // Top error through the head as it was during the forward pass.
+        mtv(m.w_head, E2E_V, E2E_D, probs, delta)
+        var v: i64 = 0
+        while v < E2E_V {
+            @vec_axpy(@ptr_add(g_head as *u8, v * E2E_D * 8) as *f64, probs[v], h, E2E_D)
+            v = v + 1
+        }
+        // Reverse local chain over the layers; gradients accumulate.
+        var ll: i64 = E2E_L
+        while ll > 0 {
+            ll = ll - 1
+            mv(@ptr_add(m.w_router, ll * E2E_E * E2E_D * 8), E2E_E, E2E_D, @ptr_add(lin, ll * E2E_D * 8), rl)
+            if (moe_route(rl, @ptr_add(m.moe_bias, ll * E2E_E * 8), E2E_E, E2E_K, idx, wts) == 0) {
+                var s: i64 = 0
+                while s < E2E_K {
+                    let e = idx[s]
+                    counts[ll * E2E_E + e] = counts[ll * E2E_E + e] + 1
+                    let ws = wts[s]
+                    var r: i64 = 0
+                    while r < E2E_D {
+                        let gs = ws * lin[ll * E2E_D + r]
+                        @vec_axpy(@ptr_add(g_expert as *u8, ((ll * E2E_E + e) * E2E_D + r) * E2E_D * 8) as *f64, gs, delta, E2E_D)
+                        r = r + 1
+                    }
+                    s = s + 1
+                }
+            }
+            var r2: i64 = 0
+            while r2 < E2E_D {
+                @vec_axpy(@ptr_add(g_shared as *u8, (ll * E2E_D + r2) * E2E_D * 8) as *f64, lin[ll * E2E_D + r2], delta, E2E_D)
+                r2 = r2 + 1
+            }
+            // Propagate through the current readout.
+            mtv(@ptr_add(m.w_read, ll * E2E_D * E2E_D * 8), E2E_D, E2E_D, delta, delta2)
+            r2 = 0
+            while r2 < E2E_D {
+                @vec_axpy(@ptr_add(g_read as *u8, (ll * E2E_D + r2) * E2E_D * 8) as *f64, rin[ll * E2E_D + r2], delta, E2E_D)
+                r2 = r2 + 1
+            }
+            i = 0
+            while i < E2E_D {
+                delta[i] = delta2[i]
+                i = i + 1
+            }
+        }
+        t = t + 1
+    }
+    return loss_sum / ((n - 1) as f64)
+}
+
+fn e2e_train_step(m: *E2EModel, toks: *i64, n: i64, lr: f64) -> f64 {
+    let counts = @malloc(8 * E2E_L * E2E_E) as *i64
+    let g_head = @malloc(8 * E2E_V * E2E_D) as *f64
+    let g_read = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let g_shared = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let g_expert = @malloc(8 * E2E_L * E2E_E * E2E_D * E2E_D) as *f64
+    defer {
+        @free(counts as *u8)
+        @free(g_head as *u8)
+        @free(g_read as *u8)
+        @free(g_shared as *u8)
+        @free(g_expert as *u8)
+    }
+    let loss = e2e_pc_grad(m, toks, n, g_head, g_read, g_shared, g_expert, counts)
+    if n < 2 { return loss }
+    // One averaged update per sequence.
+    let inv = lr / ((n - 1) as f64)
+    var a: i64 = 0
+    while a < E2E_V * E2E_D {
+        m.w_head[a] = m.w_head[a] - inv * g_head[a]
+        a = a + 1
+    }
+    a = 0
+    while a < E2E_L * E2E_D * E2E_D {
+        m.w_read[a] = m.w_read[a] - inv * g_read[a]
+        m.w_shared[a] = m.w_shared[a] - inv * g_shared[a]
+        a = a + 1
+    }
+    a = 0
+    while a < E2E_L * E2E_E * E2E_D * E2E_D {
+        m.w_expert[a] = m.w_expert[a] - inv * g_expert[a]
+        a = a + 1
+    }
+    // Auxiliary-loss-free load balancing: one sign update per layer from the
+    // routes seen in this sequence (K assignments per token).
+    var bl: i64 = 0
+    while bl < E2E_L {
+        moe_update_bias(@ptr_add(m.moe_bias, bl * E2E_E * 8), @ptr_add(counts, bl * E2E_E * 8), E2E_E, (n - 1) * E2E_K, 1e-3)
+        bl = bl + 1
+    }
+    return loss
+}
+// ---------------------------------------------------------------------------
+// Inference: ALR latent loop with the halting head, then ONE shortlist
+// LM-head commit (PDF Ch. 11).
+// ---------------------------------------------------------------------------
+
+fn e2e_argmax(v: *f64, n: i64) -> i64 {
+    var best: i64 = 0
+    var bv: f64 = -1e300
+    var i: i64 = 0
+    while i < n {
+        if v[i] > bv {
+            bv = v[i]
+            best = i
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// Returns the committed token id; steps_out receives the ALR step count and
+// commits_out the LM-head commit count (always 1).
+fn e2e_predict(m: *E2EModel, h: *f64, steps_out: *i64, commits_out: *i64) -> i64 {
+    let max_steps: i64 = 3
+    let commits = @malloc(8) as *i64
+    defer @free(commits as *u8)
+    steps_out[0] = alr_run(h, m.w_halt, 0.0, max_steps, 0.90, E2E_D, commits)
+    commits_out[0] = commits[0]
+    let cand = @malloc(8 * 2 * E2E_ROWS) as *i64
+    let scores = @malloc(8 * 2 * E2E_ROWS) as *f64
+    defer {
+        @free(cand as *u8)
+        @free(scores as *u8)
+    }
+    let n = e2e_shortlist(m, h, cand, scores)
+    return cand[e2e_argmax(scores, n)]
+}
+
+// Greedy generation with the KV cache. Returns the number of positions used.
+fn e2e_generate(m: *E2EModel, prompt: *i64, np: i64, out: *i64, n_new: i64) -> i64 {
+    e2e_reset(m)
+    let h = @malloc(8 * E2E_D) as *f64
+    let steps = @malloc(8) as *i64
+    let commits = @malloc(8) as *i64
+    defer {
+        @free(h as *u8)
+        @free(steps as *u8)
+        @free(commits as *u8)
+    }
+    var pos: i64 = 0
+    while pos < np {
+        e2e_forward(m, prompt[pos], pos, h)
+        pos = pos + 1
+    }
+    var tok = e2e_predict(m, h, steps, commits)
+    var k: i64 = 0
+    while k < n_new {
+        out[k] = tok
+        if pos < E2E_MAXT {
+            e2e_forward(m, tok, pos, h)
+            pos = pos + 1
+        }
+        tok = e2e_predict(m, h, steps, commits)
+        k = k + 1
+    }
+    return pos
+}

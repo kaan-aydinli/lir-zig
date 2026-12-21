@@ -22,7 +22,7 @@ pub export fn lir_gemm_f64(
     k_in: i64,
     n_in: i64,
     flags: u64,
-) callconv(.C) i64 {
+) callconv(.c) i64 {
     return core.entry(gemmScalar, a, b, c, m_in, k_in, n_in, flags);
 }
 

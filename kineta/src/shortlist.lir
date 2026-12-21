@@ -1,0 +1,370 @@
+// Two-stage Top-8K INT4 Shortlist LM Head (PDF Ch. 10.2).
+//
+// Stage 1: 256 coarse cluster centres of the vocabulary embeddings; the
+// final hidden state scores every centre (INT8 in production) and the best
+// `c` clusters -- 32 of 256, i.e. 8192 candidate tokens -- are kept.
+// Stage 2: only those rows are read, group-quantized INT4 (g = 64), and
+// scored exactly. The full head is 65536 x 4096 FP16 = 512 MiB per token;
+// the shortlist path reads 8192 rows of 4096/2 + 2*(4096/64) = 2176 bytes.
+//
+// At reference scale the same algorithm runs on V = 1024, D = 16, 16
+// clusters of 64 rows, keeping c = 4 clusters (256 rows), and the recall of
+// the true top-k is measured against the exact full head instead of
+// asserted from the monograph.
+
+struct ShortlistHead {
+    V: i64
+    D: i64
+    g: i64
+    n_clusters: i64
+    rows_per_cluster: i64
+    w_full: *f64 // exact weights, the oracle for recall
+    centers: *f64 // n_clusters x D
+    w_packed: *u8 // V x (D/2) nibbles, signed 4-bit two's complement
+    w_scales: *f64 // V x (D/g)
+    cluster_of: *i64 // V
+}
+
+// Wire bytes of one shortlist row: D/2 nibble bytes + one 2-byte FP16
+// scale per 64-value group (PDF: 4096/2 + 128 = 2176).
+fn sl_row_bytes(D: i64, g: i64) -> i64 {
+    return D / 2 + 2 * (D / g)
+}
+
+fn sl_shortlist_bytes(S: i64, D: i64, g: i64) -> i64 {
+    return S * sl_row_bytes(D, g)
+}
+
+fn sl_full_head_bytes(V: i64, D: i64, elem_bytes: i64) -> i64 {
+    return V * D * elem_bytes
+}
+
+// Symmetric signed 4-bit group quantization: scale = max_abs / 7, two
+// nibbles per byte (low nibble first), round half away from zero.
+fn sl_quant_row(row: *f64, D: i64, g: i64, q4: *u8, scales: *f64, q4_off: i64, scale_off: i64) {
+    var grp: i64 = 0
+    while grp < D / g {
+        var max_abs: f64 = 0.0
+        var i: i64 = 0
+        while i < g {
+            let a = kineta_abs(row[grp * g + i])
+            if a > max_abs { max_abs = a }
+            i = i + 1
+        }
+        let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 7.0 }
+        scales[scale_off + grp] = scale
+        i = 0
+        while i < g {
+            var q = (row[grp * g + i] / scale) as i64
+            let frac = row[grp * g + i] / scale - (q as f64)
+            if frac >= 0.5 { q = q + 1 }
+            if frac <= -0.5 { q = q - 1 }
+            if q > 7 { q = 7 }
+            if q < -7 { q = -7 }
+            let nib: u8 = (q & 0xF) as u8
+            let idx = grp * g + i
+            let byte_i = q4_off + idx / 2
+            if i % 2 == 0 {
+                q4[byte_i] = (q4[byte_i] & 0xF0) | nib
+            } else {
+                q4[byte_i] = (q4[byte_i] & 0x0F) | (nib << 4)
+            }
+            i = i + 1
+        }
+        grp = grp + 1
+    }
+}
+
+fn sl_group_value(q4: *u8, q4_off: i64, idx: i64, scale: f64) -> f64 {
+    let byte = q4[q4_off + idx / 2]
+    let nib: i64 = if idx % 2 == 0 { (byte & 0xF) as i64 } else { ((byte >> 4) & 0xF) as i64 }
+    let signed = if nib >= 8 { nib - 16 } else { nib }
+    return (signed as f64) * scale
+}
+
+fn sl_dequant_row(q4: *u8, scales: *f64, D: i64, g: i64, q4_off: i64, scale_off: i64, out: *f64) {
+    var i: i64 = 0
+    while i < D {
+        out[i] = sl_group_value(q4, q4_off, i, scales[scale_off + i / g])
+        i = i + 1
+    }
+}
+
+// dot(dequant(row), h) without materializing the row.
+fn sl_row_dot(q4: *u8, scales: *f64, h: *f64, D: i64, g: i64, q4_off: i64, scale_off: i64) -> f64 {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < D {
+        acc = acc + sl_group_value(q4, q4_off, i, scales[scale_off + i / g]) * h[i]
+        i = i + 1
+    }
+    return acc
+}
+
+// Deterministic synthetic head: cluster c owns rows [c*R, (c+1)*R).
+// Rows are clustered (centre + small noise), the realistic structure the
+// shortlist relies on; centres are the exact cluster means and the INT4
+// copy is quantized from w_full.
+fn sl_make_head(V: i64, D: i64, n_clusters: i64, g: i64, spread: f64, seed: i64) -> ShortlistHead {
+    let w = @malloc(8 * V * D) as *f64
+    let centers = @malloc(8 * n_clusters * D) as *f64
+    let q4 = @malloc(V * (D / 2)) as *u8
+    let scales = @malloc(8 * V * (D / g)) as *f64
+    let cluster_of = @malloc(8 * V) as *i64
+    var rng: i64 = seed
+    var i: i64 = 0
+    while i < n_clusters * D {
+        centers[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    let rpc = V / n_clusters
+    var t: i64 = 0
+    while t < V {
+        let c0 = t / rpc
+        i = 0
+        while i < D {
+            w[t * D + i] = centers[c0 * D + i] + (kineta_rng_unit(&rng) * 2.0 - 1.0) * spread
+            i = i + 1
+        }
+        t = t + 1
+    }
+    var c: i64 = 0
+    while c < n_clusters {
+        i = 0
+        while i < D {
+            var acc: f64 = 0.0
+            var r: i64 = 0
+            while r < rpc {
+                acc = acc + w[(c * rpc + r) * D + i]
+                r = r + 1
+            }
+            centers[c * D + i] = acc / (rpc as f64)
+            i = i + 1
+        }
+        c = c + 1
+    }
+    t = 0
+    while t < V {
+        cluster_of[t] = t / rpc
+        sl_quant_row(@ptr_add(w, t * D * 8), D, g, q4, scales, t * (D / 2), t * (D / g))
+        t = t + 1
+    }
+    return ShortlistHead {
+        V: V,
+        D: D,
+        g: g,
+        n_clusters: n_clusters,
+        rows_per_cluster: rpc,
+        w_full: w,
+        centers: centers,
+        w_packed: q4,
+        w_scales: scales,
+        cluster_of: cluster_of
+    }
+}
+
+fn sl_free_head(head: *ShortlistHead) {
+    @free(head.w_full as *u8)
+    @free(head.centers as *u8)
+    @free(head.w_packed as *u8)
+    @free(head.w_scales as *u8)
+    @free(head.cluster_of as *u8)
+}
+
+// Stage 1: indices of the c best-scoring centres (descending score).
+fn sl_coarse_select(head: *ShortlistHead, h: *f64, c: i64, out_clusters: *i64) {
+    var used = @malloc(8 * head.n_clusters) as *i64
+    defer @free(used as *u8)
+    @memset(used, 0, 8 * head.n_clusters)
+    var slot: i64 = 0
+    while slot < c {
+        var best: i64 = 0
+        var best_v: f64 = -1e300
+        var cl: i64 = 0
+        while cl < head.n_clusters {
+            if used[cl] == 0 {
+                var acc: f64 = 0.0
+                var i: i64 = 0
+                while i < head.D {
+                    acc = acc + head.centers[cl * head.D + i] * h[i]
+                    i = i + 1
+                }
+                if acc > best_v {
+                    best_v = acc
+                    best = cl
+                }
+            }
+            cl = cl + 1
+        }
+        used[best] = 1
+        out_clusters[slot] = best
+        slot = slot + 1
+    }
+}
+
+// Stage 1 + Stage 2: writes the shortlist candidates' exact logits.
+// Returns the candidate count (c * rows_per_cluster).
+fn sl_forward(head: *ShortlistHead, h: *f64, c: i64, out_tok: *i64, out_score: *f64) -> i64 {
+    let clusters = @malloc(8 * c) as *i64
+    defer @free(clusters as *u8)
+    sl_coarse_select(head, h, c, clusters)
+    var w: i64 = 0
+    var s: i64 = 0
+    while s < c {
+        var r: i64 = 0
+        while r < head.rows_per_cluster {
+            let t = clusters[s] * head.rows_per_cluster + r
+            out_tok[w] = t
+            out_score[w] = sl_row_dot(head.w_packed, head.w_scales, h, head.D, head.g, t * (head.D / 2), t * (head.D / head.g))
+            w = w + 1
+            r = r + 1
+        }
+        s = s + 1
+    }
+    return w
+}
+
+// Brute-force top-k over the exact weights (the answer the shortlist must
+// preserve). Selection sort, k small.
+fn sl_exact_topk(head: *ShortlistHead, h: *f64, k: i64, out_tok: *i64, out_score: *f64) {
+    var used = @malloc(8 * head.V) as *i64
+    defer @free(used as *u8)
+    @memset(used, 0, 8 * head.V)
+    var slot: i64 = 0
+    while slot < k {
+        var best: i64 = 0
+        var best_v: f64 = -1e300
+        var t: i64 = 0
+        while t < head.V {
+            if used[t] == 0 {
+                var acc: f64 = 0.0
+                var i: i64 = 0
+                while i < head.D {
+                    acc = acc + head.w_full[t * head.D + i] * h[i]
+                    i = i + 1
+                }
+                if acc > best_v {
+                    best_v = acc
+                    best = t
+                }
+            }
+            t = t + 1
+        }
+        used[best] = 1
+        out_tok[slot] = best
+        out_score[slot] = best_v
+        slot = slot + 1
+    }
+}
+
+// How many of the exact top-k tokens the shortlist contains.
+fn sl_recall_topk(head: *ShortlistHead, h: *f64, c: i64, k: i64) -> i64 {
+    let ex_tok = @malloc(8 * k) as *i64
+    let ex_score = @malloc(8 * k) as *f64
+    let sh_tok = @malloc(8 * head.V) as *i64
+    let sh_score = @malloc(8 * head.V) as *f64
+    defer {
+        @free(ex_tok as *u8)
+        @free(ex_score as *u8)
+        @free(sh_tok as *u8)
+        @free(sh_score as *u8)
+    }
+    sl_exact_topk(head, h, k, ex_tok, ex_score)
+    let n_sh = sl_forward(head, h, c, sh_tok, sh_score)
+    var found: i64 = 0
+    var a: i64 = 0
+    while a < k {
+        var b: i64 = 0
+        while b < n_sh {
+            if (sh_tok[b] == ex_tok[a]) { found = found + 1 }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return found
+}
+
+#[test]
+fn shortlist_memory_contract_matches_the_monograph_numbers() {
+    // PDF Ch. 10.2: one row of the 4096-dim, g=64 INT4 head is 2176 bytes.
+    @assert_eq(sl_row_bytes(4096, 64), 2176)
+    // 8192 shortlist rows -> 17.825.792 bytes (17,8 MB).
+    @assert_eq(sl_shortlist_bytes(8192, 4096, 64), 17825792)
+    // Full 65536 x 4096 FP16 head -> 512 MiB.
+    @assert_eq(sl_full_head_bytes(65536, 4096, 2), 536870912)
+    // The exact INT4 shortlist is a >30x traffic reduction; the monograph's
+    // low-rank 16 MB figure would reach 32x and is below the exact size.
+    @assert(sl_full_head_bytes(65536, 4096, 2) > 30 * sl_shortlist_bytes(8192, 4096, 64))
+    @assert(16000000 < sl_shortlist_bytes(8192, 4096, 64))
+}
+
+#[test]
+fn shortlist_int4_rows_stay_within_one_step_and_score_exactly() {
+    const D: i64 = 16
+    const g: i64 = 8
+    let row = @malloc(8 * D) as *f64
+    let q4 = @malloc(D / 2) as *u8
+    let scales = @malloc(8 * (D / g)) as *f64
+    let back = @malloc(8 * D) as *f64
+    var i: i64 = 0
+    while i < D {
+        row[i] = ((i * 11) % 13) as f64 * 0.3 - 1.8
+        i = i + 1
+    }
+    sl_quant_row(row, D, g, q4, scales, 0, 0)
+    sl_dequant_row(q4, scales, D, g, 0, 0, back)
+    i = 0
+    while i < D {
+        let scale = scales[i / g]
+        @assert(kineta_abs(row[i] - back[i]) <= scale + 1e-12)
+        i = i + 1
+    }
+    // Streaming dot equals the dot against the dequantized row.
+    let h = @malloc(8 * D) as *f64
+    i = 0
+    while i < D {
+        h[i] = 0.25 * (i as f64) - 0.5
+        i = i + 1
+    }
+    var want: f64 = 0.0
+    i = 0
+    while i < D {
+        want = want + back[i] * h[i]
+        i = i + 1
+    }
+    @assert(kineta_abs(sl_row_dot(q4, scales, h, D, g, 0, 0) - want) < 1e-12)
+    @free(row as *u8) @free(q4 as *u8) @free(scales as *u8)
+    @free(back as *u8) @free(h as *u8)
+}
+
+#[test]
+fn shortlist_recall_preserves_the_exact_top_k() {
+    const V: i64 = 1024
+    const D: i64 = 16
+    const n_clusters: i64 = 16
+    const g: i64 = 8
+    const c: i64 = 4
+    const k: i64 = 8
+    var head = sl_make_head(V, D, n_clusters, g, 0.10, 2026)
+    let h = @malloc(8 * D) as *f64
+    var rng: i64 = 7
+    var total: i64 = 0
+    var found: i64 = 0
+    var trial: i64 = 0
+    while trial < 100 {
+        var i: i64 = 0
+        while i < D {
+            h[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+            i = i + 1
+        }
+        found = found + sl_recall_topk(&head, h, c, k)
+        total = total + k
+        trial = trial + 1
+    }
+    // The shortlist keeps 256 of 1024 rows (25%) and must contain the true
+    // top-8 for at least 99% of random queries at reference scale; the
+    // production gate (>= 99.9%) applies to the trained 65K head.
+    @assert(found * 100 >= total * 99)
+    sl_free_head(&head)
+    @free(h as *u8)
+}

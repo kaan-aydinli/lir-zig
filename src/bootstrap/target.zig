@@ -10,6 +10,9 @@ pub const Arch = enum(u8) {
     aarch64 = 1,
     riscv64 = 2,
     wasm32 = 3,
+    /// NVIDIA PTX (sm_90a): not a host ISA — `lir build` emits PTX text for
+    /// `ptxas`/driver compilation elsewhere, it never executes here.
+    nvptx = 4,
 
     pub fn name(self: Arch) []const u8 {
         return switch (self) {
@@ -17,13 +20,14 @@ pub const Arch = enum(u8) {
             .aarch64 => "aarch64",
             .riscv64 => "riscv64",
             .wasm32 => "wasm32",
+            .nvptx => "nvptx",
         };
     }
 
     pub fn ptrSize(self: Arch) u8 {
         return switch (self) {
             .wasm32 => 4,
-            .x86_64, .aarch64, .riscv64 => 8,
+            .x86_64, .aarch64, .riscv64, .nvptx => 8,
         };
     }
 };
@@ -34,6 +38,8 @@ pub const OS = enum(u8) {
     windows = 2,
     wasi = 3,
     freebsd = 4,
+    /// No host OS: PTX is loaded by a GPU driver, not exec'd by a kernel.
+    none = 5,
 
     pub fn name(self: OS) []const u8 {
         return switch (self) {
@@ -42,6 +48,7 @@ pub const OS = enum(u8) {
             .windows => "windows",
             .wasi => "wasi",
             .freebsd => "freebsd",
+            .none => "none",
         };
     }
 };
@@ -51,6 +58,7 @@ pub const BinaryFormat = enum(u8) {
     macho = 1,
     pe = 2,
     wasm = 3,
+    ptx = 4,
 
     pub fn name(self: BinaryFormat) []const u8 {
         return switch (self) {
@@ -58,6 +66,7 @@ pub const BinaryFormat = enum(u8) {
             .macho => "Mach-O",
             .pe => "PE/COFF",
             .wasm => "WebAssembly",
+            .ptx => "PTX",
         };
     }
 };
@@ -68,6 +77,7 @@ pub const BackendKind = enum(u8) {
     native_wasm = 2,
     c = 3,
     vm = 4,
+    nvptx = 5,
 
     pub fn parse(s: []const u8) ?BackendKind {
         if (std.mem.eql(u8, s, "auto")) return .auto;
@@ -75,6 +85,7 @@ pub const BackendKind = enum(u8) {
         if (std.mem.eql(u8, s, "wasm")) return .native_wasm;
         if (std.mem.eql(u8, s, "c") or std.mem.eql(u8, s, "c11")) return .c;
         if (std.mem.eql(u8, s, "vm") or std.mem.eql(u8, s, "interp")) return .vm;
+        if (std.mem.eql(u8, s, "nvptx") or std.mem.eql(u8, s, "ptx")) return .nvptx;
         return null;
     }
 
@@ -85,6 +96,7 @@ pub const BackendKind = enum(u8) {
             .native_wasm => "native-wasm",
             .c => "c11",
             .vm => "ir-vm",
+            .nvptx => "nvptx",
         };
     }
 };
@@ -126,6 +138,7 @@ pub const Target = struct {
             .windows => self.arch == .x86_64 or self.arch == .aarch64,
             .wasi => self.arch == .wasm32,
             .freebsd => self.arch == .x86_64 or self.arch == .aarch64,
+            .none => self.arch == .nvptx,
         };
     }
 
@@ -140,10 +153,12 @@ pub const Target = struct {
             .macos => .macho,
             .windows => .pe,
             .wasi => .wasm,
+            .none => .ptx,
         };
     }
 
     pub fn exeSuffix(self: Target) []const u8 {
+        if (self.arch == .nvptx) return ".ptx";
         return switch (self.os) {
             .windows => ".exe",
             .wasi => ".wasm",
@@ -152,6 +167,7 @@ pub const Target = struct {
     }
 
     pub fn triple(self: Target, buf: *[64]u8) []const u8 {
+        if (self.arch == .nvptx) return "nvptx-sm90a";
         return std.fmt.bufPrint(buf, "{s}-{s}", .{ self.arch.name(), self.os.name() }) catch "x86_64-linux";
     }
 
@@ -162,6 +178,7 @@ pub const Target = struct {
                 .aarch64 => "aarch64-linux-musl",
                 .riscv64 => "riscv64-linux-musl",
                 .wasm32 => "wasm32-wasi",
+                .nvptx => "nvptx64-unknown-none",
             },
             .macos => switch (self.arch) {
                 .x86_64 => "x86_64-macos",
@@ -179,12 +196,14 @@ pub const Target = struct {
                 .aarch64 => "aarch64-freebsd",
                 else => "x86_64-freebsd",
             },
+            .none => "nvptx64-unknown-none",
         };
     }
 
     /// Resolve effective execution/codegen backend for this target.
     pub fn resolveBackend(self: Target, requested: BackendKind) BackendKind {
         if (requested != .auto) return requested;
+        if (self.arch == .nvptx) return .nvptx;
         if (self.arch == .x86_64 and self.os == .linux) return .native_elf;
         if (self.isWasm32Wasi()) return .native_wasm;
         return .c;
@@ -192,6 +211,9 @@ pub const Target = struct {
 
     pub fn parse(spec: []const u8) ?Target {
         if (std.mem.eql(u8, spec, "host") or std.mem.eql(u8, spec, "native")) return Target.host();
+        if (std.mem.eql(u8, spec, "nvptx-sm90a") or std.mem.eql(u8, spec, "sm90a") or std.mem.eql(u8, spec, "nvptx") or std.mem.eql(u8, spec, "nvptx64") or std.mem.eql(u8, spec, "ptx")) {
+            return .{ .arch = .nvptx, .os = .none };
+        }
         if (std.mem.eql(u8, spec, "linux") or std.mem.eql(u8, spec, "x86_64-linux") or std.mem.eql(u8, spec, "x86_64-linux-gnu") or std.mem.eql(u8, spec, "x86_64-linux-musl")) {
             return .{ .arch = .x86_64, .os = .linux };
         }
@@ -234,6 +256,7 @@ pub const Target = struct {
         if (std.mem.eql(u8, w, "aarch64") or std.mem.eql(u8, w, "arm64")) return .aarch64;
         if (std.mem.eql(u8, w, "riscv64")) return .riscv64;
         if (std.mem.eql(u8, w, "wasm32")) return .wasm32;
+        if (std.mem.eql(u8, w, "nvptx") or std.mem.eql(u8, w, "nvptx64")) return .nvptx;
         return null;
     }
 
@@ -243,6 +266,7 @@ pub const Target = struct {
         if (std.mem.eql(u8, w, "windows") or std.mem.eql(u8, w, "win32") or std.mem.eql(u8, w, "mingw")) return .windows;
         if (std.mem.eql(u8, w, "wasi")) return .wasi;
         if (std.mem.eql(u8, w, "freebsd")) return .freebsd;
+        if (std.mem.eql(u8, w, "none")) return .none;
         return null;
     }
 
@@ -277,12 +301,14 @@ pub const Target = struct {
         \\  x86_64-freebsd     ELF64    default backend: c11 (cross/native via cc / zig cc)
         \\  aarch64-freebsd    ELF64    default backend: c11 (cross/native via cc / zig cc)
         \\  wasm32-wasi        WASM     default backend: native-wasm (direct .wasm emitter)
+        \\  nvptx-sm90a        PTX      default backend: nvptx (PTX text for Hopper sm_90a; build-only)
         \\
         \\Portable execution backends (all host platforms):
         \\  --backend vm       In-process IR VM (runs any verified LIR program without external tools)
         \\  --backend c        Portable C11 backend (+ --emit-c for raw .c output)
         \\  --backend wasm     Direct WebAssembly WASI binary emitter (.wasm)
         \\  --backend native   Direct x86-64 Linux ELF64 backend
+        \\  --backend nvptx    PTX emitter for --target=nvptx-sm90a (build-only, never executed here)
         \\
     ;
 };

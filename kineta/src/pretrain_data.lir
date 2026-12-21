@@ -1,0 +1,250 @@
+// Pretraining corpus and token-stream wire formats (reference scale).
+//
+// The reference driver consumes an in-memory u16 token stream (`*i64` slots
+// constrained to 0..65535). This module defines the two portable content
+// formats that feed it:
+//
+//  1. Raw byte/UTF-8 corpus: any byte string is valid input. KFT-BPE byte
+//     fallback maps byte b to token id 9 + b (Table 6), so invalid UTF-8 and
+//     arbitrary binary content still round-trip without <unk>.
+//  2. KTS v1 binary token stream (little-endian):
+//
+//     0x00   8B  magic "KTSv01\0\0"
+//     0x08   4B  version = 1 (u32 LE)
+//     0x0C   4B  token width = 2 bytes (u32 LE)
+//     0x10   8B  token count n (u64 LE)
+//     0x18   8B  flags = 0 (u64 LE)
+//     0x20  32B  reserved, zero
+//     0x40  2nB  tokens, u16 LE, each in 0..65535
+//     last  32B  BLAKE3 digest over header + token payload
+//
+//     Total size is exactly 96 + 2*n bytes.
+//
+// Encode/decode operate on byte buffers. Host file loading/writing through
+// @open/@read/@write lives in pretrain_io.lir, so raw text and .kts files on
+// disk reach the same tokenizer/driver paths as in-memory buffers.
+
+const KTS_HEADER_SIZE: i64 = 64
+const KTS_FOOTER_SIZE: i64 = 32
+const KTS_VERSION: i64 = 1
+const KTS_TOKEN_WIDTH: i64 = 2
+
+fn kts_magic_byte(i: i64) -> i64 {
+    return match i {
+        0 => 75, // K
+        1 => 84, // T
+        2 => 83, // S
+        3 => 118, // v
+        4 => 48, // 0
+        5 => 49, // 1
+        else => 0,
+    }
+}
+
+fn kts_total_bytes(n: i64) -> i64 {
+    if n < 0 { return -1 }
+    return KTS_HEADER_SIZE + 2 * n + KTS_FOOTER_SIZE
+}
+
+fn kts_magic_ok(buf: *u8) -> bool {
+    var i: i64 = 0
+    while i < 8 {
+        if ((@read_u8(@ptr_add(buf, i)) as i64) != kts_magic_byte(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn kts_header_version(buf: *u8) -> i64 {
+    return @read_u32(@ptr_add(buf, 0x08)) as i64
+}
+
+fn kts_header_width(buf: *u8) -> i64 {
+    return @read_u32(@ptr_add(buf, 0x0C)) as i64
+}
+
+fn kts_header_count(buf: *u8) -> i64 {
+    return @read_u64(@ptr_add(buf, 0x10)) as i64
+}
+
+fn kts_header_flags(buf: *u8) -> i64 {
+    return @read_u64(@ptr_add(buf, 0x18)) as i64
+}
+
+fn kts_digest_ok(buf: *u8, len: i64) -> bool {
+    if len < KTS_HEADER_SIZE + KTS_FOOTER_SIZE { return false }
+    let tmp = @malloc(32) as *u8
+    blake3_hash(buf, len - KTS_FOOTER_SIZE, tmp)
+    var ok = true
+    var i: i64 = 0
+    while i < 32 {
+        if @read_u8(@ptr_add(tmp, i)) != @read_u8(@ptr_add(buf, len - KTS_FOOTER_SIZE + i)) {
+            ok = false
+            break
+        }
+        i = i + 1
+    }
+    @free(tmp as *u8)
+    return ok
+}
+
+// Encode a token slot array into a KTS v1 byte buffer. Returns the total
+// byte length, or -1 for an invalid token/capacity/negative count.
+fn kts_encode(tokens: *i64, n: i64, buf: *u8, cap: i64) -> i64 {
+    let total = kts_total_bytes(n)
+    if total < 0 or cap < total { return -1 }
+    @memset(buf, 0, total)
+    var i: i64 = 0
+    while i < 8 {
+        @write_u8(@ptr_add(buf, i), kts_magic_byte(i) as u8)
+        i = i + 1
+    }
+    @write_u32(@ptr_add(buf, 0x08), KTS_VERSION as u32)
+    @write_u32(@ptr_add(buf, 0x0C), KTS_TOKEN_WIDTH as u32)
+    @write_u64(@ptr_add(buf, 0x10), n as u64)
+    @write_u64(@ptr_add(buf, 0x18), 0 as u64)
+    i = 0
+    while i < n {
+        let t = tokens[i]
+        if t < 0 or t > 65535 { return -1 }
+        let at = KTS_HEADER_SIZE + i * 2
+        @write_u8(@ptr_add(buf, at), (t & 0xFF) as u8)
+        @write_u8(@ptr_add(buf, at + 1), ((t >> 8) & 0xFF) as u8)
+        i = i + 1
+    }
+    let hdr = @malloc(32) as *u8
+    blake3_hash(buf, total - KTS_FOOTER_SIZE, hdr)
+    i = 0
+    while i < 32 {
+        @write_u8(@ptr_add(buf, total - KTS_FOOTER_SIZE + i), @read_u8(@ptr_add(hdr, i)))
+        i = i + 1
+    }
+    @free(hdr as *u8)
+    return total
+}
+
+// Structural and digest validation without decoding. Returns 0 when valid.
+fn kts_verify(buf: *u8, len: i64) -> i64 {
+    if len < KTS_HEADER_SIZE + KTS_FOOTER_SIZE { return -1 }
+    if !kts_magic_ok(buf) { return -2 }
+    if kts_header_version(buf) != KTS_VERSION { return -3 }
+    if kts_header_width(buf) != KTS_TOKEN_WIDTH { return -4 }
+    if kts_header_flags(buf) != 0 { return -5 }
+    let n = kts_header_count(buf)
+    if n < 0 { return -6 }
+    if kts_total_bytes(n) != len { return -7 }
+    if !kts_digest_ok(buf, len) { return -8 }
+    return 0
+}
+
+// Decode a KTS buffer into driver token slots. Returns n, or a negative
+// validation/capacity code.
+fn kts_decode(buf: *u8, len: i64, out: *i64, cap: i64) -> i64 {
+    let rc = kts_verify(buf, len)
+    if rc != 0 { return rc }
+    let n = kts_header_count(buf)
+    if n > cap { return -9 }
+    var i: i64 = 0
+    while i < n {
+        let at = KTS_HEADER_SIZE + i * 2
+        let lo = @read_u8(@ptr_add(buf, at)) as i64
+        let hi = @read_u8(@ptr_add(buf, at + 1)) as i64
+        out[i] = lo | (hi << 8)
+        i = i + 1
+    }
+    return n
+}
+
+// Appends the lowercase hex form of the KTS file digest to out[0..64].
+// Returns 0 on success or -1 if the buffer is too short.
+fn kts_digest_hex(buf: *u8, len: i64, out: *u8) -> i64 {
+    if len < KTS_HEADER_SIZE + KTS_FOOTER_SIZE { return -1 }
+    let hex = "0123456789abcdef"
+    var i: i64 = 0
+    while i < 32 {
+        let byte = @read_u8(@ptr_add(buf, len - KTS_FOOTER_SIZE + i)) as i64
+        @write_u8(@ptr_add(out, i * 2), (hex[byte >> 4] as u8))
+        @write_u8(@ptr_add(out, i * 2 + 1), (hex[byte & 0xF] as u8))
+        i = i + 1
+    }
+    return 0
+}
+
+// Raw byte content -> KFT token slots using the total byte-fallback map
+// (id = 9 + byte). Any byte string is supported, UTF-8 not required.
+fn pretrain_text_to_slots(src: *u8, n: i64, out: *i64, cap: i64) -> i64 {
+    if n < 0 or n > cap { return -1 }
+    kft_encode_bytes(src, n, out)
+    return n
+}
+
+#[test]
+fn kts_v1_round_trips_u16_tokens_and_detects_corruption() {
+    const N: i64 = 37
+    let toks = @malloc(8 * N) as *i64
+    var i: i64 = 0
+    while i < N {
+        toks[i] = (i * 1777) % 65536
+        i = i + 1
+    }
+    let total = kts_total_bytes(N)
+    @assert_eq(total, 96 + 2 * N)
+    let buf = @malloc(total) as *u8
+    @assert_eq(kts_encode(toks, N, buf, total), total)
+    @assert(kts_magic_ok(buf))
+    @assert_eq(kts_header_version(buf), 1)
+    @assert_eq(kts_header_width(buf), 2)
+    @assert_eq(kts_header_count(buf), N)
+    @assert_eq(kts_header_flags(buf), 0)
+    @assert_eq(kts_verify(buf, total), 0)
+    let out = @malloc(8 * N) as *i64
+    @assert_eq(kts_decode(buf, total, out, N), N)
+    i = 0
+    while i < N {
+        @assert_eq(out[i], toks[i])
+        i = i + 1
+    }
+    // Capacity is checked without partial writes; counts and payload byte
+    // flips fail verification.
+    @assert_eq(kts_decode(buf, total, out, N - 1), -9)
+    @write_u8(@ptr_add(buf, KTS_HEADER_SIZE + 3), @read_u8(@ptr_add(buf, KTS_HEADER_SIZE + 3)) ^ 1)
+    @assert_eq(kts_verify(buf, total), -8)
+    @write_u8(@ptr_add(buf, KTS_HEADER_SIZE + 3), @read_u8(@ptr_add(buf, KTS_HEADER_SIZE + 3)) ^ 1)
+    @assert_eq(kts_verify(buf, total - 1), -7)
+    // A token outside u16 is rejected instead of truncated.
+    toks[5] = 70000
+    @assert_eq(kts_encode(toks, N, buf, total), -1)
+    let hx = @malloc(64) as *u8
+    @assert_eq(kts_digest_hex(buf, total, hx), 0)
+    var hex_ok = true
+    i = 0
+    while i < 64 {
+        let c = @read_u8(@ptr_add(hx, i)) as i64
+        if !((c >= 48 and c <= 57) or (c >= 97 and c <= 102)) { hex_ok = false }
+        i = i + 1
+    }
+    @assert(hex_ok)
+    @free(toks as *u8) @free(buf as *u8) @free(out as *u8) @free(hx as *u8)
+}
+
+#[test]
+fn raw_byte_content_maps_through_kft_fallback_without_loss() {
+    const N: i64 = 256
+    let raw = @malloc(N) as *u8
+    let slots = @malloc(8 * N) as *i64
+    var i: i64 = 0
+    while i < N {
+        @write_u8(@ptr_add(raw, i), i as u8)
+        i = i + 1
+    }
+    @assert_eq(pretrain_text_to_slots(raw, N, slots, N), N)
+    i = 0
+    while i < N {
+        // Byte fallback region is exactly 9..264 (Table 6), no <unk>.
+        @assert(slots[i] >= 9 and slots[i] <= 264)
+        @assert_eq(slots[i], 9 + i)
+        i = i + 1
+    }
+    @assert_eq(pretrain_text_to_slots(raw, N, slots, N - 1), -1)
+    @free(raw as *u8) @free(slots as *u8)
+}

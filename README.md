@@ -58,7 +58,7 @@ LIR is a systems-language project aiming to combine a small, approachable syntax
 
 ## Quick Start
 
-The bootstrap compiler is built with **Zig 0.13.0** and runs on Linux, macOS, and Windows.
+The bootstrap compiler is built with **Zig 0.17.1** and runs on Linux, macOS, and Windows.
 
 ```bash
 git clone https://github.com/sswweett00/ziglir.git
@@ -180,6 +180,39 @@ The system is built around four properties that are checked, not asserted:
 `python3 ai/noema_v3/phase10_prod_audit.py` runs 35 end-to-end checks against the shipped
 checkpoint, including byte-exact parity across the native, VM and C backends. See
 [apps/noema-chat/README.md](apps/noema-chat/README.md) for the HTTP surface and model layout.
+
+## KINETA-FW reference modules
+
+`kineta/` is a plain-LIR reference implementation of the KINETA-FW
+v0.9-Velocity monograph: Zero-BP predictive coding (including the one-step
+spectral sweep), ARH-DeltaProduct with chunkwise WY, decoupled MLA, FWHT
+4-bit KV, Monarch-2 + nGPT SLERP, Sigmoid/L1 MoE, Adaptive Latent Reasoning,
+the Top-8K shortlist head, LayerSkip shadow rollback, the `.kfw v2`
+checkpoint, the 15-gate verify runner, the roofline/Amdahl arithmetic and the
+Lir-30 dual-backend ABI contract (`abi/`). `lir test kineta` runs 83 tests,
+`lir test kineta/src/e2e_tests.lir` runs 45 end-to-end model tests,
+`lir test kineta/src/pretrain_tests.lir` runs 60 pretraining-driver,
+checkpoint/resume, host file I/O, format and fair `%9` vs `%22` comparison tests,
+`lir run kineta -- verify` prints the gate table and
+`lir run kineta -- alrbench` runs the measured adaptive-latent-reasoning
+policy benchmark; `lir run kineta/src/e2e_main.lir`
+trains and generates with the assembled model; `lir run kineta/src/pretrain_main.lir -- train 40`
+runs WSD + 8-bit SR AdamW + Vitter-R streaming + MoE load balancing + the
+short→long curriculum through a `.kfw`/`.kfwo` checkpoint/resume cycle;
+`-- train-file <corpus> [steps] [prefix]` reads raw byte/UTF-8 text (BOM/CRLF
+included) or KTS v1 files through `@open/@read/@write/@stat`, trains and
+writes checkpoints to disk while reporting in-language `@time_ns` speed, and
+`-- continue-file <corpus> <prefix> [extra]` restores a disk checkpoint for
+continuous pretraining. `-- compare` runs the executed `%9` vs `%22`
+active-parameter harness, `-- data` demonstrates the supported content wire
+formats, and `-- file-info`/`-- convert` inspect/emit KTS v1 files.
+Pretraining content and the exact supported formats (raw bytes/KFT byte
+fallback, KTS v1 u16 LE token stream, .kfw v2/.kfwo) are specified in
+[docs/PRETRAINING.md](docs/PRETRAINING.md), and a ready-to-use sample corpus
+plus held-out validation set (UTF-8 text and KTS v1) lives in `kineta/data/`.
+The chapter-by-chapter
+mapping, including what is deliberately not adopted and why, is in
+[docs/KINETA_LANGUAGE_MATRIX.md](docs/KINETA_LANGUAGE_MATRIX.md).
 
 `lir init <name>` creates a **new directory** and refuses existing destinations;
 it never overwrites an existing project. See [Bootstrap review](docs/REVIEW.md)
@@ -408,10 +441,10 @@ fn main() -> i64 {
 
 `import <module>` makes its members available without a namespace. See the [complete module and function index](docs/STDLIB.md). Compiler intrinsics are a separate catalogue: `lir builtins --json`.
 
-## Performance Benchmarks: LIR vs Zig 0.13.0
+## Performance Benchmarks: LIR vs Zig (measured on 0.13.0)
 
 Measured on `Intel(R) Xeon(R) Processor @ 2.60GHz`, 2 logical CPUs, Linux
-x86-64, Zig 0.13.0, both sides at their top optimization level (LIR `-O2`,
+x86-64, Zig 0.13.0 at measurement time, both sides at their top optimization level (LIR `-O2`,
 Zig `-O ReleaseFast`). Every row's output was verified identical between the
 two binaries before timing. Runtime includes process startup. Numbers are
 workload- and machine-specific, not a language ranking.

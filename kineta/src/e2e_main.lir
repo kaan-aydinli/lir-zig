@@ -1,0 +1,94 @@
+// End-to-end KINETA demo CLI: tokenize -> forward -> shortlist -> Zero-BP
+// training -> ALR/shortlist generation, all in one run.
+//
+//   lir run kineta/src/e2e_main.lir
+//
+// Kept as its own entry point (not a `kineta` subcommand) because the
+// compiler's fixed AST capacity cannot hold the full project plus the
+// end-to-end model in one compilation.
+import "lib.lir"
+import "matrix.lir"
+import "tokenizer.lir"
+import "wsd.lir"
+import "fwht.lir"
+import "ce_head.lir"
+import "kv_cache.lir"
+import "arh.lir"
+import "mla.lir"
+import "monarch.lir"
+import "moe.lir"
+import "vnni.lir"
+import "alr.lir"
+import "layerskip.lir"
+import "optim.lir"
+import "e2e.lir"
+
+fn main() -> i64 {
+    var m = e2e_make(2026)
+    let text = "kineta"
+    let corpus = @malloc(text.len) as *u8
+    let ids = @malloc(8 * text.len) as *i64
+    var i: i64 = 0
+    while i < text.len {
+        @write_u8(@ptr_add(corpus, i), (text[i] as u8))
+        i = i + 1
+    }
+    kft_encode_bytes(corpus, text.len, ids)
+    print("KFT-BPE ids: ")
+    i = 0
+    while i < text.len {
+        printInt(ids[i])
+        i = i + 1
+    }
+
+    // Forward + shortlist on the first token.
+    e2e_reset(&m)
+    let h = @malloc(8 * E2E_D) as *f64
+    let logits = @malloc(8 * E2E_V) as *f64
+    let cand = @malloc(8 * 2 * E2E_ROWS) as *i64
+    let scores = @malloc(8 * 2 * E2E_ROWS) as *f64
+    if (e2e_forward(&m, ids[0], 0, h) != 0) { return 1 }
+    e2e_logits(&m, h, logits)
+    let full_arg = e2e_argmax(logits, E2E_V)
+    let n_cand = e2e_shortlist(&m, h, cand, scores)
+    print("hidden norm: ")
+    printFloat(norm2(h, E2E_D))
+    println("")
+    print("shortlist rows: ")
+    printInt(n_cand)
+    print("shortlist argmax: ")
+    printInt(cand[e2e_argmax(scores, n_cand)])
+    print("full argmax: ")
+    printInt(full_arg)
+
+    // Zero-BP local PC training on the encoded text.
+    var k: i64 = 0
+    while k < 12 {
+        let loss = e2e_train_step(&m, ids, text.len, 0.05)
+        print("step ")
+        printInt(k)
+        print("  loss: ")
+        printFloat(loss)
+        println("")
+        k = k + 1
+    }
+
+    // Generation: prefill the prompt, then 6 tokens through ALR + shortlist.
+    let out = @malloc(8 * 6) as *i64
+    let used = e2e_generate(&m, ids, text.len, out, 6)
+    print("generated ids: ")
+    k = 0
+    while k < 6 {
+        printInt(out[k])
+        k = k + 1
+    }
+    print("positions used: ")
+    printInt(used)
+    print("kv cache length: ")
+    printInt(m.kv_len)
+
+    e2e_free(&m)
+    @free(corpus as *u8) @free(ids as *u8) @free(h as *u8) @free(logits as *u8)
+    @free(cand as *u8) @free(scores as *u8) @free(out as *u8)
+    return 0
+}

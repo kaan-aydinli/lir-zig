@@ -119,7 +119,7 @@ test "sha256 blob known-answer vectors" {
     const mem = try std.posix.mmap(
         null,
         page_len,
-        std.posix.PROT.READ | std.posix.PROT.WRITE | std.posix.PROT.EXEC,
+        std.posix.PROT{ .READ = true, .WRITE = true, .EXEC = true },
         .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
         -1,
         0,
@@ -127,7 +127,7 @@ test "sha256 blob known-answer vectors" {
     defer std.posix.munmap(mem);
     @memcpy(mem[0..sha256_code.len], &sha256_code);
 
-    const Sha = *const fn ([*]const u8, u64, [*]u8, [*]const u32) callconv(.C) void;
+    const Sha = *const fn ([*]const u8, u64, [*]u8, [*]const u32) callconv(.c) void;
     const sha: Sha = @ptrCast(@alignCast(mem.ptr));
 
     const Case = struct { input: []const u8, digest: [32]u8 };

@@ -1,0 +1,217 @@
+// Regime B (671B-1.02T) budget arithmetic (PDF Ch. 18): the numbers the
+// monograph derives, re-derived here from the stated inputs so a unit error
+// (the v0.2 mistake of quoting per-cluster TFLOP/s as per-GPU) shows up as
+// a failed assertion instead of a plausible-looking paragraph.
+//
+// All figures are pure arithmetic on the PDF's own inputs; none of them is a
+// hardware measurement.
+
+// C_train ~= 6 * N_act * T_tok  (Chinchilla compute approximation).
+fn rb_train_flops(n_act: i64, tokens: i64) -> f64 {
+    return 6.0 * (n_act as f64) * (tokens as f64)
+}
+
+// Wall-clock days: flops / (GPUs * per-GPU TFLOP/s * 1e12 * MFU * 86400).
+fn rb_wall_days(flops: f64, gpus: i64, tflops_per_gpu: f64, mfu: f64) -> f64 {
+    let per_sec = (gpus as f64) * tflops_per_gpu * 1e12 * mfu
+    return flops / per_sec / 86400.0
+}
+
+// Static model+optimizer state per GPU after EP x ZeRO sharding.
+fn rb_state_bytes_per_gpu(total_bytes: f64, shard_gpus: i64) -> f64 {
+    return total_bytes / (shard_gpus as f64)
+}
+
+// Classical 1F1B pipeline bubble fraction: (stages - 1) / microbatches.
+fn rb_1f1b_bubble_fraction(stages: i64, microbatches: i64) -> f64 {
+    if microbatches <= 0 { return 1.0 }
+    return ((stages - 1) as f64) / (microbatches as f64)
+}
+
+// Zero-BP macro-blocks update locally as soon as their forward finishes:
+// there is no global backward pass to wait for, so the scheduler bubble is
+// zero by construction (Ch. 18.2, Figure 18).
+fn rb_zero_bp_bubble_fraction() -> f64 {
+    return 0.0
+}
+
+fn rb_log2(n: i64) -> i64 {
+    var k: i64 = 0
+    var v: i64 = n
+    while v > 1 {
+        v = v >> 1
+        k = k + 1
+    }
+    return k
+}
+
+// ---------------------------------------------------------------------------
+// Ch. 18.1: the Monarch-2 inter-block permutation P across a Hopper
+// thread-block cluster (R ranks, B logical blocks of T elements each,
+// block i owned by rank i % R).
+//
+// The monograph's path is Hopper DSMEM: a rank reads a peer's shared-memory
+// tile directly, without touching HBM. The engineering alternative for
+// hardware without cluster DSMEM (or for a portable Lir reference) is an L2
+// staging exchange: the source stores into a shared L2 buffer and the
+// destination loads it. Both paths are modelled below; the test proves they
+// produce the identical permutation and counts the transfers, so the L2
+// fallback's extra traffic is a measured property rather than a claim.
+// ---------------------------------------------------------------------------
+
+// Returns the number of element transfers. l2 is the shared staging buffer
+// (B * T elements); it is only touched by the L2 path.
+fn rb_cluster_permute(x: *f64, T: i64, B: i64, P: *i64, R: i64, use_dsmem: i64, out: *f64, l2: *f64) -> i64 {
+    var transfers: i64 = 0
+    var i: i64 = 0
+    while i < B {
+        let dst = P[i]
+        let src_rank = i % R
+        let dst_rank = dst % R
+        var t: i64 = 0
+        if (use_dsmem != 0 or src_rank == dst_rank) {
+            // Direct shared-memory access: one element transfer.
+            while t < T {
+                out[dst * T + t] = x[i * T + t]
+                transfers = transfers + 1
+                t = t + 1
+            }
+        } else {
+            // Store to L2 staging, then load from it: two element transfers.
+            while t < T {
+                l2[i * T + t] = x[i * T + t]
+                transfers = transfers + 1
+                t = t + 1
+            }
+            t = 0
+            while t < T {
+                out[dst * T + t] = l2[i * T + t]
+                transfers = transfers + 1
+                t = t + 1
+            }
+        }
+        i = i + 1
+    }
+    return transfers
+}
+
+// Element transfers the L2 path needs for this permutation and cluster size
+// (same-rank moves stay inside one SMEM and cost one transfer).
+fn rb_cluster_l2_transfers(T: i64, B: i64, P: *i64, R: i64) -> i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < B {
+        if (i % R == P[i] % R) {
+            n = n + T
+        } else {
+            n = n + 2 * T
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// DHFA broadcast cost: O(D log D) Hadamard work vs the dense D x D matrix.
+fn rb_dhfa_cost(D: i64) -> i64 {
+    return D * rb_log2(D)
+}
+
+#[test]
+fn rb_training_budget_reproduces_the_monograph_numbers() {
+    // 60.4B active parameters x 15T tokens -> 5.44e24 FLOP.
+    let flops = rb_train_flops(60440000000, 15000000000000)
+    @assert(flops > 5.43e24 and flops < 5.45e24)
+    // 2048 H100 SXM5, 989 TFLOP/s FP8 peak, 45% MFU -> 69.0 days.
+    let days = rb_wall_days(flops, 2048, 989.0, 0.45)
+    @assert(days > 68.5 and days < 69.5)
+    // Quoting the 8-GPU cluster figure per GPU instead would be 8x off:
+    // the per-GPU number is what the formula consumes.
+    @assert(rb_wall_days(flops, 2048, 989.0 * 8.0, 0.45) < 9.0)
+}
+
+#[test]
+fn rb_state_and_activation_fit_in_80_gb_hbm() {
+    // 10.74 TB of model+optimizer state over 64-way EP x 8-way ZeRO-3.
+    let per_gpu = rb_state_bytes_per_gpu(10.74e12, 512)
+    @assert(per_gpu > 20.9e9 and per_gpu < 21.1e9)
+    // Plus 25-35 GB of activations (Zero-BP: no O(L) TokenTape).
+    @assert(per_gpu / 1e9 + 25.0 < 80.0)
+    @assert(per_gpu / 1e9 + 35.0 < 80.0)
+}
+
+#[test]
+fn rb_zero_bp_removes_the_pipeline_bubble() {
+    // Representative 4-stage, 20-24 microbatch 1F1B schedules land in the
+    // monograph's 12-18% bubble band.
+    let b24 = rb_1f1b_bubble_fraction(4, 24)
+    let b20 = rb_1f1b_bubble_fraction(4, 20)
+    @assert(b24 >= 0.12 and b24 <= 0.18)
+    @assert(b20 >= 0.12 and b20 <= 0.18)
+    // The local-update schedule has no bubble at all.
+    @assert_eq(rb_zero_bp_bubble_fraction(), 0.0)
+    @assert(rb_zero_bp_bubble_fraction() < b24)
+    // DHFA broadcasts with D log D work, not D^2.
+    @assert_eq(rb_dhfa_cost(4096), 49152)
+    @assert(rb_dhfa_cost(4096) * 300 < 4096 * 4096)
+}
+
+#[test]
+fn rb_cluster_permutation_matches_monolithic_and_the_l2_fallback_costs_2x() {
+    // 8 blocks of 512 f64 (4 KB, the monograph's 4-8 KB/SM tile) on a
+    // 4-rank cluster; block i lives on rank i % 4.
+    const B: i64 = 8
+    const T: i64 = 512
+    const R: i64 = 4
+    let x = @malloc(8 * B * T) as *f64
+    let P = @malloc(8 * B) as *i64
+    let out_ds = @malloc(8 * B * T) as *f64
+    let out_l2 = @malloc(8 * B * T) as *f64
+    let l2 = @malloc(8 * B * T) as *f64
+    var i: i64 = 0
+    while i < B * T {
+        x[i] = ((i * 13) % 29) as f64 - 14.0
+        i = i + 1
+    }
+    // A bijection that mixes ranks: P = (3 i + 1) mod B.
+    i = 0
+    while i < B {
+        P[i] = (3 * i + 1) % B
+        i = i + 1
+    }
+    let n_ds = rb_cluster_permute(x, T, B, P, R, 1, out_ds, l2)
+    let n_l2 = rb_cluster_permute(x, T, B, P, R, 0, out_l2, l2)
+    // The DSMEM path moves every element exactly once.
+    @assert_eq(n_ds, B * T)
+    // The L2 path is exactly the predicted 2x minus the same-rank savings.
+    @assert_eq(n_l2, rb_cluster_l2_transfers(T, B, P, R))
+    @assert(n_l2 > n_ds)
+    // Both paths realise the monolithic permutation out[P[i]] = x[i]...
+    i = 0
+    while i < B {
+        var t: i64 = 0
+        while t < T {
+            @assert_eq(out_ds[P[i] * T + t], x[i * T + t])
+            @assert_eq(out_l2[P[i] * T + t], x[i * T + t])
+            t = t + 1
+        }
+        i = i + 1
+    }
+    // ... and P is a bijection, so every destination block was written.
+    let seen = @malloc(8 * B) as *i64
+    @memset(seen, 0, 8 * B)
+    i = 0
+    while i < B {
+        seen[P[i]] = seen[P[i]] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < B {
+        @assert_eq(seen[i], 1)
+        i = i + 1
+    }
+    // The L2 staging buffer is 8 x 512 x 8 B = 32 KB, far inside Hopper's
+    // 50 MB L2: the fallback is capacity-feasible, only latency-costlier.
+    @assert(B * T * 8 < 50 * 1024 * 1024)
+    @free(x as *u8) @free(P as *u8) @free(out_ds as *u8)
+    @free(out_l2 as *u8) @free(l2 as *u8) @free(seen as *u8)
+}

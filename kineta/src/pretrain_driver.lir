@@ -1,0 +1,638 @@
+// Unified KINETA pretraining driver (PDF Ch. 12/13/15/16), reference scale.
+//
+// One optimizer step wires together every pretraining component that the
+// chapter modules expose separately:
+//
+//   * WSD learning-rate schedule        (wsd.lir)
+//   * 8-bit stochastic-rounding AdamW   (optim.lir, flat trainable set)
+//   * Zero-BP local-PC gradients        (e2e.lir, e2e_pc_grad)
+//   * Sigmoid/L1 MoE auxiliary-free bias update (moe.lir)
+//   * 95/5 reservoir+fresh streaming    (data.lir, Vitter Algorithm R)
+//   * short -> long curriculum lengths  (pretrain.lir)
+//   * .kfw v2 + .kfwo checkpoints       (checkpoint.lir, blake3.lir)
+//
+// The trainable set is exactly the local-PC set of e2e_train_step:
+// W_head, W_read, W_shared, W_expert. It is flattened into one 10944-value
+// vector so a single Adam8State covers it; 10944 = 171 * 64 is an exact
+// number of 64-value 8-bit quantization groups. The router, embedding and
+// backbone stay at their e2e_make initialization in this reference driver,
+// just as in e2e_train_step; the driver's contribution is the real
+// optimizer/stream/checkpoint machinery around that local-PC trainer.
+//
+// Checkpoints are encoded into byte buffers with the documented wire
+// layouts and BLAKE3 digests; `pretrain_io.lir` writes/reads those buffers
+// through the language's @open/@read/@write builtins, while the in-memory
+// tests exercise the same bytes without touching the filesystem. The
+// checkpoint test resumes into a fresh model and stream and requires
+// bit-exact continuation.
+
+const PRETRAIN_OFF_HEAD: i64 = 0
+const PRETRAIN_OFF_READ: i64 = E2E_V * E2E_D
+const PRETRAIN_OFF_SHARED: i64 = PRETRAIN_OFF_READ + E2E_L * E2E_D * E2E_D
+const PRETRAIN_OFF_EXPERT: i64 = PRETRAIN_OFF_SHARED + E2E_L * E2E_D * E2E_D
+const PRETRAIN_N_PARAMS: i64 = PRETRAIN_OFF_EXPERT + E2E_L * E2E_E * E2E_D * E2E_D
+const PRETRAIN_G: i64 = 64
+const PRETRAIN_N_GROUPS: i64 = PRETRAIN_N_PARAMS / PRETRAIN_G
+const PRETRAIN_BIAS_LR: f64 = 1e-3
+
+struct PretrainConfig {
+    total_steps: i64
+    warmup: i64
+    decay_start: i64
+    lr_max: f64
+    lr_min: f64
+    wd: f64
+    batch: i64
+    seq_short: i64
+    seq_long: i64
+    reservoir: i64
+    seed: i64
+    ckpt_every: i64
+}
+
+struct PretrainState {
+    model: *E2EModel
+    stream: *StreamState
+    cfg: *PretrainConfig
+    p_flat: *f64
+    g_flat: *f64
+    g_head: *f64
+    g_read: *f64
+    g_shared: *f64
+    g_expert: *f64
+    counts: *i64
+    seq: *i64
+    mq: *i8
+    vq: *i8
+    ms: *f64
+    vs: *f64
+    m_buf: *f64
+    v_buf: *f64
+    step: i64
+    tokens: i64
+    loss: f64
+    grad_norm: f64
+    last_lr: f64
+    last_seq: i64
+    rng: i64
+    flag: i64
+}
+
+// ---------------------------------------------------------------------------
+// Streaming setup and bit-exact resume
+// ---------------------------------------------------------------------------
+
+// Fill the Vitter reservoir from the first min(n, R) tokens in file order
+// so the 95% branch has samples from the very first step. Those tokens are
+// offered in sequence (advancing the stream cursor exactly as training
+// would); every later token is offered by stream_mixed_pick, and the fixed
+// 256 KB window is a constant of data.lir.
+fn pretrain_warm_stream(st: *StreamState, reservoir: i64) {
+    if st.n <= 0 or reservoir <= 0 { return }
+    var warm = st.n
+    if warm > reservoir { warm = reservoir }
+    var i: i64 = 0
+    while i < warm {
+        let tok = stream_next_token(st)
+        if tok < 0 { break }
+        stream_offer(st, tok)
+        i = i + 1
+    }
+}
+
+// Resume a stream checkpoint into a freshly opened stream over the same
+// token file: rewind to the start of the saved window, let data.lir decode
+// that window from the u16 file bytes, then restore the exact Vitter state.
+fn pretrain_stream_resume(st: *StreamState, meta: *i64, res: *i64) -> i64 {
+    // meta[7] is the corpus token count saved with the stream: refuse to
+    // continue over a different-length dataset before touching the buffer.
+    if meta[7] != st.n { return -1 }
+    let pos = meta[0]
+    let wl = meta[3]
+    let cursor = meta[6]
+    if pos < 0 or pos > st.n or wl < 0 or cursor < 0 or cursor > wl { return -1 }
+    let start = pos - wl
+    if start < 0 { return -1 }
+    st.pos = start
+    st.win_len = 0
+    st.cursor = 0
+    if wl > 0 {
+        let got = stream_read_window(st)
+        if got != wl { return -1 }
+    }
+    if st.pos != pos { return -1 }
+    stream_restore(st, meta, res)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Trainable weight flattening / sync
+// ---------------------------------------------------------------------------
+
+fn pretrain_sync_from_model(st: *PretrainState) {
+    ls_copy(@ptr_add(st.p_flat as *u8, PRETRAIN_OFF_HEAD * 8) as *f64, st.model.w_head, E2E_V * E2E_D)
+    ls_copy(@ptr_add(st.p_flat as *u8, PRETRAIN_OFF_READ * 8) as *f64, st.model.w_read, E2E_L * E2E_D * E2E_D)
+    ls_copy(@ptr_add(st.p_flat as *u8, PRETRAIN_OFF_SHARED * 8) as *f64, st.model.w_shared, E2E_L * E2E_D * E2E_D)
+    ls_copy(@ptr_add(st.p_flat as *u8, PRETRAIN_OFF_EXPERT * 8) as *f64, st.model.w_expert, E2E_L * E2E_E * E2E_D * E2E_D)
+}
+
+fn pretrain_sync_to_model(st: *PretrainState) {
+    ls_copy(st.model.w_head, @ptr_add(st.p_flat as *u8, PRETRAIN_OFF_HEAD * 8) as *f64, E2E_V * E2E_D)
+    ls_copy(st.model.w_read, @ptr_add(st.p_flat as *u8, PRETRAIN_OFF_READ * 8) as *f64, E2E_L * E2E_D * E2E_D)
+    ls_copy(st.model.w_shared, @ptr_add(st.p_flat as *u8, PRETRAIN_OFF_SHARED * 8) as *f64, E2E_L * E2E_D * E2E_D)
+    ls_copy(st.model.w_expert, @ptr_add(st.p_flat as *u8, PRETRAIN_OFF_EXPERT * 8) as *f64, E2E_L * E2E_E * E2E_D * E2E_D)
+}
+
+fn pretrain_state_init(m: *E2EModel, stream: *StreamState, cfg: *PretrainConfig, seed: i64) -> PretrainState {
+    let p_flat = @malloc(8 * PRETRAIN_N_PARAMS) as *f64
+    let g_flat = @malloc(8 * PRETRAIN_N_PARAMS) as *f64
+    let g_head = @malloc(8 * E2E_V * E2E_D) as *f64
+    let g_read = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let g_shared = @malloc(8 * E2E_L * E2E_D * E2E_D) as *f64
+    let g_expert = @malloc(8 * E2E_L * E2E_E * E2E_D * E2E_D) as *f64
+    let counts = @malloc(8 * E2E_L * E2E_E) as *i64
+    let seq = @malloc(8 * (E2E_MAXT + 2)) as *i64
+    let mq = @malloc(PRETRAIN_N_PARAMS) as *i8
+    let vq = @malloc(PRETRAIN_N_PARAMS) as *i8
+    let ms = @malloc(8 * PRETRAIN_N_GROUPS) as *f64
+    let vs = @malloc(8 * PRETRAIN_N_GROUPS) as *f64
+    let m_buf = @malloc(8 * PRETRAIN_N_PARAMS) as *f64
+    let v_buf = @malloc(8 * PRETRAIN_N_PARAMS) as *f64
+    @memset(mq as *u8, 0, PRETRAIN_N_PARAMS)
+    @memset(vq as *u8, 0, PRETRAIN_N_PARAMS)
+    @memset(ms as *u8, 0, 8 * PRETRAIN_N_GROUPS)
+    @memset(vs as *u8, 0, 8 * PRETRAIN_N_GROUPS)
+    @memset(counts as *u8, 0, 8 * E2E_L * E2E_E)
+    @memset(seq as *u8, 0, 8 * (E2E_MAXT + 2))
+    ls_copy(@ptr_add(p_flat as *u8, PRETRAIN_OFF_HEAD * 8) as *f64, m.w_head, E2E_V * E2E_D)
+    ls_copy(@ptr_add(p_flat as *u8, PRETRAIN_OFF_READ * 8) as *f64, m.w_read, E2E_L * E2E_D * E2E_D)
+    ls_copy(@ptr_add(p_flat as *u8, PRETRAIN_OFF_SHARED * 8) as *f64, m.w_shared, E2E_L * E2E_D * E2E_D)
+    ls_copy(@ptr_add(p_flat as *u8, PRETRAIN_OFF_EXPERT * 8) as *f64, m.w_expert, E2E_L * E2E_E * E2E_D * E2E_D)
+    return PretrainState {
+        model: m,
+        stream: stream,
+        cfg: cfg,
+        p_flat: p_flat,
+        g_flat: g_flat,
+        g_head: g_head,
+        g_read: g_read,
+        g_shared: g_shared,
+        g_expert: g_expert,
+        counts: counts,
+        seq: seq,
+        mq: mq,
+        vq: vq,
+        ms: ms,
+        vs: vs,
+        m_buf: m_buf,
+        v_buf: v_buf,
+        step: 0,
+        tokens: 0,
+        loss: 0.0,
+        grad_norm: 0.0,
+        last_lr: 0.0,
+        last_seq: 0,
+        rng: seed,
+        flag: 0
+    }
+}
+
+fn pretrain_state_free(st: *PretrainState) {
+    @free(st.p_flat as *u8)
+    @free(st.g_flat as *u8)
+    @free(st.g_head as *u8)
+    @free(st.g_read as *u8)
+    @free(st.g_shared as *u8)
+    @free(st.g_expert as *u8)
+    @free(st.counts as *u8)
+    @free(st.seq as *u8)
+    @free(st.mq as *u8)
+    @free(st.vq as *u8)
+    @free(st.ms as *u8)
+    @free(st.vs as *u8)
+    @free(st.m_buf as *u8)
+    @free(st.v_buf as *u8)
+}
+
+// Effective sequence length for a 0-based optimizer step: the monograph's
+// curriculum clamped to the assembled model's KV-cache context (32 prior
+// positions, so at most 33 tokens) and to at least one transition.
+fn pretrain_seq_for_step(cfg: *PretrainConfig, step: i64) -> i64 {
+    let raw = pretrain_curriculum_len(step, cfg.total_steps, cfg.seq_short, cfg.seq_long)
+    if raw > E2E_MAXT + 1 { return E2E_MAXT + 1 }
+    if raw < 2 { return 2 }
+    return raw
+}
+
+// One complete optimizer step. Returns the batch-averaged CE loss, or a
+// negative value on malformed stream data.
+fn pretrain_step(st: *PretrainState) -> f64 {
+    let cfg = st.cfg
+    let batch = if cfg.batch < 1 { 1 } else { cfg.batch }
+    let sl = pretrain_seq_for_step(cfg, st.step)
+    st.last_seq = sl
+    @memset(st.g_flat as *u8, 0, 8 * PRETRAIN_N_PARAMS)
+    @memset(st.counts as *u8, 0, 8 * E2E_L * E2E_E)
+    var loss_acc: f64 = 0.0
+    var total_trans: i64 = 0
+    let fh0 = @ptr_add(st.g_flat as *u8, PRETRAIN_OFF_HEAD * 8) as *f64
+    let fr0 = @ptr_add(st.g_flat as *u8, PRETRAIN_OFF_READ * 8) as *f64
+    let fs0 = @ptr_add(st.g_flat as *u8, PRETRAIN_OFF_SHARED * 8) as *f64
+    let fe0 = @ptr_add(st.g_flat as *u8, PRETRAIN_OFF_EXPERT * 8) as *f64
+    var b: i64 = 0
+    while b < batch {
+        var ti: i64 = 0
+        while ti < sl {
+            let tok = stream_mixed_pick(st.stream, &st.flag)
+            if tok < 0 or tok >= E2E_V { return -1.0 }
+            st.seq[ti] = tok
+            ti = ti + 1
+        }
+        let seq_loss = e2e_pc_grad_into(st.model, st.seq, sl, fh0, fr0, fs0, fe0, st.counts)
+        total_trans = total_trans + (sl - 1)
+        loss_acc = loss_acc + seq_loss * ((sl - 1) as f64)
+        b = b + 1
+    }
+    if total_trans <= 0 { return -1.0 }
+    let inv = 1.0 / (total_trans as f64)
+    var norm2: f64 = 0.0
+    var i2: i64 = 0
+    while i2 < PRETRAIN_N_PARAMS {
+        st.g_flat[i2] = st.g_flat[i2] * inv
+        norm2 = norm2 + st.g_flat[i2] * st.g_flat[i2]
+        i2 = i2 + 1
+    }
+    st.grad_norm = @sqrt(norm2)
+    st.step = st.step + 1
+    let lr = wsd_lr(st.step, cfg.total_steps, cfg.warmup, cfg.decay_start, cfg.lr_max, cfg.lr_min)
+    st.last_lr = lr
+    var opt = Adam8State {
+        mq: st.mq,
+        vq: st.vq,
+        ms: st.ms,
+        vs: st.vs,
+        n: PRETRAIN_N_PARAMS,
+        g: PRETRAIN_G
+    }
+    var hp = AdamHyper {
+        step: st.step,
+        lr: lr,
+        wd: cfg.wd
+    }
+    opt_adamw_8bit(st.p_flat, st.g_flat, &opt, &hp, &st.rng, st.m_buf, st.v_buf)
+    pretrain_sync_to_model(st)
+    // Auxiliary-loss-free MoE load balancing from the routes of the batch.
+    var l: i64 = 0
+    while l < E2E_L {
+        moe_update_bias(
+            @ptr_add(st.model.moe_bias as *u8, l * E2E_E * 8) as *f64,
+            @ptr_add(st.counts as *u8, l * E2E_E * 8) as *i64,
+            E2E_E,
+            total_trans * E2E_K,
+            PRETRAIN_BIAS_LR
+        )
+        l = l + 1
+    }
+    st.tokens = st.tokens + total_trans
+    st.loss = loss_acc * inv
+    return st.loss
+}
+
+fn pretrain_run(st: *PretrainState, steps: i64) -> f64 {
+    var last: f64 = 0.0
+    var k: i64 = 0
+    while k < steps {
+        last = pretrain_step(st)
+        if last < 0.0 { return last }
+        k = k + 1
+    }
+    return last
+}
+
+// Whether the checkpoint policy (`ckpt_every`) asks for a snapshot after
+// `step` optimizer steps. Zero disables periodic checkpointing.
+fn pretrain_checkpoint_due(cfg: *PretrainConfig, step: i64) -> bool {
+    if cfg.ckpt_every <= 0 or step <= 0 { return false }
+    return step % cfg.ckpt_every == 0
+}
+
+// Forward-only held-out validation loss (CE per next-token transition),
+// averaged over non-overlapping windows of up to `seq_len` tokens. The model
+// weights are untouched; the KV cache and ARH state are reset before and
+// after, so evaluation can be interleaved with training. Returns -1.0 for
+// malformed input.
+fn pretrain_eval_loss(m: *E2EModel, toks: *i64, n: i64, seq_len: i64) -> f64 {
+    if n < 2 or seq_len < 2 { return -1.0 }
+    var win = seq_len
+    if win > E2E_MAXT { win = E2E_MAXT }
+    let h = @malloc(8 * E2E_D) as *f64
+    let logits = @malloc(8 * E2E_V) as *f64
+    defer {
+        @free(h as *u8)
+        @free(logits as *u8)
+    }
+    var loss_sum: f64 = 0.0
+    var transitions: i64 = 0
+    var start: i64 = 0
+    while start + 1 < n {
+        var len = n - start
+        if len > win { len = win }
+        e2e_reset(m)
+        var t: i64 = 0
+        while t < len - 1 {
+            let tok = toks[start + t]
+            let target = toks[start + t + 1]
+            if tok < 0 or tok >= E2E_V or target < 0 or target >= E2E_V { return -1.0 }
+            let rc = e2e_forward(m, tok, t, h)
+            if rc != 0 { return -1.0 }
+            e2e_logits(m, h, logits)
+            loss_sum = loss_sum + ce_full_loss(logits, E2E_V, target)
+            transitions = transitions + 1
+            t = t + 1
+        }
+        start = start + len - 1
+        if len <= 1 { break }
+    }
+    e2e_reset(m)
+    if transitions <= 0 { return -1.0 }
+    return loss_sum / (transitions as f64)
+}
+
+// ---------------------------------------------------------------------------
+// In-memory .kfw v2 checkpoint + .kfwo companion
+// ---------------------------------------------------------------------------
+//
+// .kfw v2 buffer (87968 bytes):
+//   0x0000  64B  header (magic, flags=6 FWHT-4b|Zero-BP-PC, 5 tensors,
+//                step, config_len=96, BLAKE3 digest of the config blob)
+//   0x0040  96B  config blob: the 12 PretrainConfig wire fields
+//   0x00C0  64B  zero pad to the next 64-byte boundary
+//   0x0100  16B  token count + last loss bits
+//   0x0110  877568? -- no: 10944 * 8 = 87552B flattened trainable weights
+//   0x015700? -- computed below: p_flat at 256..87808, bias at 87808..87936
+//   0x???   last 32B BLAKE3 digest of the preceding bytes (file digest)
+//
+// .kfwo companion (flags=0xB: m8|v8|Vitter, 4 state tensors, config_len=32):
+//   0x00 64B header, 0x40 32B config blob [n_params, g, reservoir, seed],
+//   0x60 64B pad, then quantized m/v + scales, optimizer rng, Vitter
+//   snapshot (pos, seen, rng, win_len, fresh, reservoir counters, R items),
+//   and the trailing 32-byte BLAKE3 file digest.
+
+const PRETRAIN_KFW_FLAGS: i64 = 6
+const PRETRAIN_KFW_TENSORS: i64 = 5
+const PRETRAIN_KFW_CFG_OFF: i64 = 64
+const PRETRAIN_KFW_CFG_LEN: i64 = 96
+const PRETRAIN_KFW_TOK_OFF: i64 = 192
+const PRETRAIN_KFW_LOSS_OFF: i64 = 200
+const PRETRAIN_KFW_P_OFF: i64 = 256
+const PRETRAIN_KFW_BIAS_OFF: i64 = PRETRAIN_KFW_P_OFF + PRETRAIN_N_PARAMS * 8
+const PRETRAIN_KFW_BODY_END: i64 = PRETRAIN_KFW_BIAS_OFF + E2E_L * E2E_E * 8
+const PRETRAIN_KFW_BYTES: i64 = PRETRAIN_KFW_BODY_END + 32
+
+const PRETRAIN_KFWO_FLAGS: i64 = 11
+const PRETRAIN_KFWO_TENSORS: i64 = 4
+const PRETRAIN_KFWO_CFG_OFF: i64 = 64
+const PRETRAIN_KFWO_CFG_LEN: i64 = 32
+const PRETRAIN_KFWO_MQ_OFF: i64 = 128
+const PRETRAIN_KFWO_MS_OFF: i64 = PRETRAIN_KFWO_MQ_OFF + PRETRAIN_N_PARAMS
+const PRETRAIN_KFWO_VQ_OFF: i64 = PRETRAIN_KFWO_MS_OFF + PRETRAIN_N_GROUPS * 8
+const PRETRAIN_KFWO_VS_OFF: i64 = PRETRAIN_KFWO_VQ_OFF + PRETRAIN_N_PARAMS
+const PRETRAIN_KFWO_RNG_OFF: i64 = PRETRAIN_KFWO_VS_OFF + PRETRAIN_N_GROUPS * 8
+const PRETRAIN_KFWO_META_OFF: i64 = PRETRAIN_KFWO_RNG_OFF + 8
+const PRETRAIN_KFWO_RES_OFF: i64 = PRETRAIN_KFWO_META_OFF + STREAM_META_FIELDS * 8
+
+fn pretrain_kfw_bytes() -> i64 {
+    return PRETRAIN_KFW_BYTES
+}
+
+fn pretrain_kfwo_bytes(cfg: *PretrainConfig) -> i64 {
+    return PRETRAIN_KFWO_RES_OFF + 8 * cfg.reservoir + 32
+}
+
+fn pretrain_cfg_decode(buf: *u8, cfg: *PretrainConfig) {
+    cfg.total_steps = @read_u64(@ptr_add(buf, 0)) as i64
+    cfg.warmup = @read_u64(@ptr_add(buf, 8)) as i64
+    cfg.decay_start = @read_u64(@ptr_add(buf, 16)) as i64
+    cfg.lr_max = @f64_from_bits(@read_u64(@ptr_add(buf, 24)) as i64)
+    cfg.lr_min = @f64_from_bits(@read_u64(@ptr_add(buf, 32)) as i64)
+    cfg.wd = @f64_from_bits(@read_u64(@ptr_add(buf, 40)) as i64)
+    cfg.batch = @read_u64(@ptr_add(buf, 48)) as i64
+    cfg.seq_short = @read_u64(@ptr_add(buf, 56)) as i64
+    cfg.seq_long = @read_u64(@ptr_add(buf, 64)) as i64
+    cfg.reservoir = @read_u64(@ptr_add(buf, 72)) as i64
+    cfg.seed = @read_u64(@ptr_add(buf, 80)) as i64
+    cfg.ckpt_every = @read_u64(@ptr_add(buf, 88)) as i64
+}
+
+fn pretrain_cfg_write(buf: *u8, cfg: *PretrainConfig) {
+    @write_u64(@ptr_add(buf, 0), cfg.total_steps as u64)
+    @write_u64(@ptr_add(buf, 8), cfg.warmup as u64)
+    @write_u64(@ptr_add(buf, 16), cfg.decay_start as u64)
+    @write_u64(@ptr_add(buf, 24), @f64_to_bits(cfg.lr_max) as u64)
+    @write_u64(@ptr_add(buf, 32), @f64_to_bits(cfg.lr_min) as u64)
+    @write_u64(@ptr_add(buf, 40), @f64_to_bits(cfg.wd) as u64)
+    @write_u64(@ptr_add(buf, 48), cfg.batch as u64)
+    @write_u64(@ptr_add(buf, 56), cfg.seq_short as u64)
+    @write_u64(@ptr_add(buf, 64), cfg.seq_long as u64)
+    @write_u64(@ptr_add(buf, 72), cfg.reservoir as u64)
+    @write_u64(@ptr_add(buf, 80), cfg.seed as u64)
+    @write_u64(@ptr_add(buf, 88), cfg.ckpt_every as u64)
+}
+
+fn pretrain_cfg_equal(cfg: *PretrainConfig, buf: *u8) -> bool {
+    if @read_u64(@ptr_add(buf, 0)) != cfg.total_steps { return false }
+    if @read_u64(@ptr_add(buf, 8)) != cfg.warmup { return false }
+    if @read_u64(@ptr_add(buf, 16)) != cfg.decay_start { return false }
+    if @read_u64(@ptr_add(buf, 24)) != @f64_to_bits(cfg.lr_max) { return false }
+    if @read_u64(@ptr_add(buf, 32)) != @f64_to_bits(cfg.lr_min) { return false }
+    if @read_u64(@ptr_add(buf, 40)) != @f64_to_bits(cfg.wd) { return false }
+    if @read_u64(@ptr_add(buf, 48)) != cfg.batch { return false }
+    if @read_u64(@ptr_add(buf, 56)) != cfg.seq_short { return false }
+    if @read_u64(@ptr_add(buf, 64)) != cfg.seq_long { return false }
+    if @read_u64(@ptr_add(buf, 72)) != cfg.reservoir { return false }
+    if @read_u64(@ptr_add(buf, 80)) != cfg.seed { return false }
+    if @read_u64(@ptr_add(buf, 88)) != cfg.ckpt_every { return false }
+    return true
+}
+
+fn pretrain_f64s_to_bytes(dst: *u8, src: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        @write_u64(@ptr_add(dst, i * 8), @f64_to_bits(src[i]) as u64)
+        i = i + 1
+    }
+}
+
+fn pretrain_bytes_to_f64s(dst: *f64, src: *u8, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        dst[i] = @f64_from_bits(@read_u64(@ptr_add(src, i * 8)) as i64)
+        i = i + 1
+    }
+}
+
+fn pretrain_i8s_to_bytes(dst: *u8, src: *i8, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        var v = src[i] as i64
+        if v < 0 { v = v + 256 }
+        @write_u8(@ptr_add(dst, i), v as u8)
+        i = i + 1
+    }
+}
+
+fn pretrain_bytes_to_i8s(dst: *i8, src: *u8, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        let raw = @read_u8(@ptr_add(src, i)) as i64
+        dst[i] = (if raw >= 128 { raw - 256 } else { raw }) as i8
+        i = i + 1
+    }
+}
+
+fn pretrain_bytes_eq(a: *u8, b: *u8, n: i64) -> bool {
+    var i: i64 = 0
+    while i < n {
+        if @read_u8(@ptr_add(a, i)) != @read_u8(@ptr_add(b, i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pretrain_file_digest_ok(buf: *u8, len: i64) -> bool {
+    if len < 32 { return false }
+    let tmp = @malloc(32) as *u8
+    blake3_hash(buf, len - 32, tmp)
+    let ok = pretrain_bytes_eq(tmp, @ptr_add(buf, len - 32), 32)
+    @free(tmp)
+    return ok
+}
+
+fn pretrain_file_digest_seal(buf: *u8, len: i64) {
+    let tmp = @malloc(32) as *u8
+    blake3_hash(buf, len - 32, tmp)
+    var i: i64 = 0
+    while i < 32 {
+        @write_u8(@ptr_add(buf, len - 32 + i), @read_u8(@ptr_add(tmp, i)))
+        i = i + 1
+    }
+    @free(tmp)
+}
+
+fn pretrain_header_digest_ok(buf: *u8, cfg_off: i64, cfg_len: i64) -> bool {
+    let tmp = @malloc(32) as *u8
+    blake3_hash(@ptr_add(buf, cfg_off), cfg_len, tmp)
+    let ok = pretrain_bytes_eq(tmp, @ptr_add(buf, KFW_DIGEST_OFF), 32)
+    @free(tmp)
+    return ok
+}
+
+fn pretrain_ckpt_save_kfw(st: *PretrainState, buf: *u8, cap: i64) -> i64 {
+    if cap < PRETRAIN_KFW_BYTES { return -1 }
+    @memset(buf, 0, PRETRAIN_KFW_BYTES)
+    kfw_header_encode(buf, PRETRAIN_KFW_FLAGS, PRETRAIN_KFW_TENSORS, st.step, PRETRAIN_KFW_CFG_LEN)
+    pretrain_cfg_write(@ptr_add(buf, PRETRAIN_KFW_CFG_OFF), st.cfg)
+    kfw_header_digest(buf, @ptr_add(buf, PRETRAIN_KFW_CFG_OFF), PRETRAIN_KFW_CFG_LEN)
+    @write_u64(@ptr_add(buf, PRETRAIN_KFW_TOK_OFF), st.tokens as u64)
+    @write_u64(@ptr_add(buf, PRETRAIN_KFW_LOSS_OFF), @f64_to_bits(st.loss) as u64)
+    pretrain_f64s_to_bytes(@ptr_add(buf, PRETRAIN_KFW_P_OFF), st.p_flat, PRETRAIN_N_PARAMS)
+    pretrain_f64s_to_bytes(@ptr_add(buf, PRETRAIN_KFW_BIAS_OFF), st.model.moe_bias, E2E_L * E2E_E)
+    pretrain_file_digest_seal(buf, PRETRAIN_KFW_BYTES)
+    return PRETRAIN_KFW_BYTES
+}
+
+fn pretrain_ckpt_save_kfwo(st: *PretrainState, buf: *u8, cap: i64) -> i64 {
+    if st.stream.r_size != st.cfg.reservoir { return -1 }
+    let total = pretrain_kfwo_bytes(st.cfg)
+    if cap < total { return -1 }
+    @memset(buf, 0, total)
+    kfwo_header_encode(buf, PRETRAIN_KFWO_FLAGS, PRETRAIN_KFWO_TENSORS, st.step, PRETRAIN_KFWO_CFG_LEN)
+    let cb = @ptr_add(buf, PRETRAIN_KFWO_CFG_OFF)
+    @write_u64(@ptr_add(cb, 0), PRETRAIN_N_PARAMS as u64)
+    @write_u64(@ptr_add(cb, 8), PRETRAIN_G as u64)
+    @write_u64(@ptr_add(cb, 16), st.cfg.reservoir as u64)
+    @write_u64(@ptr_add(cb, 24), st.cfg.seed as u64)
+    kfwo_header_digest(buf, cb, PRETRAIN_KFWO_CFG_LEN)
+    pretrain_i8s_to_bytes(@ptr_add(buf, PRETRAIN_KFWO_MQ_OFF), st.mq, PRETRAIN_N_PARAMS)
+    pretrain_f64s_to_bytes(@ptr_add(buf, PRETRAIN_KFWO_MS_OFF), st.ms, PRETRAIN_N_GROUPS)
+    pretrain_i8s_to_bytes(@ptr_add(buf, PRETRAIN_KFWO_VQ_OFF), st.vq, PRETRAIN_N_PARAMS)
+    pretrain_f64s_to_bytes(@ptr_add(buf, PRETRAIN_KFWO_VS_OFF), st.vs, PRETRAIN_N_GROUPS)
+    @write_u64(@ptr_add(buf, PRETRAIN_KFWO_RNG_OFF), st.rng as u64)
+    let mo = @ptr_add(buf, PRETRAIN_KFWO_META_OFF)
+    @write_u64(@ptr_add(mo, 0), st.stream.pos as u64)
+    @write_u64(@ptr_add(mo, 8), st.stream.seen as u64)
+    @write_u64(@ptr_add(mo, 16), st.stream.rng as u64)
+    @write_u64(@ptr_add(mo, 24), st.stream.win_len as u64)
+    @write_u64(@ptr_add(mo, 32), st.stream.fresh_taken as u64)
+    @write_u64(@ptr_add(mo, 40), st.stream.reservoir_taken as u64)
+    @write_u64(@ptr_add(mo, 48), st.stream.cursor as u64)
+    @write_u64(@ptr_add(mo, 56), st.stream.n as u64)
+    var i: i64 = 0
+    while i < st.cfg.reservoir {
+        @write_u64(@ptr_add(buf, PRETRAIN_KFWO_RES_OFF + i * 8), st.stream.reservoir[i] as u64)
+        i = i + 1
+    }
+    pretrain_file_digest_seal(buf, total)
+    return total
+}
+
+fn pretrain_ckpt_restore(st: *PretrainState, kfw: *u8, kfw_len: i64, kfwo: *u8, kfwo_len: i64) -> i64 {
+    if kfw_len != PRETRAIN_KFW_BYTES { return -1 }
+    if kfwo_len != pretrain_kfwo_bytes(st.cfg) { return -2 }
+    if !kfw_magic_ok(kfw) { return -3 }
+    if kfw_header_config_len(kfw) != PRETRAIN_KFW_CFG_LEN { return -4 }
+    if kfw_header_flags(kfw) != PRETRAIN_KFW_FLAGS { return -5 }
+    if kfw_header_n_tensors(kfw) != PRETRAIN_KFW_TENSORS { return -6 }
+    if !pretrain_header_digest_ok(kfw, PRETRAIN_KFW_CFG_OFF, PRETRAIN_KFW_CFG_LEN) { return -7 }
+    if !pretrain_file_digest_ok(kfw, kfw_len) { return -8 }
+    if !pretrain_cfg_equal(st.cfg, @ptr_add(kfw, PRETRAIN_KFW_CFG_OFF)) { return -9 }
+    if !kfwo_magic_ok(kfwo) { return -10 }
+    if (@read_u32(@ptr_add(kfwo, 0x0C)) as i64) != PRETRAIN_KFWO_TENSORS { return -11 }
+    if (@read_u32(@ptr_add(kfwo, 0x18)) as i64) != PRETRAIN_KFWO_CFG_LEN { return -12 }
+    if kfwo_header_flags(kfwo) != PRETRAIN_KFWO_FLAGS { return -13 }
+    if kfwo_header_step(kfwo) != kfw_header_step(kfw) { return -14 }
+    if !pretrain_header_digest_ok(kfwo, PRETRAIN_KFWO_CFG_OFF, PRETRAIN_KFWO_CFG_LEN) { return -15 }
+    if !pretrain_file_digest_ok(kfwo, kfwo_len) { return -16 }
+    let cb = @ptr_add(kfwo, PRETRAIN_KFWO_CFG_OFF)
+    if @read_u64(@ptr_add(cb, 0)) != PRETRAIN_N_PARAMS { return -17 }
+    if @read_u64(@ptr_add(cb, 8)) != PRETRAIN_G { return -18 }
+    if @read_u64(@ptr_add(cb, 16)) != st.cfg.reservoir { return -19 }
+    if @read_u64(@ptr_add(cb, 24)) != st.cfg.seed { return -20 }
+    // Restore weights, bias and metadata.
+    pretrain_bytes_to_f64s(st.p_flat, @ptr_add(kfw, PRETRAIN_KFW_P_OFF), PRETRAIN_N_PARAMS)
+    pretrain_bytes_to_f64s(st.model.moe_bias, @ptr_add(kfw, PRETRAIN_KFW_BIAS_OFF), E2E_L * E2E_E)
+    st.tokens = @read_u64(@ptr_add(kfw, PRETRAIN_KFW_TOK_OFF)) as i64
+    st.loss = @f64_from_bits(@read_u64(@ptr_add(kfw, PRETRAIN_KFW_LOSS_OFF)) as i64)
+    // Restore optimizer moments and RNG.
+    pretrain_bytes_to_i8s(st.mq, @ptr_add(kfwo, PRETRAIN_KFWO_MQ_OFF), PRETRAIN_N_PARAMS)
+    pretrain_bytes_to_f64s(st.ms, @ptr_add(kfwo, PRETRAIN_KFWO_MS_OFF), PRETRAIN_N_GROUPS)
+    pretrain_bytes_to_i8s(st.vq, @ptr_add(kfwo, PRETRAIN_KFWO_VQ_OFF), PRETRAIN_N_PARAMS)
+    pretrain_bytes_to_f64s(st.vs, @ptr_add(kfwo, PRETRAIN_KFWO_VS_OFF), PRETRAIN_N_GROUPS)
+    st.rng = @read_u64(@ptr_add(kfwo, PRETRAIN_KFWO_RNG_OFF)) as i64
+    // Restore Vitter stream state and re-sync the model.
+    let rsize = st.cfg.reservoir
+    let meta = @malloc(8 * STREAM_META_FIELDS) as *i64
+    let res = @malloc(8 * rsize) as *i64
+    let mo = @ptr_add(kfwo, PRETRAIN_KFWO_META_OFF)
+    var mi: i64 = 0
+    while mi < STREAM_META_FIELDS {
+        meta[mi] = @read_u64(@ptr_add(mo, mi * 8)) as i64
+        mi = mi + 1
+    }
+    var i: i64 = 0
+    while i < rsize {
+        res[i] = @read_u64(@ptr_add(kfwo, PRETRAIN_KFWO_RES_OFF + i * 8))
+        i = i + 1
+    }
+    let sres = pretrain_stream_resume(st.stream, meta, res)
+    @free(meta as *u8)
+    @free(res as *u8)
+    if sres != 0 { return -20 }
+    st.step = kfw_header_step(kfw)
+    st.last_lr = wsd_lr(st.step, st.cfg.total_steps, st.cfg.warmup, st.cfg.decay_start, st.cfg.lr_max, st.cfg.lr_min)
+    if st.step > 0 {
+        st.last_seq = pretrain_seq_for_step(st.cfg, st.step - 1)
+    }
+    pretrain_sync_to_model(st)
+    return 0
+}

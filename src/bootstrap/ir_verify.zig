@@ -55,6 +55,9 @@ pub const VerifyError = error{
     InvalidLocalSlot,
     InvalidParameterSlot,
     InvalidVirtualRegister,
+    /// vreg_count exceeds the shared MAX_VREG_COUNT ceiling; optimizer passes
+    /// would otherwise silently ignore high-numbered vregs.
+    TooManyVregs,
     StackFrameTooLarge,
     MidBlockTerminator,
     MalformedPhi,
@@ -103,9 +106,13 @@ pub fn verify(module: *const ir.IRModule, source: []const u8) VerifyError!void {
     for (module.fns[0..module.fn_count]) |*function| {
         const fsrc = module.sourceFor(function.source_id, source);
         if (!validRange(fsrc, function.name_start, function.name_len)) return error.InvalidFunctionNameRange;
-        if (function.block_count == 0 or function.block_count > function.blocks.len) return error.InvalidBlockCount;
+        // A body-less extern declaration legitimately has zero blocks; every
+        // other function must have at least one.
+        if ((function.block_count == 0 and !function.accel.is_extern) or function.block_count > function.blocks.len) return error.InvalidBlockCount;
+        if (function.accel.is_extern and function.block_count != 0) return error.InvalidBlockCount;
         if (function.param_count > function.param_slots.len) return error.InvalidBlockCount;
         if (function.vreg_count == 0) return error.InvalidVirtualRegister;
+        if (function.vreg_count > ir.MAX_VREG_COUNT) return error.TooManyVregs;
         for (function.param_slots[0..function.param_count]) |slot| {
             if (slot == 0 or slot > function.total_locals) return error.InvalidParameterSlot;
         }
@@ -257,9 +264,9 @@ fn verifyCfgSemantics(f: *const ir.IRFn) VerifyError!void {
     if (words == 0 or words > MAX_VREG_WORDS) return; // vreg_count==0 is rejected structurally
 
     // ── Predecessors ──
-    var pred_cnt: [ir.MAX_BLOCKS_PER_FN]u16 = .{0} ** ir.MAX_BLOCKS_PER_FN;
+    var pred_cnt: [ir.MAX_BLOCKS_PER_FN]u16 = @splat(0);
     var preds: [ir.MAX_BLOCKS_PER_FN][MAX_PREDS]u16 = undefined;
-    var pred_ovf: [ir.MAX_BLOCKS_PER_FN]bool = .{false} ** ir.MAX_BLOCKS_PER_FN;
+    var pred_ovf: [ir.MAX_BLOCKS_PER_FN]bool = @splat(false);
     for (0..n) |bi| {
         var succs: [2]u16 = undefined;
         const sc = succsOf(&f.blocks[bi], &succs);
@@ -275,7 +282,7 @@ fn verifyCfgSemantics(f: *const ir.IRFn) VerifyError!void {
     }
 
     // ── Reachability + reverse post-order (iterative post-order DFS from B0) ──
-    var reachable: [ir.MAX_BLOCKS_PER_FN]bool = .{false} ** ir.MAX_BLOCKS_PER_FN;
+    var reachable: [ir.MAX_BLOCKS_PER_FN]bool = @splat(false);
     var rpo: [ir.MAX_BLOCKS_PER_FN]u16 = undefined;
     var rpo_len: usize = 0;
     {

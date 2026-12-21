@@ -1,0 +1,369 @@
+// Fused Monarch-2 backbone and nGPT geodesic SLERP (PDF Ch. 8.1-8.2).
+//
+// Monarch-2 for D = B^2:  M = P * M2 * P * M1  where M1 and M2 are
+// block-diagonal with B blocks of size B, and P is the (B x B) grid
+// transpose permutation. The reference below implements the PDF's exact
+// expression
+//     z1 = M1 x;  z1^ = RMSNorm_blk(z1) * gamma;  z1~ = P z1^;  y = P M2 z1~
+// and the test compares it with the explicitly assembled dense product
+// P_dense * M2_dense * P_dense * M1_dense, so the permutation and the block
+// layout are checked independently, not against themselves.
+//
+// nGPT SLERP step:  f^ = sqrt(D) f/||f||,
+//                   h' = sqrt(D) (h + a*(f^ - h)) / ||h + a*(f^ - h)||
+// keeps every activation on the radius-sqrt(D) sphere, which is the
+// stability property (no cone collapse) the monograph relies on.
+
+fn monarch_m1(x: *f64, M1: *f64, B: i64, out: *f64) {
+    var blk: i64 = 0
+    while blk < B {
+        var r: i64 = 0
+        while r < B {
+            var acc: f64 = 0.0
+            var c: i64 = 0
+            while c < B {
+                // M1 layout: [blk][r][c]
+                acc = acc + M1[(blk * B + r) * B + c] * x[blk * B + c]
+                c = c + 1
+            }
+            out[blk * B + r] = acc
+            r = r + 1
+        }
+        blk = blk + 1
+    }
+}
+
+// P: the (B x B) grid transpose, P(x)[i*B + j] = x[j*B + i].
+fn monarch_perm(x: *f64, B: i64, out: *f64) {
+    var i: i64 = 0
+    while i < B {
+        var j: i64 = 0
+        while j < B {
+            out[i * B + j] = x[j * B + i]
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// Per-block RMS normalization scaled by gamma (one gain per channel).
+fn monarch_rmsnorm_blocks(x: *f64, gamma: *f64, B: i64, out: *f64) {
+    var blk: i64 = 0
+    while blk < B {
+        var ss: f64 = 0.0
+        var c: i64 = 0
+        while c < B {
+            ss = ss + x[blk * B + c] * x[blk * B + c]
+            c = c + 1
+        }
+        let inv = 1.0 / @sqrt(ss / (B as f64) + 1e-6)
+        c = 0
+        while c < B {
+            out[blk * B + c] = x[blk * B + c] * inv * gamma[blk * B + c]
+            c = c + 1
+        }
+        blk = blk + 1
+    }
+}
+
+fn monarch2_forward(x: *f64, M1: *f64, M2: *f64, gamma: *f64, B: i64, out: *f64) {
+    let D = B * B
+    let z1 = @malloc(8 * D) as *f64
+    defer @free(z1 as *u8)
+    let zn = @malloc(8 * D) as *f64
+    defer @free(zn as *u8)
+    let zp = @malloc(8 * D) as *f64
+    defer @free(zp as *u8)
+    let m2out = @malloc(8 * D) as *f64
+    defer @free(m2out as *u8)
+    monarch_m1(x, M1, B, z1)
+    monarch_rmsnorm_blocks(z1, gamma, B, zn)
+    monarch_perm(zn, B, zp)
+    monarch_m1(zp, M2, B, m2out)
+    monarch_perm(m2out, B, out)
+}
+
+// nGPT geodesic update (PDF Eq. 15). Returns 0 or a negative error code.
+fn ngpt_slerp_step(h: *f64, f: *f64, alpha: *f64, D: i64, out: *f64) -> i64 {
+    let fd = @malloc(8 * D) as *f64
+    defer @free(fd as *u8)
+    let tmp = @malloc(8 * D) as *f64
+    defer @free(tmp as *u8)
+    let nf = norm2(f, D)
+    if (nf <= 0.0) { return -1 }
+    let scale = @sqrt(D as f64)
+    var i: i64 = 0
+    while i < D {
+        fd[i] = scale * f[i] / nf
+        tmp[i] = h[i] + alpha[i] * (fd[i] - h[i])
+        i = i + 1
+    }
+    let nt = norm2(tmp, D)
+    if (nt <= 0.0) { return -2 }
+    i = 0
+    while i < D {
+        out[i] = scale * tmp[i] / nt
+        i = i + 1
+    }
+    return 0
+}
+
+#[test]
+fn monarch2_matches_the_dense_permutation_product() {
+    const B: i64 = 2
+    const D: i64 = B * B
+    let x = @malloc(8 * D) as *f64
+    let M1 = @malloc(8 * D * B) as *f64
+    let M2 = @malloc(8 * D * B) as *f64
+    let gamma = @malloc(8 * D) as *f64
+    let got = @malloc(8 * D) as *f64
+    let P = @malloc(8 * D * D) as *f64
+    let d1 = @malloc(8 * D * D) as *f64
+    let d2 = @malloc(8 * D * D) as *f64
+    let z1 = @malloc(8 * D) as *f64
+    let zn = @malloc(8 * D) as *f64
+    let zp = @malloc(8 * D) as *f64
+    let t2 = @malloc(8 * D) as *f64
+    let want = @malloc(8 * D) as *f64
+    var i: i64 = 0
+    while i < D {
+        x[i] = 0.5 * (i as f64) - 0.7
+        gamma[i] = 0.75 + 0.1 * (i as f64)
+        i = i + 1
+    }
+    i = 0
+    while i < D * B {
+        M1[i] = 0.1 * ((i * 3) % 5) as f64 - 0.2
+        M2[i] = 0.2 * ((i * 7) % 4) as f64 - 0.3
+        i = i + 1
+    }
+    // Dense P: P(x)[i*B + j] = x[j*B + i].
+    mat_zero(P, D * D)
+    var r: i64 = 0
+    while r < B {
+        var c2: i64 = 0
+        while c2 < B {
+            P[(r * B + c2) * D + (c2 * B + r)] = 1.0
+            c2 = c2 + 1
+        }
+        r = r + 1
+    }
+    // Dense block-diagonal M1, M2.
+    mat_zero(d1, D * D)
+    mat_zero(d2, D * D)
+    var blk: i64 = 0
+    while blk < B {
+        r = 0
+        while r < B {
+            var c3: i64 = 0
+            while c3 < B {
+                d1[(blk * B + r) * D + (blk * B + c3)] = M1[(blk * B + r) * B + c3]
+                d2[(blk * B + r) * D + (blk * B + c3)] = M2[(blk * B + r) * B + c3]
+                c3 = c3 + 1
+            }
+            r = r + 1
+        }
+        blk = blk + 1
+    }
+    // want = P * M2 * P * (RMSNorm_blk(M1 x) * gamma), with the RMSNorm
+    // written out independently here (not via monarch_rmsnorm_blocks).
+    mm(d1, x, z1, D, D, 1)
+    blk = 0
+    while blk < B {
+        var ss: f64 = 0.0
+        var c: i64 = 0
+        while c < B {
+            ss = ss + z1[blk * B + c] * z1[blk * B + c]
+            c = c + 1
+        }
+        let inv = 1.0 / @sqrt(ss / (B as f64) + 1e-6)
+        c = 0
+        while c < B {
+            zn[blk * B + c] = z1[blk * B + c] * inv * gamma[blk * B + c]
+            c = c + 1
+        }
+        blk = blk + 1
+    }
+    mm(P, zn, zp, D, D, 1)
+    mm(d2, zp, t2, D, D, 1)
+    mm(P, t2, want, D, D, 1)
+    monarch2_forward(x, M1, M2, gamma, B, got)
+    i = 0
+    while i < D {
+        @assert(kineta_abs(got[i] - want[i]) < 1e-12)
+        i = i + 1
+    }
+    @free(x as *u8) @free(M1 as *u8) @free(M2 as *u8) @free(gamma as *u8)
+    @free(got as *u8) @free(P as *u8) @free(d1 as *u8) @free(d2 as *u8)
+    @free(z1 as *u8) @free(zn as *u8) @free(zp as *u8) @free(t2 as *u8)
+    @free(want as *u8)
+}
+
+#[test]
+fn ngpt_slerp_keeps_the_sqrt_d_sphere() {
+    const D: i64 = 6
+    let h = @malloc(8 * D) as *f64
+    let f = @malloc(8 * D) as *f64
+    let alpha = @malloc(8 * D) as *f64
+    let out = @malloc(8 * D) as *f64
+    let scale = @sqrt(D as f64)
+    var i: i64 = 0
+    while i < D {
+        h[i] = 0.4 * (i as f64) - 1.0
+        f[i] = ((i * 5) % 7) as f64 - 3.0
+        alpha[i] = 0.5
+        i = i + 1
+    }
+    @assert_eq(ngpt_slerp_step(h, f, alpha, D, out), 0)
+    @assert(kineta_abs(norm2(out, D) - scale) < 1e-12)
+    // alpha = 0 is pure re-normalization of h.
+    i = 0
+    while i < D {
+        alpha[i] = 0.0
+        i = i + 1
+    }
+    @assert_eq(ngpt_slerp_step(h, f, alpha, D, out), 0)
+    let nh = norm2(h, D)
+    i = 0
+    while i < D {
+        @assert(kineta_abs(out[i] - scale * h[i] / nh) < 1e-12)
+        i = i + 1
+    }
+    @free(h as *u8) @free(f as *u8) @free(alpha as *u8) @free(out as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// ABI primitives 1 and 4 (PDF Ch. 15): rmsnorm_fwd and the rank-r LoRA add.
+// ---------------------------------------------------------------------------
+
+// y = gamma * x / sqrt(mean(x^2) + eps)
+fn rmsnorm_fwd(x: *f64, gamma: *f64, n: i64, eps: f64, out: *f64) {
+    var ss: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        ss = ss + x[i] * x[i]
+        i = i + 1
+    }
+    let inv = 1.0 / @sqrt(ss / (n as f64) + eps)
+    i = 0
+    while i < n {
+        out[i] = x[i] * inv * gamma[i]
+        i = i + 1
+    }
+}
+
+// out = x + U (V^T x), U and V are D x rank (row-major), i.e. the
+// per-layer low-rank adapter of the a-lite profile. rank = 0 is identity.
+fn monarch_lora_add(x: *f64, U: *f64, V: *f64, D: i64, rank: i64, out: *f64) {
+    let t = @malloc(8 * rank) as *f64
+    defer @free(t as *u8)
+    var r: i64 = 0
+    var i: i64 = 0
+    while r < rank {
+        var acc: f64 = 0.0
+        i = 0
+        while i < D {
+            acc = acc + V[i * rank + r] * x[i]
+            i = i + 1
+        }
+        t[r] = acc
+        r = r + 1
+    }
+    i = 0
+    while i < D {
+        var acc2: f64 = x[i]
+        r = 0
+        while r < rank {
+            acc2 = acc2 + U[i * rank + r] * t[r]
+            r = r + 1
+        }
+        out[i] = acc2
+        i = i + 1
+    }
+}
+
+#[test]
+fn rmsnorm_normalizes_the_rms_and_is_scale_invariant() {
+    const N: i64 = 8
+    let x = @malloc(8 * N) as *f64
+    let gamma = @malloc(8 * N) as *f64
+    let y = @malloc(8 * N) as *f64
+    let y2 = @malloc(8 * N) as *f64
+    var i: i64 = 0
+    while i < N {
+        x[i] = 0.3 * (i as f64) - 1.0
+        gamma[i] = 1.0
+        i = i + 1
+    }
+    rmsnorm_fwd(x, gamma, N, 1e-6, y)
+    // With gamma = 1 the output RMS is 1, so ||y||^2 = N.
+    @assert(kineta_abs(norm2(y, N) - @sqrt(N as f64)) < 1e-5)
+    // Scale invariance with eps = 0: rmsnorm(2x) == rmsnorm(x). (With a
+    // non-zero eps the invariance is only approximate by design.)
+    rmsnorm_fwd(x, gamma, N, 0.0, y2)
+    i = 0
+    while i < N {
+        x[i] = x[i] * 2.0
+        i = i + 1
+    }
+    rmsnorm_fwd(x, gamma, N, 0.0, y)
+    i = 0
+    while i < N {
+        @assert(kineta_abs(y[i] - y2[i]) < 1e-12)
+        i = i + 1
+    }
+    // gamma scales channel-wise.
+    gamma[0] = 3.0
+    rmsnorm_fwd(x, gamma, N, 0.0, y)
+    @assert(kineta_abs(y[0] - 3.0 * y2[0]) < 1e-12)
+    @free(x as *u8) @free(gamma as *u8) @free(y as *u8) @free(y2 as *u8)
+}
+
+#[test]
+fn monarch_lora_add_matches_the_dense_low_rank_product() {
+    const D: i64 = 6
+    const R: i64 = 2
+    let x = @malloc(8 * D) as *f64
+    let U = @malloc(8 * D * R) as *f64
+    let V = @malloc(8 * D * R) as *f64
+    let out = @malloc(8 * D) as *f64
+    var rng: i64 = 15
+    var i: i64 = 0
+    while i < D {
+        x[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    i = 0
+    while i < D * R {
+        U[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        V[i] = kineta_rng_unit(&rng) * 2.0 - 1.0
+        i = i + 1
+    }
+    monarch_lora_add(x, U, V, D, R, out)
+    // Dense reference: out = x + U (V^T x).
+    var r: i64 = 0
+    while r < D {
+        var acc: f64 = x[r]
+        var j: i64 = 0
+        while j < R {
+            var t: f64 = 0.0
+            var c: i64 = 0
+            while c < D {
+                t = t + V[c * R + j] * x[c]
+                c = c + 1
+            }
+            acc = acc + U[r * R + j] * t
+            j = j + 1
+        }
+        @assert(kineta_abs(acc - out[r]) < 1e-12)
+        r = r + 1
+    }
+    // rank 0 is the identity.
+    monarch_lora_add(x, U, V, D, 0, out)
+    i = 0
+    while i < D {
+        @assert_eq(out[i], x[i])
+        i = i + 1
+    }
+    @free(x as *u8) @free(U as *u8) @free(V as *u8) @free(out as *u8)
+}

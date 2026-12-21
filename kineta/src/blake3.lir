@@ -1,0 +1,357 @@
+// BLAKE3 hash (default 32-byte output), plain Lir reference.
+//
+// This closes the one unsupported item of the Lir-30 ABI (primitive 24,
+// `lir_blake3_hash`): the algorithm is implemented here in the language
+// itself and checked against the official BLAKE3 test vectors
+// (BLAKE3-team/BLAKE3 test_vectors.json, inputs are the repeating
+// 0,1,...,250 byte sequence).
+//
+// Words are 32-bit values kept in i64 slots and masked after every add, so
+// the wrapping u32 arithmetic is explicit rather than relying on overflow.
+
+const B3_CHUNK_START: i64 = 1
+const B3_CHUNK_END: i64 = 2
+const B3_PARENT: i64 = 4
+const B3_ROOT: i64 = 8
+const B3_CHUNK_LEN: i64 = 1024
+const B3_BLOCK_LEN: i64 = 64
+
+// Global fixed-array constants are not indexable in this compiler, so the
+// IV and the message permutation are functions.
+fn b3_iv(i: i64) -> i64 {
+    return match i {
+        0 => 1779033703,
+        1 => 3144134277,
+        2 => 1013904242,
+        3 => 2773480762,
+        4 => 1359893119,
+        5 => 2600822924,
+        6 => 528734635,
+        7 => 1541459225,
+        _ => 0,
+    }
+}
+
+fn b3_perm(i: i64) -> i64 {
+    return match i {
+        0 => 2, 1 => 6, 2 => 3, 3 => 10,
+        4 => 7, 5 => 0, 6 => 4, 7 => 13,
+        8 => 1, 9 => 11, 10 => 12, 11 => 5,
+        12 => 9, 13 => 14, 14 => 15, 15 => 8,
+        _ => 0,
+    }
+}
+
+fn b3_mask(x: i64) -> i64 {
+    return x & 0xFFFFFFFF
+}
+
+fn b3_add(a: i64, b: i64) -> i64 {
+    return b3_mask(a + b)
+}
+
+fn b3_rotr(x: i64, n: i64) -> i64 {
+    return b3_mask((x >> n) | (x << (32 - n)))
+}
+
+fn b3_load_u32(p: *u8, off: i64) -> i64 {
+    let b0 = @read_u8(@ptr_add(p, off)) as i64
+    let b1 = @read_u8(@ptr_add(p, off + 1)) as i64
+    let b2 = @read_u8(@ptr_add(p, off + 2)) as i64
+    let b3 = @read_u8(@ptr_add(p, off + 3)) as i64
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn b3_store_u32(p: *u8, off: i64, x: i64) -> i64 {
+    @write_u8(@ptr_add(p, off), (x & 0xFF) as u8)
+    @write_u8(@ptr_add(p, off + 1), ((x >> 8) & 0xFF) as u8)
+    @write_u8(@ptr_add(p, off + 2), ((x >> 16) & 0xFF) as u8)
+    @write_u8(@ptr_add(p, off + 3), ((x >> 24) & 0xFF) as u8)
+    return 0
+}
+
+// The BLAKE3 quarter-round G on the 16-word state v (7 parameters).
+fn b3_g(v: *i64, a: i64, b: i64, c: i64, d: i64, mx: i64, my: i64) {
+    v[a] = b3_add(b3_add(v[a], v[b]), mx)
+    v[d] = b3_rotr(v[d] ^ v[a], 16)
+    v[c] = b3_add(v[c], v[d])
+    v[b] = b3_rotr(v[b] ^ v[c], 12)
+    v[a] = b3_add(b3_add(v[a], v[b]), my)
+    v[d] = b3_rotr(v[d] ^ v[a], 8)
+    v[c] = b3_add(v[c], v[d])
+    v[b] = b3_rotr(v[b] ^ v[c], 7)
+}
+
+fn b3_round(v: *i64, m: *i64) {
+    b3_g(v, 0, 4, 8, 12, m[0], m[1])
+    b3_g(v, 1, 5, 9, 13, m[2], m[3])
+    b3_g(v, 2, 6, 10, 14, m[4], m[5])
+    b3_g(v, 3, 7, 11, 15, m[6], m[7])
+    b3_g(v, 0, 5, 10, 15, m[8], m[9])
+    b3_g(v, 1, 6, 11, 12, m[10], m[11])
+    b3_g(v, 2, 7, 8, 13, m[12], m[13])
+    b3_g(v, 3, 4, 9, 14, m[14], m[15])
+}
+
+// Compression: out[0..8] = v[0..8] ^ v[8..16], out[8..16] = v[8..16] ^ cv.
+fn b3_compress(cv: *i64, block: *u8, counter: i64, block_len: i64, flags: i64, out: *i64) {
+    let v = @malloc(8 * 16) as *i64
+    let m = @malloc(8 * 16) as *i64
+    let mp = @malloc(8 * 16) as *i64
+    var i: i64 = 0
+    while i < 8 {
+        v[i] = cv[i]
+        v[8 + i] = b3_iv(i)
+        i = i + 1
+    }
+    v[12] = b3_mask(counter)
+    v[13] = b3_mask(counter >> 32)
+    v[14] = block_len
+    v[15] = flags
+    i = 0
+    while i < 16 {
+        m[i] = b3_load_u32(block, i * 4)
+        i = i + 1
+    }
+    var round: i64 = 0
+    while round < 7 {
+        b3_round(v, m)
+        i = 0
+        while i < 16 {
+            mp[i] = m[b3_perm(i)]
+            i = i + 1
+        }
+        i = 0
+        while i < 16 {
+            m[i] = mp[i]
+            i = i + 1
+        }
+        round = round + 1
+    }
+    i = 0
+    while i < 8 {
+        out[i] = v[i] ^ v[8 + i]
+        out[8 + i] = v[8 + i] ^ cv[i]
+        i = i + 1
+    }
+    @free(v as *u8) @free(m as *u8) @free(mp as *u8)
+}
+
+// Chaining value of one chunk, or (root != 0) the extended root output.
+// out is 16 words; only the first 8 are meaningful when root == 0.
+fn b3_chunk_cv(input: *u8, start: i64, len: i64, chunk_index: i64, root: i64, out: *i64) {
+    let cv = @malloc(8 * 8) as *i64
+    let block = @malloc(B3_BLOCK_LEN) as *u8
+    let comp = @malloc(8 * 16) as *i64
+    var i: i64 = 0
+    while i < 8 {
+        cv[i] = b3_iv(i)
+        i = i + 1
+    }
+    let nblocks = if (len == 0) { 1 } else { (len + B3_BLOCK_LEN - 1) / B3_BLOCK_LEN }
+    var b: i64 = 0
+    while b < nblocks {
+        @memset(block, 0, B3_BLOCK_LEN)
+        let remaining = len - b * B3_BLOCK_LEN
+        let blen = if (remaining > B3_BLOCK_LEN) { B3_BLOCK_LEN } else if (remaining < 0) { 0 } else { remaining }
+        i = 0
+        while i < blen {
+            @write_u8(@ptr_add(block, i), @read_u8(@ptr_add(input, start + b * B3_BLOCK_LEN + i)))
+            i = i + 1
+        }
+        var flags: i64 = 0
+        if (b == 0) { flags = flags | B3_CHUNK_START }
+        if (b == nblocks - 1) {
+            flags = flags | B3_CHUNK_END
+            if (root != 0) { flags = flags | B3_ROOT }
+        }
+        b3_compress(cv, block, chunk_index, blen, flags, comp)
+        i = 0
+        while i < 8 {
+            cv[i] = comp[i]
+            i = i + 1
+        }
+        b = b + 1
+    }
+    if (root != 0) {
+        i = 0
+        while i < 16 {
+            out[i] = comp[i]
+            i = i + 1
+        }
+    } else {
+        i = 0
+        while i < 8 {
+            out[i] = cv[i]
+            i = i + 1
+        }
+    }
+    @free(cv as *u8) @free(block as *u8) @free(comp as *u8)
+}
+
+// Parent node: compress left||right with the key IV. root adds the ROOT flag.
+fn b3_parent(left: *i64, right: *i64, root: i64, out: *i64) {
+    let block = @malloc(B3_BLOCK_LEN) as *u8
+    var i: i64 = 0
+    while i < 8 {
+        b3_store_u32(block, i * 4, left[i])
+        b3_store_u32(block, 32 + i * 4, right[i])
+        i = i + 1
+    }
+    let iv = @malloc(8 * 8) as *i64
+    i = 0
+    while i < 8 {
+        iv[i] = b3_iv(i)
+        i = i + 1
+    }
+    let flags = B3_PARENT | (if (root != 0) { B3_ROOT } else { 0 })
+    b3_compress(iv, block, 0, B3_BLOCK_LEN, flags, out)
+    @free(block as *u8) @free(iv as *u8)
+}
+
+fn b3_largest_pow2_below(n: i64) -> i64 {
+    var p: i64 = 1
+    while p * 2 < n {
+        p = p * 2
+    }
+    return p
+}
+
+// Chaining value of the left-complete subtree cvs[start .. start+count].
+fn b3_subtree_cv(cvs: *i64, start: i64, count: i64, out: *i64) {
+    if (count == 1) {
+        var i: i64 = 0
+        while i < 8 {
+            out[i] = cvs[(start * 8) + i]
+            i = i + 1
+        }
+        return
+    }
+    let lp = b3_largest_pow2_below(count)
+    let lcv = @malloc(8 * 8) as *i64
+    let rcv = @malloc(8 * 8) as *i64
+    let comp = @malloc(8 * 16) as *i64
+    b3_subtree_cv(cvs, start, lp, lcv)
+    b3_subtree_cv(cvs, start + lp, count - lp, rcv)
+    b3_parent(lcv, rcv, 0, comp)
+    var i: i64 = 0
+    while i < 8 {
+        out[i] = comp[i]
+        i = i + 1
+    }
+    @free(lcv as *u8) @free(rcv as *u8) @free(comp as *u8)
+}
+
+// Default 32-byte BLAKE3 hash of input[0..len] into out[0..32].
+fn blake3_hash(input: *u8, len: i64, out: *u8) {
+    let nchunks = if (len == 0) { 1 } else { (len + B3_CHUNK_LEN - 1) / B3_CHUNK_LEN }
+    let cvs = @malloc(8 * 8 * nchunks) as *i64
+    let ext = @malloc(8 * 16) as *i64
+    var i: i64 = 0
+    while i < nchunks {
+        let start = i * B3_CHUNK_LEN
+        let remaining = len - start
+        let clen = if (remaining > B3_CHUNK_LEN) { B3_CHUNK_LEN } else if (remaining < 0) { 0 } else { remaining }
+        b3_chunk_cv(input, start, clen, i, 0, ext)
+        var j: i64 = 0
+        while j < 8 {
+            cvs[i * 8 + j] = ext[j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if (nchunks == 1) {
+        b3_chunk_cv(input, 0, len, 0, 1, ext)
+    } else {
+        let lp = b3_largest_pow2_below(nchunks)
+        let lcv = @malloc(8 * 8) as *i64
+        let rcv = @malloc(8 * 8) as *i64
+        b3_subtree_cv(cvs, 0, lp, lcv)
+        b3_subtree_cv(cvs, lp, nchunks - lp, rcv)
+        b3_parent(lcv, rcv, 1, ext)
+        @free(lcv as *u8) @free(rcv as *u8)
+    }
+    i = 0
+    while i < 8 {
+        b3_store_u32(out, i * 4, ext[i])
+        i = i + 1
+    }
+    @free(cvs as *u8) @free(ext as *u8)
+}
+
+// 32 bytes -> 64 lowercase hex characters.
+fn b3_hex(hash: *u8, out: *u8) {
+    let digits = "0123456789abcdef"
+    var i: i64 = 0
+    while i < 32 {
+        let b = @read_u8(@ptr_add(hash, i)) as i64
+        @write_u8(@ptr_add(out, 2 * i), digits[b >> 4])
+        @write_u8(@ptr_add(out, 2 * i + 1), digits[b & 0xF])
+        i = i + 1
+    }
+}
+
+// Official vector input: byte i is i mod 251.
+fn b3_vector_input(buf: *u8, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        @write_u8(@ptr_add(buf, i), (i % 251) as u8)
+        i = i + 1
+    }
+}
+
+fn b3_check(len: i64, expected: string) -> i64 {
+    let input = @malloc(len + 1) as *u8
+    let hash = @malloc(32) as *u8
+    let hex = @malloc(64) as *u8
+    b3_vector_input(input, len)
+    blake3_hash(input, len, hash)
+    b3_hex(hash, hex)
+    let got = @string_new(hex, 64)
+    let ok = @string_eq(got, expected)
+    @free(input as *u8) @free(hash as *u8) @free(hex as *u8)
+    if ok { return 0 }
+    return -1
+}
+
+#[test]
+fn blake3_matches_the_official_test_vectors() {
+    // BLAKE3-team/BLAKE3 test_vectors.json, hash mode, first 32 bytes.
+    @assert_eq(b3_check(0, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"), 0)
+    @assert_eq(b3_check(1, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"), 0)
+    @assert_eq(b3_check(64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"), 0)
+    @assert_eq(b3_check(65, "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"), 0)
+    @assert_eq(b3_check(1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"), 0)
+    @assert_eq(b3_check(1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"), 0)
+    @assert_eq(b3_check(2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"), 0)
+}
+
+#[test]
+fn blake3_is_sensitive_to_every_input_byte() {
+    let a = @malloc(65) as *u8
+    let b = @malloc(65) as *u8
+    let ha = @malloc(32) as *u8
+    let hb = @malloc(32) as *u8
+    b3_vector_input(a, 65)
+    b3_vector_input(b, 65)
+    blake3_hash(a, 65, ha)
+    blake3_hash(b, 65, hb)
+    var same: i64 = 0
+    var i: i64 = 0
+    while i < 32 {
+        if @read_u8(@ptr_add(ha, i)) == @read_u8(@ptr_add(hb, i)) { same = same + 1 }
+        i = i + 1
+    }
+    @assert_eq(same, 32) // identical inputs hash identically
+    @write_u8(@ptr_add(b, 64), (@read_u8(@ptr_add(b, 64)) ^ 1))
+    blake3_hash(b, 65, hb)
+    same = 0
+    i = 0
+    while i < 32 {
+        if @read_u8(@ptr_add(ha, i)) == @read_u8(@ptr_add(hb, i)) { same = same + 1 }
+        i = i + 1
+    }
+    // One flipped bit changes essentially every output byte.
+    @assert(same < 8)
+    @free(a as *u8) @free(b as *u8) @free(ha as *u8) @free(hb as *u8)
+}

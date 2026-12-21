@@ -85,16 +85,19 @@ const cmf_mod = @import("cmf.zig");
 /// carries the release version; this constant must match it (guarded by a test).
 pub const version = "2.3.0";
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.page_allocator;
-    const args = std.process.argsAlloc(alloc) catch {
+    util.setIo(init.io);
+    util.setEnviron(init.environ_map);
+    const args = std.process.Args.toSlice(init.minimal.args, alloc) catch {
         printErr("Error: unable to read process arguments\n");
         sysExit(1);
     };
-    defer std.process.argsFree(alloc, args);
+    defer alloc.free(args);
 
     if (args.len < 2) {
-        if (std.io.getStdIn().isTty()) {
+        const stdin_tty = std.Io.File.stdin().isTty(init.io) catch false;
+        if (stdin_tty) {
             repl_mod.cmdRepl();
             return;
         }
@@ -216,6 +219,18 @@ fn printErrorHint(err: anyerror) void {
         error.Unsupported => printErr(
             "  hint: the program uses something the selected target cannot provide; try --backend=vm to run it here.\n",
         ),
+        error.UnsupportedExtern => printErr(
+            "  hint: a called extern \"C\" function needs a linker; build with --backend=c (the C11 backend emits the declaration and links it) or --emit-c.\n",
+        ),
+        error.UnsupportedExternSig => printErr(
+            "  hint: this extern signature cannot be represented in C (aggregate/function types are unsupported); keep extern params scalar, pointers, strings (data pointer only), f32/f64, or void.\n",
+        ),
+        error.UnsupportedWgmma => printErr(
+            "  hint: @wgmma_m64n32k16_f32_f16 exists only in PTX; build with --target=nvptx-sm90a --backend=nvptx (build-only output, run it on a GPU host).\n",
+        ),
+        error.UnsupportedNvptx => printErr(
+            "  hint: this IR uses a construct outside the NVPTX subset (see kor/nvptx.zig); keep kernels to scalar f32/f64/i64 arithmetic, global pointer loads/stores, and non-kernel calls.\n",
+        ),
         error.FastMathRequiresNativeO2 => printErr(
             "  hint: --fast-math currently requires -O2 on native x86-64 Linux with --cpu=host; it cannot be used with VM, C, WASM, or baseline CPU mode.\n",
         ),
@@ -234,14 +249,19 @@ fn printUsage() void {
         \\    -o <path>           Output binary (or C file when --emit-c is passed)
         \\    -O0 | -O1 | -O2     Optimization level (default: -O2)
         \\    --target <triple>   Target platform (run 'lir targets' for list)
-        \\    --backend <kind>    Backend: auto | native | wasm | c | vm
+        \\    --backend <kind>    Backend: auto | native | wasm | c | vm | nvptx
         \\    --cpu <mode>        host (default): CPU-specific paths are guarded or
-        \\                        selected at runtime; baseline: portable x86-64
+        \\                        selected at runtime, including the AVX-512_VNNI
+        \\                        blob behind @vnni_dot_u8_i8 (scalar fallback);
+        \\                        avx512vnni: same runtime dispatch, requested
+        \\                        explicitly; baseline: portable x86-64
         \\                        (software popcount and SSE2 vector operations)
         \\    --fast-math        Native x86-64 Linux O2, --cpu=host only: permit
         \\                        FMA/reassociated dot sums (not bit-identical)
         \\    --emit-ir           Print lowered & optimized IR to stdout
         \\    --emit-c            Emit standalone portable C11 source instead of linking
+        \\    --emit-cl           Emit OpenCL C for @kernel functions (Intel GPU path:
+        \\                        then `clang -x cl -cl-std=CL2.0 -target spirv64`)
         \\  run [file|dir]      Compile and execute (supports --backend=vm/wasm/c/native)
         \\    --fast-math        Same native-only arithmetic mode as build
         \\  check [file|dir]    Type-check, verify IR, and report diagnostics only
@@ -298,12 +318,14 @@ fn printTargets() void {
     printStr("  wasm32-wasi       WebAssembly .wasm (native-wasm or c11)\n");
     printStr("  x86_64-freebsd    ELF64 (c11)\n");
     printStr("  aarch64-freebsd   ELF64 (c11)\n");
+    printStr("  nvptx-sm90a       PTX (nvptx; build-only — compile the .ptx with ptxas on a GPU host)\n");
     printStr("\nBackends:\n");
-    printStr("  auto              native-elf (x86_64-linux), native-wasm (wasm32-wasi), c11 (others)\n");
+    printStr("  auto              native-elf (x86_64-linux), native-wasm (wasm32-wasi), nvptx (nvptx-sm90a), c11 (others)\n");
     printStr("  native | elf      Zero-dependency x86-64 ELF64 machine code backend\n");
     printStr("  wasm              Zero-dependency wasm32-wasi .wasm binary emitter\n");
     printStr("  c | c11           Portable C11 emitter + zig cc / CC cross-compiler\n");
     printStr("  vm                Portable in-process IR VM (runs any program on any host)\n");
+    printStr("  nvptx | ptx       PTX emitter for --target=nvptx-sm90a (build-only, never executed here)\n");
 }
 
 fn unexpectedArgument(arg: []const u8) noreturn {
@@ -377,17 +399,21 @@ fn parseBackendOrDie(spec: []const u8) BackendKind {
     return BackendKind.parse(spec) orelse {
         printErr("Error: unknown backend '");
         printErr(spec);
-        printErr("' (expected auto, native, wasm, c, or vm)\n");
+        printErr("' (expected auto, native, wasm, c, vm, or nvptx)\n");
         sysExit(1);
     };
 }
 
 fn parseCpuModeOrDie(spec: []const u8) Backend.CpuMode {
     if (eql(spec, "baseline") or eql(spec, "portable") or eql(spec, "generic")) return .baseline;
-    if (eql(spec, "host") or eql(spec, "native")) return .host;
+    // avx512vnni requests the runtime-dispatched AVX-512_VNNI path for
+    // @vnni_dot_u8_i8 explicitly; dispatch is CPUID-probed either way, so
+    // this is the host mode with the intent spelled out (scalar fallback
+    // on CPUs without AVX-512_VNNI, never an illegal instruction).
+    if (eql(spec, "host") or eql(spec, "native") or eql(spec, "avx512vnni") or eql(spec, "avx512-vnni") or eql(spec, "vnni")) return .host;
     printErr("Error: unknown cpu mode '");
     printErr(spec);
-    printErr("' (expected host or baseline)\n");
+    printErr("' (expected host, avx512vnni, or baseline)\n");
     sysExit(1);
 }
 
@@ -412,6 +438,7 @@ fn cmdBuild(args: []const []const u8) void {
     var backend_kind: BackendKind = .auto;
     var emit_ir = false;
     var emit_c = false;
+    var emit_cl = false;
     var cpu_mode: Backend.CpuMode = .host;
     var fast_math = false;
 
@@ -437,6 +464,8 @@ fn cmdBuild(args: []const []const u8) void {
             cpu_mode = parseCpuModeOrDie(spec);
         } else if (eql(arg, "--emit-c")) {
             emit_c = true;
+        } else if (eql(arg, "--emit-cl")) {
+            emit_cl = true;
         } else if (eql(arg, "--fast-math")) {
             fast_math = true;
         } else if (parseDiagFormatFlag(args, &idx)) {
@@ -472,6 +501,7 @@ fn cmdBuild(args: []const []const u8) void {
     var compiler = Compiler.initForTarget(source_buf, in_path, opt_level, target, backend_kind);
     compiler.emit_ir = emit_ir;
     compiler.emit_c = emit_c;
+    compiler.emit_cl = emit_cl;
     compiler.cpu_mode = cpu_mode;
     compiler.fast_math = fast_math;
     compiler.diag_format = diag_mod.default_format;
@@ -494,13 +524,13 @@ fn cmdBuild(args: []const []const u8) void {
 
     const default_output = std.fmt.allocPrint(alloc, "{s}{s}{s}", .{
         selection.output_base orelse "a",
-        if (emit_c) ".c" else ".out",
-        if (emit_c) "" else target.exeSuffix(),
+        if (emit_cl) ".cl" else if (emit_c) ".c" else ".out",
+        if (emit_c or emit_cl) "" else target.exeSuffix(),
     }) catch sysExit(1);
     defer alloc.free(default_output);
     const resolved_out = output_file orelse default_output;
 
-    const mode: u64 = if (emit_c or target.os == .wasi) 0o644 else 0o755;
+    const mode: u64 = if (emit_c or emit_cl or target.os == .wasi or target.arch == .nvptx) 0o644 else 0o755;
     if (!util.writeFileAtomic(resolved_out, result, mode)) {
         printErr("Error: cannot write '");
         printErr(resolved_out);
@@ -527,7 +557,7 @@ fn cmdBuild(args: []const []const u8) void {
         return;
     }
 
-    printStr(if (emit_c) "Emitted C11 " else "Compiled ");
+    printStr(if (emit_cl) "Emitted OpenCL C " else if (emit_c) "Emitted C11 " else "Compiled ");
     printStr(in_path);
     printStr(" -> ");
     printStr(resolved_out);
@@ -814,7 +844,7 @@ pub fn cmdExplain(args: []const []const u8) void {
 }
 
 fn findExeInPath(alloc: std.mem.Allocator, name: []const u8) ?[]u8 {
-    const path_env = std.process.getEnvVarOwned(alloc, "PATH") catch return null;
+    const path_env = alloc.dupe(u8, util.getEnv("PATH") orelse return null) catch return null;
     defer alloc.free(path_env);
     const sep: u8 = if (builtin.os.tag == .windows) ';' else ':';
     var it = std.mem.splitScalar(u8, path_env, sep);
@@ -834,7 +864,7 @@ fn executeCompiledArtifact(
 ) void {
     const resolved_backend = compiler.target.resolveBackend(compiler.backend_kind);
     if (resolved_backend == .vm) {
-        var vm_argv = std.ArrayListUnmanaged([]const u8){};
+        var vm_argv = std.ArrayListUnmanaged([]const u8).empty;
         defer vm_argv.deinit(alloc);
         vm_argv.append(alloc, compiler.filename) catch sysExit(1);
         for (prog_args) |pa| vm_argv.append(alloc, pa) catch sysExit(1);
@@ -849,7 +879,7 @@ fn executeCompiledArtifact(
             // that stopped the guest (Issue #4 — a bare exit code 124 with no
             // message is indistinguishable from an external timeout).
             switch (res.trap_kind) {
-                .step_limit => printErr("VM stopped: instruction budget exhausted after " ),
+                .step_limit => printErr("VM stopped: instruction budget exhausted after "),
                 .wall_time => printErr("VM stopped: wall-clock budget exhausted after "),
                 .trap => printErr("VM trapped: "),
                 .memory_fault => printErr("VM memory fault: "),
@@ -887,7 +917,7 @@ fn executeCompiledArtifact(
         sysExit(1);
     };
     defer {
-        std.fs.cwd().deleteFile(tmp_out) catch {};
+        std.Io.Dir.cwd().deleteFile(util.io(), tmp_out) catch {};
         alloc.free(tmp_out);
     }
 
@@ -897,7 +927,7 @@ fn executeCompiledArtifact(
     }
 
     if (compiler.target.os == .wasi or resolved_backend == .native_wasm) {
-        var child_argv = std.ArrayListUnmanaged([]const u8){};
+        var child_argv = std.ArrayListUnmanaged([]const u8).empty;
         defer child_argv.deinit(alloc);
 
         if (findExeInPath(alloc, if (builtin.os.tag == .windows) "wasmtime.exe" else "wasmtime")) |wt| {
@@ -905,15 +935,20 @@ fn executeCompiledArtifact(
             child_argv.append(alloc, wt) catch sysExit(1);
             child_argv.append(alloc, tmp_out) catch sysExit(1);
             for (prog_args) |pa| child_argv.append(alloc, pa) catch sysExit(1);
-            var child = std.process.Child.init(child_argv.items, alloc);
-            const term = child.spawnAndWait() catch {
+            // spawn (not run): the guest's stdout/stderr must stream to ours,
+            // exactly like the native path below.
+            var wt_child = std.process.spawn(util.io(), .{ .argv = child_argv.items, .environ_map = util.environRef() }) catch {
                 printErr("Error: failed to execute wasmtime\n");
                 sysExit(1);
             };
-            std.fs.cwd().deleteFile(tmp_out) catch {};
+            const term = wt_child.wait(util.io()) catch {
+                printErr("Error: failed to wait for wasmtime\n");
+                sysExit(1);
+            };
+            std.Io.Dir.cwd().deleteFile(util.io(), tmp_out) catch {};
             switch (term) {
-                .Exited => |code| if (code != 0) sysExit(@intCast(code)),
-                .Signal => |sig| sysExit(@intCast(128 +% sig)),
+                .exited => |code| if (code != 0) sysExit(@intCast(code)),
+                .signal => |sig| sysExit(@intCast(128 +% @backingInt(sig))),
                 else => sysExit(1),
             }
             return;
@@ -927,15 +962,18 @@ fn executeCompiledArtifact(
             child_argv.append(alloc, script) catch sysExit(1);
             child_argv.append(alloc, tmp_out) catch sysExit(1);
             for (prog_args) |pa| child_argv.append(alloc, pa) catch sysExit(1);
-            var child = std.process.Child.init(child_argv.items, alloc);
-            const term = child.spawnAndWait() catch {
+            var node_child = std.process.spawn(util.io(), .{ .argv = child_argv.items, .environ_map = util.environRef() }) catch {
                 printErr("Error: failed to execute node WASI runner\n");
                 sysExit(1);
             };
-            std.fs.cwd().deleteFile(tmp_out) catch {};
+            const term = node_child.wait(util.io()) catch {
+                printErr("Error: failed to wait for node WASI runner\n");
+                sysExit(1);
+            };
+            std.Io.Dir.cwd().deleteFile(util.io(), tmp_out) catch {};
             switch (term) {
-                .Exited => |code| if (code != 0) sysExit(@intCast(code)),
-                .Signal => |sig| sysExit(@intCast(128 +% sig)),
+                .exited => |code| if (code != 0) sysExit(@intCast(code)),
+                .signal => |sig| sysExit(@intCast(128 +% @backingInt(sig))),
                 else => sysExit(1),
             }
             return;
@@ -949,20 +987,23 @@ fn executeCompiledArtifact(
         sysExit(1);
     }
 
-    var child_argv = std.ArrayListUnmanaged([]const u8){};
+    var child_argv = std.ArrayListUnmanaged([]const u8).empty;
     defer child_argv.deinit(alloc);
     child_argv.append(alloc, tmp_out) catch sysExit(1);
     for (prog_args) |pa| child_argv.append(alloc, pa) catch sysExit(1);
 
-    var child = std.process.Child.init(child_argv.items, alloc);
-    const term = child.spawnAndWait() catch {
+    var child = std.process.spawn(util.io(), .{ .argv = child_argv.items, .environ_map = util.environRef() }) catch {
         printErr("Error: failed to execute compiled program\n");
         sysExit(1);
     };
-    std.fs.cwd().deleteFile(tmp_out) catch {};
+    const term = child.wait(util.io()) catch {
+        printErr("Error: failed to wait for compiled program\n");
+        sysExit(1);
+    };
+    std.Io.Dir.cwd().deleteFile(util.io(), tmp_out) catch {};
     switch (term) {
-        .Exited => |code| if (code != 0) sysExit(@intCast(code)),
-        .Signal => |sig| sysExit(@intCast(128 +% sig)),
+        .exited => |code| if (code != 0) sysExit(@intCast(code)),
+        .signal => |sig| sysExit(@intCast(128 +% @backingInt(sig))),
         else => sysExit(1),
     }
 }
@@ -1014,6 +1055,11 @@ fn cmdRun(args: []const []const u8) void {
         }
     }
 
+    if ((target.arch == .nvptx or backend_kind == .nvptx) and backend_kind != .vm) {
+        printErr("Error: the nvptx backend emits PTX for an sm_90a GPU and cannot execute here; use 'lir build --target=nvptx-sm90a -o out.ptx', or run with --backend=vm for the CPU reference semantics.\n");
+        sysExit(1);
+    }
+
     const selection = selectInput(input_file, false);
     defer selection.deinit(std.heap.page_allocator);
     const in_path = selection.input;
@@ -1053,7 +1099,7 @@ fn parseBudgetOrDie(spec: []const u8, flag: []const u8) u64 {
 }
 
 fn cmdInit(name: []const u8, for_agents: bool) void {
-    project.create(std.fs.cwd(), name) catch |err| {
+    project.create(std.Io.Dir.cwd(), name) catch |err| {
         printErr("Error: cannot initialize project '");
         printErr(name);
         printErr("': ");
@@ -1062,7 +1108,7 @@ fn cmdInit(name: []const u8, for_agents: bool) void {
         sysExit(1);
     };
     if (for_agents) {
-        project.addAgentScaffold(std.fs.cwd(), name) catch |err| {
+        project.addAgentScaffold(std.Io.Dir.cwd(), name) catch |err| {
             printErr("Error: cannot write AI scaffolding: ");
             printErr(@errorName(err));
             printErr("\n");
@@ -1130,7 +1176,7 @@ fn cmdTest(args: []const []const u8) void {
 
 fn cmdInstall() void {
     const alloc = std.heap.page_allocator;
-    const exe_path = std.fs.selfExePathAlloc(alloc) catch {
+    const exe_path = std.process.executablePathAlloc(util.io(), alloc) catch {
         printErr("Error: cannot locate current executable\n");
         sysExit(1);
     };
@@ -1155,7 +1201,7 @@ fn cmdInstall() void {
     if (home_opt) |home| {
         const bin_dir = std.fmt.allocPrint(alloc, "{s}/.lir/bin", .{home}) catch sysExit(1);
         defer alloc.free(bin_dir);
-        std.fs.cwd().makePath(bin_dir) catch {};
+        std.Io.Dir.cwd().createDirPath(util.io(), bin_dir) catch {};
         const exe_name = if (builtin.os.tag == .windows) "lir.exe" else "lir";
         const exe_target = std.fmt.allocPrint(alloc, "{s}/{s}", .{ bin_dir, exe_name }) catch sysExit(1);
         defer alloc.free(exe_target);

@@ -1,0 +1,184 @@
+// Model assembly (PDF Ch. 2 file tree: src/nn.zig, KinetaeModel): one token
+// step wiring the reference modules together --
+//   KFT-BPE id -> embedding -> FWHT mixing -> Sigmoid/L1 MoE ->
+//   nGPT SLERP residual -> LM head logits -> cross-entropy.
+// This is a reference-scale integration, not the 1.5B model: it proves the
+// pieces compose with consistent shapes and stay on the nGPT sphere.
+
+struct TinyModel {
+    vocab: i64
+    D: i64
+    n_experts: i64
+    k_top: i64
+    emb: *f64 // vocab x D
+    w_router: *f64 // n_experts x D
+    expert_out: *f64 // n_experts x D
+    w_head: *f64 // vocab x D
+}
+
+fn nn_make(vocab: i64, D: i64, n_experts: i64, k_top: i64, seed: i64) -> TinyModel {
+    let emb = @malloc(8 * vocab * D) as *f64
+    let w_router = @malloc(8 * n_experts * D) as *f64
+    let expert_out = @malloc(8 * n_experts * D) as *f64
+    let w_head = @malloc(8 * vocab * D) as *f64
+    var rng: i64 = seed
+    var i: i64 = 0
+    while i < vocab * D {
+        emb[i] = kineta_rng_unit(&rng) * 0.5 - 0.25
+        w_head[i] = kineta_rng_unit(&rng) * 0.5 - 0.25
+        i = i + 1
+    }
+    i = 0
+    while i < n_experts * D {
+        w_router[i] = kineta_rng_unit(&rng) * 0.5 - 0.25
+        expert_out[i] = kineta_rng_unit(&rng) * 0.5 - 0.25
+        i = i + 1
+    }
+    return TinyModel {
+        vocab: vocab,
+        D: D,
+        n_experts: n_experts,
+        k_top: k_top,
+        emb: emb,
+        w_router: w_router,
+        expert_out: expert_out,
+        w_head: w_head
+    }
+}
+
+fn nn_free(m: *TinyModel) {
+    @free(m.emb as *u8)
+    @free(m.w_router as *u8)
+    @free(m.expert_out as *u8)
+    @free(m.w_head as *u8)
+}
+
+// Runs the block stack for one token and returns the final hidden state
+// (on the radius-sqrt(D) sphere) plus the selected expert ids in idx_out.
+fn nn_forward_hidden(m: *TinyModel, tok: i64, idx_out: *i64, h_out: *f64) -> i64 {
+    if tok < 0 or tok >= m.vocab { return -1 }
+    let f = @malloc(8 * m.D) as *f64
+    let alpha = @malloc(8 * m.D) as *f64
+    let wts = @malloc(8 * m.k_top) as *f64
+    let router_logits = @malloc(8 * m.n_experts) as *f64
+    let bias = @malloc(8 * m.n_experts) as *f64
+    @memset(bias, 0, 8 * m.n_experts)
+    var i: i64 = 0
+    while i < m.D {
+        h_out[i] = m.emb[tok * m.D + i]
+        alpha[i] = 0.5
+        i = i + 1
+    }
+    // Mixer step: orthogonal FWHT (D is a power of two).
+    if fwht_normalized(h_out, m.D) != 0 { return -2 }
+    // Router on the mixed state.
+    mv(m.w_router, m.n_experts, m.D, h_out, router_logits)
+    if moe_route(router_logits, bias, m.n_experts, m.k_top, idx_out, wts) != 0 { return -3 }
+    // Expert combination.
+    i = 0
+    while i < m.D {
+        f[i] = 0.0
+        i = i + 1
+    }
+    var s: i64 = 0
+    while s < m.k_top {
+        let e = idx_out[s]
+        i = 0
+        while i < m.D {
+            f[i] = f[i] + wts[s] * m.expert_out[e * m.D + i]
+            i = i + 1
+        }
+        s = s + 1
+    }
+    // nGPT geodesic residual keeps h on the sqrt(D) sphere.
+    let rc = ngpt_slerp_step(h_out, f, alpha, m.D, h_out)
+    @free(f as *u8) @free(alpha as *u8) @free(wts as *u8)
+    @free(router_logits as *u8) @free(bias as *u8)
+    return rc
+}
+
+fn nn_forward_token(m: *TinyModel, tok: i64, logits_out: *f64) -> i64 {
+    let h = @malloc(8 * m.D) as *f64
+    let idx = @malloc(8 * m.k_top) as *i64
+    let rc = nn_forward_hidden(m, tok, idx, h)
+    if rc == 0 {
+        mv(m.w_head, m.vocab, m.D, h, logits_out)
+    }
+    @free(h as *u8) @free(idx as *u8)
+    return rc
+}
+
+#[test]
+fn nn_token_step_composes_on_the_sphere_and_routes_like_the_router() {
+    const V: i64 = 300 // large enough for every KFT byte id (9 + 255)
+    const D: i64 = 16
+    const E: i64 = 4
+    const K: i64 = 2
+    var m = nn_make(V, D, E, K, 2027)
+    let h = @malloc(8 * D) as *f64
+    let idx = @malloc(8 * K) as *i64
+    let logits = @malloc(8 * V) as *f64
+    let logits2 = @malloc(8 * V) as *f64
+
+    let tok: i64 = 9 + 107 // KFT byte id of 'k'
+    @assert_eq(nn_forward_hidden(&m, tok, idx, h), 0)
+    // The SLERP residual leaves the state on the radius-sqrt(D) sphere.
+    @assert(kineta_abs(norm2(h, D) - @sqrt(D as f64)) < 1e-9)
+    // The routed experts are exactly the top-k of the (zero-bias) router
+    // evaluated on the pre-residual mixed state, which is what the forward
+    // used: rebuild that state independently.
+    let rl = @malloc(8 * E) as *f64
+    let pre = @malloc(8 * D) as *f64
+    var pi: i64 = 0
+    while pi < D {
+        pre[pi] = m.emb[tok * D + pi]
+        pi = pi + 1
+    }
+    @assert_eq(fwht_normalized(pre, D), 0)
+    mv(m.w_router, E, D, pre, rl)
+    var used_ok: bool = true
+    var s: i64 = 0
+    while s < K {
+        var e: i64 = 0
+        var rank: i64 = 0
+        while e < E {
+            if kineta_sigmoid(rl[e]) > kineta_sigmoid(rl[idx[s]]) { rank = rank + 1 }
+            e = e + 1
+        }
+        if rank >= K { used_ok = false }
+        s = s + 1
+    }
+    @assert(used_ok)
+    // Head logits are the plain projection of the final hidden state, and the
+    // step is deterministic.
+    @assert_eq(nn_forward_token(&m, tok, logits), 0)
+    @assert_eq(nn_forward_token(&m, tok, logits2), 0)
+    mv(m.w_head, V, D, h, logits2)
+    var i: i64 = 0
+    while i < V {
+        @assert(kineta_abs(logits[i] - logits2[i]) < 1e-12)
+        i = i + 1
+    }
+    // A KFT-encoded text runs through the model and yields a finite CE.
+    let text = "kineta"
+    let corpus = @malloc(text.len) as *u8
+    let ids = @malloc(8 * text.len) as *i64
+    i = 0
+    while i < text.len {
+        @write_u8(@ptr_add(corpus, i), (text[i] as u8))
+        i = i + 1
+    }
+    kft_encode_bytes(corpus, text.len, ids)
+    var loss_sum: f64 = 0.0
+    i = 0
+    while i < text.len {
+        @assert(ids[i] >= 9 and ids[i] < V)
+        @assert_eq(nn_forward_token(&m, ids[i], logits), 0)
+        loss_sum = loss_sum + ce_full_loss(logits, V, (ids[i] + 1) % V)
+        i = i + 1
+    }
+    @assert(loss_sum > 0.0 and loss_sum < 1e10)
+    nn_free(&m)
+    @free(h as *u8) @free(idx as *u8) @free(logits as *u8) @free(logits2 as *u8)
+    @free(rl as *u8) @free(pre as *u8) @free(corpus as *u8) @free(ids as *u8)
+}

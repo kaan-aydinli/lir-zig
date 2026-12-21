@@ -2,7 +2,7 @@
 const core = @import("win_attn_core.zig");
 const math = @import("win_attn_math.zig");
 
-pub export fn lir_win_attn_bwd(ptrs: [*]const i64, t_in: i64, dims: u64) callconv(.C) i64 {
+pub export fn lir_win_attn_bwd(ptrs: [*]const i64, t_in: i64, dims: u64) callconv(.c) i64 {
     return core.entryBwd(entryBwd, ptrs, t_in, dims);
 }
 

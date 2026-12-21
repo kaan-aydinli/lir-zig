@@ -1,5 +1,6 @@
 //! Manifest-driven entry selection. Does not execute scripts or resolve packages.
 const std = @import("std");
+const util = @import("util.zig");
 const project = @import("project.zig");
 
 const Manifest = struct {
@@ -38,9 +39,9 @@ fn validRelative(path: []const u8) bool {
 
 pub fn select(alloc: std.mem.Allocator, input: ?[]const u8, test_mode: bool) !Selection {
     if (input) |path| {
-        if (std.fs.cwd().openDir(path, .{})) |dir| {
+        if (std.Io.Dir.cwd().openDir(util.io(), path, .{})) |dir| {
             var opened = dir;
-            opened.close();
+            opened.close(util.io());
             return load(alloc, path, test_mode);
         } else |err| {
             switch (err) {
@@ -55,7 +56,7 @@ pub fn select(alloc: std.mem.Allocator, input: ?[]const u8, test_mode: bool) !Se
 fn load(alloc: std.mem.Allocator, root: []const u8, test_mode: bool) !Selection {
     const manifest_path = try std.fs.path.join(alloc, &.{ root, "project.manifest" });
     defer alloc.free(manifest_path);
-    const bytes = try std.fs.cwd().readFileAlloc(alloc, manifest_path, 64 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(util.io(), manifest_path, alloc, .limited(64 * 1024));
     defer alloc.free(bytes);
     // Existing example manifests include descriptive legacy metadata. These
     // fields are not build settings, dependency resolution, or permissions.
@@ -72,7 +73,7 @@ fn load(alloc: std.mem.Allocator, root: []const u8, test_mode: bool) !Selection 
         } else {
             const candidate = try std.fs.path.join(alloc, &.{ root, m.source_dir, "tests.lir" });
             defer alloc.free(candidate);
-            if (std.fs.cwd().access(candidate, .{})) |_| {
+            if (std.Io.Dir.cwd().access(util.io(), candidate, .{})) |_| {
                 entry = "tests.lir";
             } else |err| {
                 if (err == error.FileNotFound) return error.MissingTestEntry;

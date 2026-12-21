@@ -1,0 +1,693 @@
+// Unified pretraining CLI (reference scale):
+//
+//   lir run kineta/src/pretrain_main.lir                 # train demo
+//   lir run kineta/src/pretrain_main.lir -- train 40    # 40 optimizer steps
+//   lir run kineta/src/pretrain_main.lir -- train-file <corpus> [steps] [prefix] [lr_max] [seed]
+//   lir run kineta/src/pretrain_main.lir -- continue-file <corpus> <prefix> [extra_steps]
+//   lir run kineta/src/pretrain_main.lir -- file-info <path>
+//   lir run kineta/src/pretrain_main.lir -- convert <in_path> <out.kts>
+//   lir run kineta/src/pretrain_main.lir -- compare     # fair %9 vs %22
+//   lir run kineta/src/pretrain_main.lir -- compare 20 4 0.01 7
+//
+// `train` runs WSD + 8-bit SR AdamW + Vitter streaming + MoE load balance +
+// seq-len curriculum, saves a .kfw v2 + .kfwo checkpoint into memory,
+// discards the model/stream, restores into fresh objects and finishes the
+// run. `train-file`/`continue-file` do the same against real corpus and
+// checkpoint files through pretrain_io.lir and report measured speed. `compare` runs the executed active-parameter comparison with both
+// top-k settings on the same data, seed and optimizer.
+//
+// Kept as a separate entry point (like e2e_main.lir) because the main
+// `kineta` CLI already compiles all.lir near the compiler's function limit.
+import "lib.lir"
+import "matrix.lir"
+import "tokenizer.lir"
+import "wsd.lir"
+import "fwht.lir"
+import "ce_head.lir"
+import "kv_cache.lir"
+import "arh.lir"
+import "mla.lir"
+import "monarch.lir"
+import "moe.lir"
+import "vnni.lir"
+import "alr.lir"
+import "layerskip.lir"
+import "optim.lir"
+import "pretrain.lir"
+import "blake3.lir"
+import "checkpoint.lir"
+import "data.lir"
+import "pretrain_data.lir"
+import "e2e.lir"
+import "pretrain_driver.lir"
+import "pretrain_compare.lir"
+import "pretrain_io.lir"
+
+fn pm_fill_corpus(data: *i64, n: i64) {
+    let text = "kineta kineta kineta kineta kineta kineta kineta kineta "
+    let corpus = @malloc(text.len) as *u8
+    let ids = @malloc(8 * text.len) as *i64
+    var i: i64 = 0
+    while i < text.len {
+        @write_u8(@ptr_add(corpus, i), (text[i] as u8))
+        i = i + 1
+    }
+    kft_encode_bytes(corpus, text.len, ids)
+    i = 0
+    while i < n {
+        data[i] = ids[i % text.len]
+        i = i + 1
+    }
+    @free(corpus as *u8)
+    @free(ids as *u8)
+}
+
+fn pm_fill_alt_corpus(data: *i64, n: i64) {
+    let text = "kineta model pretraining wsd adamw vitter reservoir "
+    let corpus = @malloc(text.len) as *u8
+    let ids = @malloc(8 * text.len) as *i64
+    var i: i64 = 0
+    while i < text.len {
+        @write_u8(@ptr_add(corpus, i), (text[i] as u8))
+        i = i + 1
+    }
+    kft_encode_bytes(corpus, text.len, ids)
+    i = 0
+    while i < n {
+        data[i] = ids[i % text.len]
+        i = i + 1
+    }
+    @free(corpus as *u8)
+    @free(ids as *u8)
+}
+
+// Load the held-out tail of the corpus (up to 128 tokens) so validation
+// loss is real forward-only cross-entropy on content the default run has
+// not streamed yet. Returns the tail length, or -1 on a too-short corpus.
+fn pm_copy_val_tail(data: *i64, ntoks: i64, val: *i64) -> i64 {
+    var nval = 128
+    if ntoks < 512 { nval = ntoks / 4 }
+    if nval < 2 { return -1 }
+    var i: i64 = 0
+    while i < nval {
+        val[i] = data[ntoks - nval + i]
+        i = i + 1
+    }
+    return nval
+}
+
+fn pm_format_error(code: i64) -> string {
+    if code == -1 { return "stat/open failure" }
+    if code == -2 { return "empty or too large" }
+    if code == -3 { return "read failure" }
+    if code == -4 { return "KTS verification failure" }
+    if code == -5 { return "KTS decode/count failure" }
+    if code == -6 { return "allocation failure" }
+    return "unknown error"
+}
+
+// Real file-based training on a raw byte/UTF-8 corpus or a KTS v1 token file.
+// Trains the unified WSD + 8-bit SR AdamW + Vitter-R + MoE + curriculum
+// driver, reports timing measured in-language with @time_ns(), and writes
+// <prefix>.kfw + <prefix>.kfwo to disk for continuous pretraining.
+fn pm_run_train_file(args_off: i64) -> i64 {
+    if @argc() <= args_off {
+        print("train-file requires a corpus path") println("")
+        return 1
+    }
+    let path = @argv(args_off)
+    var steps = if @argc() > args_off + 1 { @string_to_int(@argv(args_off + 1)) } else { 500 }
+    let prefix = if @argc() > args_off + 2 { @argv(args_off + 2) } else { "/tmp/opencode/kineta_ckpt" }
+    var lr_max = if @argc() > args_off + 3 { @string_to_float(@argv(args_off + 3)) } else { 0.000003 }
+    let seed = if @argc() > args_off + 4 { @string_to_int(@argv(args_off + 4)) } else { 2026 }
+    // Optional micro-batch: each step consumes `batch` sequences, so it amortizes
+    // the fixed per-step optimizer cost. It changes the effective batch, hence
+    // the loss trajectory, so it stays opt-in (default 1).
+    var batch = if @argc() > args_off + 5 { @string_to_int(@argv(args_off + 5)) } else { 1 }
+    if batch < 1 { batch = 1 }
+    if batch > 64 { batch = 64 }
+    if steps < 1 { steps = 1 }
+    if lr_max <= 0.0 { lr_max = 0.000003 }
+    let t_prog0 = @time_ns() as i64
+
+    let info = @malloc(8 * 3) as *i64
+    let data = pretrain_load_corpus_tokens(path, info)
+    if data == (0 as *i64) {
+        print("load_error=") print(@int_to_string(info[0]))
+        print(" (") print(pm_format_error(info[0])) print(") path=") print(path) println("")
+        @free(info as *u8)
+        return 2
+    }
+    let ntoks = info[0]
+    let fbytes = info[1]
+    let fkind = info[2]
+    let val = @malloc(8 * 128) as *i64
+    let nval = pm_copy_val_tail(data, ntoks, val)
+    if nval < 2 {
+        print("corpus too short: tokens=") print(@int_to_string(ntoks)) println("")
+        @free(val as *u8) @free(data as *u8) @free(info as *u8)
+        return 3
+    }
+    var warm = steps / 10
+    if warm < 1 { warm = 1 }
+    if warm > 50 { warm = 50 }
+    var decay_start = (steps * 3) / 4
+    if decay_start <= warm { decay_start = warm + 1 }
+    if decay_start >= steps { decay_start = steps - 1 }
+    var cfg = PretrainConfig {
+        total_steps: steps,
+        warmup: warm,
+        decay_start: decay_start,
+        lr_max: lr_max,
+        lr_min: lr_max * 0.1,
+        wd: 0.0,
+        batch: batch,
+        seq_short: 8,
+        seq_long: 24,
+        reservoir: 32,
+        seed: seed,
+        ckpt_every: 0
+    }
+    var m = pretrain_make_model(&cfg)
+    let val_before = pretrain_eval_loss(&m, val, nval, cfg.seq_short)
+    if val_before < 0.0 {
+        print("validation rejected corpus tokens (must be < ") print(@int_to_string(E2E_V)) print(")") println("")
+        e2e_free(&m)
+        @free(val as *u8) @free(data as *u8) @free(info as *u8)
+        return 4
+    }
+    var stream = stream_open(data, ntoks, cfg.reservoir, cfg.seed)
+    pretrain_warm_stream(&stream, cfg.reservoir)
+    var st = pretrain_state_init(&m, &stream, &cfg, cfg.seed)
+    let load_ns = @time_ns() as i64 - t_prog0
+
+    print("pretrain_file: WSD + 8bit-SR-AdamW + Vitter-R + MoE + curriculum") println("")
+    print("content: ") print(if fkind == 0 { "raw-bytes->KFT-byte-fallback" } else { "KTS-v1-u16le" })
+    print(" file_bytes=") print(@int_to_string(fbytes)) print(" tokens=") print(@int_to_string(ntoks)) println("")
+    print("config: steps=") print(@int_to_string(steps)) print(" lr_max=") print(@float_to_string(lr_max))
+    print(" warmup=") print(@int_to_string(cfg.warmup)) print(" decay_start=") print(@int_to_string(cfg.decay_start))
+    print(" seed=") print(@int_to_string(cfg.seed)) print(" batch=") print(@int_to_string(cfg.batch)) print(" reservoir=32 seq=8..24") println("")
+    print("val_holdout_tail_tokens=") print(@int_to_string(nval)) print(" val_loss_before=") print(@float_to_string(val_before)) println("")
+
+    var min_loss: f64 = 1e300
+    var first_loss: f64 = 0.0
+    let print_every_raw = steps / 10
+    let print_every = if print_every_raw < 1 { 1 } else { print_every_raw }
+    let tokens0 = st.tokens
+    let t_train0 = @time_ns() as i64
+    var k: i64 = 0
+    while k < steps {
+        let loss = pretrain_step(&st)
+        if loss < 0.0 {
+            print("step error at step ") print(@int_to_string(st.step)) println("")
+            pretrain_state_free(&st)
+            stream_close(&stream)
+            e2e_free(&m)
+            @free(val as *u8) @free(data as *u8) @free(info as *u8)
+            return 5
+        }
+        if k == 0 { first_loss = loss }
+        if loss < min_loss { min_loss = loss }
+        if k == 0 or (k + 1) % print_every == 0 or k + 1 == steps {
+            print("  step=") print(@int_to_string(st.step)) print(" lr=") print(@float_to_string(st.last_lr))
+            print(" seq=") print(@int_to_string(st.last_seq)) print(" loss=") print(@float_to_string(loss)) println("")
+        }
+        k = k + 1
+    }
+    let t_train1 = @time_ns() as i64
+    let train_ns = t_train1 - t_train0
+    let ran = st.step
+    let tokens_processed = (st.tokens - tokens0) + ran
+    let sec = (train_ns as f64) / 1000000000.0
+    let steps_per_s = (ran as f64) / sec
+    let tokens_per_s = (tokens_processed as f64) / sec
+    let corpus_bytes_per_s = tokens_per_s * ((fbytes as f64) / (ntoks as f64))
+
+    let val_after = pretrain_eval_loss(&m, val, nval, cfg.seq_short)
+    let kfw_path = pio_kfw_path(prefix)
+    let kfwo_path = pio_kfwo_path(prefix)
+    let t_ckpt0 = @time_ns() as i64
+    let save_rc = pretrain_save_ckpt_files(&st, kfw_path, kfwo_path)
+    let t_ckpt1 = @time_ns() as i64
+    if save_rc != 0 {
+        print("checkpoint_save_error=") print(@int_to_string(save_rc)) println("")
+        pretrain_state_free(&st)
+        stream_close(&stream)
+        e2e_free(&m)
+        @free(val as *u8) @free(data as *u8) @free(info as *u8)
+        return 6
+    }
+    let hx = @malloc(64) as *u8
+    let drc = pretrain_kfw_file_digest_hex(kfw_path, hx)
+    print("done: steps=") print(@int_to_string(st.step)) print(" transitions=") print(@int_to_string(st.tokens))
+    print(" stream_tokens=") print(@int_to_string(tokens_processed)) println("")
+    print("loss: first=") print(@float_to_string(first_loss)) print(" final=") print(@float_to_string(st.loss))
+    print(" best=") print(@float_to_string(min_loss)) print(" val_after=") print(@float_to_string(val_after)) println("")
+    print("checkpoint: kfw=") print(@int_to_string(pretrain_kfw_bytes())) print("B kfwo=") print(@int_to_string(pretrain_kfwo_bytes(&cfg)))
+    print("B prefix=") print(prefix) println("")
+    if drc == 0 { print("checkpoint_digest=") print(@string_new(hx, 64)) println("") }
+    print("timing_ns: load=") print(@int_to_string(load_ns)) print(" train=") print(@int_to_string(train_ns))
+    print(" checkpoint=") print(@int_to_string(t_ckpt1 - t_ckpt0))
+    print(" program=") print(@int_to_string(t_ckpt1 - t_prog0)) println("")
+    print("speed: steps_per_s=") print(@float_to_string(steps_per_s))
+    print(" tokens_per_s=") print(@float_to_string(tokens_per_s))
+    print(" corpus_bytes_per_s=") print(@float_to_string(corpus_bytes_per_s))
+    print(" ns_per_step=") print(@float_to_string((train_ns as f64) / (ran as f64))) println("")
+
+    @free(hx as *u8)
+    pretrain_state_free(&st)
+    stream_close(&stream)
+    e2e_free(&m)
+    @free(val as *u8) @free(data as *u8) @free(info as *u8)
+    return 0
+}
+
+// Continuous pretraining across process boundaries: load the checkpoint from
+// <prefix>, restore into a freshly constructed model/stream over the same
+// corpus, then train `extra` more steps. If the saved schedule has less than
+// `extra` steps remaining the WSD horizon is extended (preserving the
+// cooldown length and warmup) before the new LR is computed; within the
+// original horizon the schedule is untouched and continuation is bit-exact.
+fn pm_run_continue_file(args_off: i64) -> i64 {
+    if @argc() <= args_off + 1 {
+        print("continue-file requires a corpus path and checkpoint prefix") println("")
+        return 1
+    }
+    let path = @argv(args_off)
+    let prefix = @argv(args_off + 1)
+    var extra = if @argc() > args_off + 2 { @string_to_int(@argv(args_off + 2)) } else { 500 }
+    if extra < 1 { extra = 1 }
+    let t_prog0 = @time_ns() as i64
+
+    let info = @malloc(8 * 3) as *i64
+    let data = pretrain_load_corpus_tokens(path, info)
+    if data == (0 as *i64) {
+        print("load_error=") print(@int_to_string(info[0]))
+        print(" (") print(pm_format_error(info[0])) print(") path=") print(path) println("")
+        @free(info as *u8)
+        return 2
+    }
+    let ntoks = info[0]
+    let fbytes = info[1]
+    let fkind = info[2]
+    let kfw_path = pio_kfw_path(prefix)
+    let kfwo_path = pio_kfwo_path(prefix)
+
+    var cfg = PretrainConfig {
+        total_steps: 1, warmup: 1, decay_start: 1,
+        lr_max: 0.001, lr_min: 0.0001, wd: 0.0,
+        batch: 1, seq_short: 8, seq_long: 24,
+        reservoir: 32, seed: 2026, ckpt_every: 0
+    }
+    let peek_rc = pretrain_peek_ckpt_cfg(kfw_path, &cfg)
+    if peek_rc != 0 {
+        print("checkpoint_peek_error=") print(@int_to_string(peek_rc)) print(" path=") print(kfw_path) println("")
+        @free(data as *u8) @free(info as *u8)
+        return 3
+    }
+    let saved_total = cfg.total_steps
+    let saved_decay_start = cfg.decay_start
+    var val = @malloc(8 * 128) as *i64
+    let nval = pm_copy_val_tail(data, ntoks, val)
+    if nval < 2 {
+        print("corpus too short: tokens=") print(@int_to_string(ntoks)) println("")
+        @free(val as *u8) @free(data as *u8) @free(info as *u8)
+        return 4
+    }
+    var m = pretrain_make_model(&cfg)
+    var stream = stream_open(data, ntoks, cfg.reservoir, cfg.seed)
+    var st = pretrain_state_init(&m, &stream, &cfg, cfg.seed)
+    let restore_rc = pretrain_restore_ckpt_files(&st, kfw_path, kfwo_path)
+    if restore_rc != 0 {
+        print("restore_rc=") print(@int_to_string(restore_rc)) println("")
+        pretrain_state_free(&st)
+        stream_close(&stream)
+        e2e_free(&m)
+        @free(val as *u8) @free(data as *u8) @free(info as *u8)
+        return 5
+    }
+    let resumed_step = st.step
+    let target_step = resumed_step + extra
+    var extended: i64 = 0
+    if target_step > cfg.total_steps {
+        let tail = saved_total - saved_decay_start
+        let keep_tail = if tail < 1 { 1 } else { tail }
+        cfg.total_steps = target_step
+        cfg.decay_start = target_step - keep_tail
+        if cfg.decay_start <= cfg.warmup { cfg.decay_start = cfg.warmup + 1 }
+        if cfg.decay_start >= cfg.total_steps { cfg.decay_start = cfg.total_steps - 1 }
+        extended = 1
+    }
+    let val_before = pretrain_eval_loss(&m, val, nval, cfg.seq_short)
+    let load_ns = @time_ns() as i64 - t_prog0
+    print("continue_file: continuous pretraining from disk checkpoint") println("")
+    print("content: ") print(if fkind == 0 { "raw-bytes->KFT-byte-fallback" } else { "KTS-v1-u16le" })
+    print(" file_bytes=") print(@int_to_string(fbytes)) print(" tokens=") print(@int_to_string(ntoks)) println("")
+    print("restore_rc=0 resumed_step=") print(@int_to_string(resumed_step))
+    print(" saved_total_steps=") print(@int_to_string(saved_total)) print(" target_step=") print(@int_to_string(target_step))
+    print(" schedule_extended=") print(@int_to_string(extended)) println("")
+    print("config: new_total_steps=") print(@int_to_string(cfg.total_steps)) print(" lr_max=") print(@float_to_string(cfg.lr_max))
+    print(" warmup=") print(@int_to_string(cfg.warmup)) print(" decay_start=") print(@int_to_string(cfg.decay_start))
+    print(" seed=") print(@int_to_string(cfg.seed)) print(" batch=") print(@int_to_string(cfg.batch)) print(" reservoir=32 seq=8..24") println("")
+    print("val_holdout_tail_tokens=") print(@int_to_string(nval)) print(" val_loss_before=") print(@float_to_string(val_before)) println("")
+
+    var min_loss: f64 = 1e300
+    var first_loss: f64 = 0.0
+    let print_every_raw = extra / 10
+    let print_every = if print_every_raw < 1 { 1 } else { print_every_raw }
+    let tokens0 = st.tokens
+    let step0 = st.step
+    let t_train0 = @time_ns() as i64
+    while st.step < target_step {
+        let k = st.step - step0
+        let loss = pretrain_step(&st)
+        if loss < 0.0 {
+            print("step error at step ") print(@int_to_string(st.step)) println("")
+            pretrain_state_free(&st)
+            stream_close(&stream)
+            e2e_free(&m)
+            @free(val as *u8) @free(data as *u8) @free(info as *u8)
+            return 6
+        }
+        if k == 0 { first_loss = loss }
+        if loss < min_loss { min_loss = loss }
+        if k == 0 or (k + 1) % print_every == 0 or st.step == target_step {
+            print("  step=") print(@int_to_string(st.step)) print(" lr=") print(@float_to_string(st.last_lr))
+            print(" seq=") print(@int_to_string(st.last_seq)) print(" loss=") print(@float_to_string(loss)) println("")
+        }
+    }
+    let t_train1 = @time_ns() as i64
+    let train_ns = t_train1 - t_train0
+    let ran = st.step - step0
+    let tokens_processed = (st.tokens - tokens0) + ran
+    let sec = (train_ns as f64) / 1000000000.0
+    let steps_per_s = (ran as f64) / sec
+    let tokens_per_s = (tokens_processed as f64) / sec
+    let corpus_bytes_per_s = tokens_per_s * ((fbytes as f64) / (ntoks as f64))
+
+    let val_after = pretrain_eval_loss(&m, val, nval, cfg.seq_short)
+    let t_ckpt0 = @time_ns() as i64
+    let save_rc = pretrain_save_ckpt_files(&st, kfw_path, kfwo_path)
+    let t_ckpt1 = @time_ns() as i64
+    if save_rc != 0 {
+        print("checkpoint_save_error=") print(@int_to_string(save_rc)) println("")
+        pretrain_state_free(&st)
+        stream_close(&stream)
+        e2e_free(&m)
+        @free(val as *u8) @free(data as *u8) @free(info as *u8)
+        return 7
+    }
+    let hx = @malloc(64) as *u8
+    let drc = pretrain_kfw_file_digest_hex(kfw_path, hx)
+    print("done: steps=") print(@int_to_string(st.step)) print(" transitions=") print(@int_to_string(st.tokens))
+    print(" stream_tokens=") print(@int_to_string(tokens_processed)) println("")
+    print("loss: first=") print(@float_to_string(first_loss)) print(" final=") print(@float_to_string(st.loss))
+    print(" best=") print(@float_to_string(min_loss)) print(" val_after=") print(@float_to_string(val_after)) println("")
+    print("checkpoint: kfw=") print(@int_to_string(pretrain_kfw_bytes())) print("B kfwo=") print(@int_to_string(pretrain_kfwo_bytes(&cfg)))
+    print("B prefix=") print(prefix) println("")
+    if drc == 0 { print("checkpoint_digest=") print(@string_new(hx, 64)) println("") }
+    print("timing_ns: load+restore=") print(@int_to_string(load_ns)) print(" train=") print(@int_to_string(train_ns))
+    print(" checkpoint=") print(@int_to_string(t_ckpt1 - t_ckpt0))
+    print(" program=") print(@int_to_string(t_ckpt1 - t_prog0)) println("")
+    print("speed: steps_per_s=") print(@float_to_string(steps_per_s))
+    print(" tokens_per_s=") print(@float_to_string(tokens_per_s))
+    print(" corpus_bytes_per_s=") print(@float_to_string(corpus_bytes_per_s))
+    print(" ns_per_step=") print(@float_to_string((train_ns as f64) / (ran as f64))) println("")
+
+    @free(hx as *u8)
+    pretrain_state_free(&st)
+    stream_close(&stream)
+    e2e_free(&m)
+    @free(val as *u8) @free(data as *u8) @free(info as *u8)
+    return 0
+}
+
+// Inspect any supported corpus file: raw bytes or KTS v1 token stream.
+fn pm_run_file_info(args_off: i64) -> i64 {
+    if @argc() <= args_off {
+        print("file-info requires a corpus path") println("")
+        return 1
+    }
+    let path = @argv(args_off)
+    let info = @malloc(8 * 3) as *i64
+    let data = pretrain_load_corpus_tokens(path, info)
+    if data == (0 as *i64) {
+        print("load_error=") print(@int_to_string(info[0]))
+        print(" (") print(pm_format_error(info[0])) print(") path=") print(path) println("")
+        @free(info as *u8)
+        return 2
+    }
+    let ntoks = info[0]
+    var mn: i64 = 65535
+    var mx: i64 = 0
+    var vocab_ok: i64 = 1
+    var i: i64 = 0
+    while i < ntoks {
+        let t = data[i]
+        if t < mn { mn = t }
+        if t > mx { mx = t }
+        if t < 0 or t >= E2E_V { vocab_ok = 0 }
+        i = i + 1
+    }
+    print("path=") print(path) println("")
+    print("format=") print(if info[2] == 0 { "raw-bytes" } else { "KTS-v1" })
+    print(" file_bytes=") print(@int_to_string(info[1])) print(" tokens=") print(@int_to_string(ntoks)) println("")
+    print("tokens: min=") print(@int_to_string(mn)) print(" max=") print(@int_to_string(mx))
+    print(" all_in_e2e_vocab(0..") print(@int_to_string(E2E_V - 1)) print(")=") print(@int_to_string(vocab_ok)) println("")
+    if info[2] == 0 {
+        print("raw_byte_fallback: token=9+byte (9..264); canonical_kts_bytes=")
+        print(@int_to_string(kts_total_bytes(ntoks))) println("")
+    }
+    @free(data as *u8)
+    @free(info as *u8)
+    return 0
+}
+
+// Convert any supported corpus file to a canonical KTS v1 token stream.
+fn pm_run_convert(args_off: i64) -> i64 {
+    if @argc() <= args_off + 1 {
+        print("convert requires input path and output .kts path") println("")
+        return 1
+    }
+    let in_path = @argv(args_off)
+    let out_path = @argv(args_off + 1)
+    let info = @malloc(8 * 3) as *i64
+    let data = pretrain_load_corpus_tokens(in_path, info)
+    if data == (0 as *i64) {
+        print("load_error=") print(@int_to_string(info[0]))
+        print(" (") print(pm_format_error(info[0])) print(") path=") print(in_path) println("")
+        @free(info as *u8)
+        return 2
+    }
+    let w = pretrain_write_kts_file(data, info[0], out_path)
+    if w < 0 {
+        print("write_error=") print(@int_to_string(w)) println("")
+        @free(data as *u8) @free(info as *u8)
+        return 3
+    }
+    let hx = @malloc(64) as *u8
+    let drc = pretrain_kts_file_digest_hex(out_path, hx)
+    print("in: format=") print(if info[2] == 0 { "raw-bytes" } else { "KTS-v1" })
+    print(" file_bytes=") print(@int_to_string(info[1])) print(" tokens=") print(@int_to_string(info[0])) println("")
+    print("out: kts_bytes=") print(@int_to_string(w)) print(" path=") print(out_path) println("")
+    if drc == 0 { print("kts_digest=") print(@string_new(hx, 64)) println("") }
+    @free(hx as *u8)
+    @free(data as *u8)
+    @free(info as *u8)
+    return 0
+}
+
+fn pm_run_compare(args_off: i64) -> i64 {
+    var steps = if @argc() > args_off { @string_to_int(@argv(args_off)) } else { 20 }
+    var batch = if @argc() > args_off + 1 { @string_to_int(@argv(args_off + 1)) } else { 4 }
+    let lr = if @argc() > args_off + 2 { @string_to_float(@argv(args_off + 2)) } else { 0.01 }
+    let seed = if @argc() > args_off + 3 { @string_to_int(@argv(args_off + 3)) } else { 7 }
+    if steps < 1 { steps = 1 }
+    if batch < 1 { batch = 1 }
+    let r = pcmp_run(steps, batch, lr, seed, steps, 1.5)
+    print("params=") printInt(r.params) println("")
+    print("active_k5_pct=") printFloat(r.active9) println("")
+    print("active_k18_pct=") printFloat(r.active22) println("")
+    print("k5: first=") printFloat(r.first9) print(" final=") printFloat(r.loss9)
+    print(" steps_to_target=") printInt(r.steps9) println("")
+    print("k18: first=") printFloat(r.first22) print(" final=") printFloat(r.loss22)
+    print(" steps_to_target=") printInt(r.steps22) println("")
+    print("steps=") printInt(steps) print(" batch=") printInt(batch)
+    print(" lr=") printFloat(lr) print(" seed=") printInt(seed) println("")
+    return 0
+}
+
+fn pm_run_train(args_off: i64) -> i64 {
+    let total = if @argc() > args_off { @string_to_int(@argv(args_off)) } else { 40 }
+    let steps = if total < 12 { 12 } else { total }
+    const N: i64 = 512
+    let data = @malloc(8 * N) as *i64
+    pm_fill_corpus(data, N)
+    // Round-trip the corpus through the supported KTS v1 token-stream wire
+    // format and train from the decoded slots.
+    let kts_len = kts_total_bytes(N)
+    let kts_buf = @malloc(kts_len) as *u8
+    let enc = kts_encode(data, N, kts_buf, kts_len)
+    if enc != kts_len { return 5 }
+    let decoded = @malloc(8 * N) as *i64
+    if kts_decode(kts_buf, kts_len, decoded, N) != N { return 5 }
+    @free(data as *u8)
+    const NV: i64 = 64
+    let val_data = @malloc(8 * NV) as *i64
+    pm_fill_alt_corpus(val_data, NV)
+    var cfg = PretrainConfig {
+        total_steps: steps,
+        warmup: 6,
+        decay_start: steps - 6,
+        lr_max: 0.0001,
+        lr_min: 0.00001,
+        wd: 0.0,
+        batch: 1,
+        seq_short: 8,
+        seq_long: 24,
+        reservoir: 32,
+        seed: 2026,
+        ckpt_every: 10
+    }
+    var m = e2e_make(77)
+    let eval_before = pretrain_eval_loss(&m, val_data, NV, cfg.seq_short)
+    print("pretrain: WSD + 8bit-SR-AdamW + Vitter-R + MoE + curriculum") println("")
+    print("content: KFT byte-fallback -> KTS v1 u16 LE, bytes=") printInt(kts_len)
+    print(" tokens=") printInt(N) println("")
+    let kts_hx = @malloc(64) as *u8
+    kts_digest_hex(kts_buf, kts_len, kts_hx)
+    print("kts_digest=") print(@string_new(kts_hx, 64)) println("")
+    @free(kts_hx as *u8)
+    print("val_loss_before=") printFloat(eval_before) println("")
+    @free(kts_buf as *u8)
+    var stream = stream_open(decoded, N, cfg.reservoir, cfg.seed)
+    pretrain_warm_stream(&stream, cfg.reservoir)
+    var st = pretrain_state_init(&m, &stream, &cfg, 4242)
+
+    // Train to the checkpoint boundary (step 12).
+    var min_loss: f64 = 1e300
+    var k: i64 = 0
+    while k < 12 {
+        let loss = pretrain_step(&st)
+        if loss < 0.0 {
+            print("step error") println("")
+            return 1
+        }
+        if loss < min_loss { min_loss = loss }
+        print("step=") printInt(st.step) print(" lr=") printFloat(st.last_lr)
+        print(" seq=") printInt(st.last_seq) print(" loss=") printFloat(loss) println("")
+        k = k + 1
+    }
+    let kfw_len = pretrain_kfw_bytes()
+    let kfwo_len = pretrain_kfwo_bytes(&cfg)
+    let kfw = @malloc(kfw_len) as *u8
+    let kfwo = @malloc(kfwo_len) as *u8
+    if pretrain_ckpt_save_kfw(&st, kfw, kfw_len) < 0 { return 2 }
+    if pretrain_ckpt_save_kfwo(&st, kfwo, kfwo_len) < 0 { return 2 }
+    let hx = @malloc(64) as *u8
+    kfw_digest_hex(kfw, hx)
+    print("checkpoint: kfw=") printInt(kfw_len) print("B kfwo=") printInt(kfwo_len)
+    print("B step=") printInt(st.step) print(" digest=")
+    print(@string_new(hx, 64)) println("")
+    @free(hx as *u8)
+
+    // Simulate a crash: discard all live training objects, then restore
+    // into a freshly built model/stream and continue the same run.
+    pretrain_state_free(&st)
+    stream_close(&stream)
+    e2e_free(&m)
+    var m2 = e2e_make(77)
+    var stream2 = stream_open(decoded, N, cfg.reservoir, cfg.seed)
+    pretrain_warm_stream(&stream2, cfg.reservoir)
+    var st2 = pretrain_state_init(&m2, &stream2, &cfg, 999)
+    let rc = pretrain_ckpt_restore(&st2, kfw, kfw_len, kfwo, kfwo_len)
+    print("restore_rc=") printInt(rc) print(" resumed_step=") printInt(st2.step) println("")
+    if rc != 0 { return 3 }
+    while st2.step < cfg.total_steps {
+        let loss = pretrain_step(&st2)
+        if loss < 0.0 { return 4 }
+        if loss < min_loss { min_loss = loss }
+        print("step=") printInt(st2.step) print(" lr=") printFloat(st2.last_lr)
+        print(" seq=") printInt(st2.last_seq) print(" loss=") printFloat(loss) println("")
+    }
+    // Report the workload-dependent curriculum saving for this reference
+    // schedule rather than repeating the monograph's quoted number.
+    let eval_after = pretrain_eval_loss(&m2, val_data, NV, cfg.seq_short)
+    let attn = pretrain_attention_saving(1000, 4096, 131072)
+    print("done: steps=") printInt(st2.step) print(" tokens=") printInt(st2.tokens)
+    print(" final_loss=") printFloat(st2.loss) print(" best_loss=") printFloat(min_loss) println("")
+    print("grad_norm=") printFloat(st2.grad_norm)
+    print(" val_loss_after=") printFloat(eval_after) println("")
+    print("checkpoint_every=") printInt(cfg.ckpt_every)
+    print(" due_at_10=") printInt(if pretrain_checkpoint_due(&cfg, 10) { 1 } else { 0 })
+    print(" due_at_12=") printInt(if pretrain_checkpoint_due(&cfg, 12) { 1 } else { 0 }) println("")
+    print("reference_mix_attention_saving=") printFloat(attn) println("")
+
+    pretrain_state_free(&st2)
+    stream_close(&stream2)
+    e2e_free(&m2)
+    @free(kfw as *u8) @free(kfwo as *u8)
+    @free(decoded as *u8)
+    @free(val_data as *u8)
+    return 0
+}
+
+fn pm_run_data() -> i64 {
+    let text = "kineta: Tuerkce/English/code + arbitrary binary \x00\xff bytes"
+    let n = text.len
+    let slots = @malloc(8 * n) as *i64
+    if pretrain_text_to_slots(text as *u8, n, slots, n) != n { return 1 }
+    let total = kts_total_bytes(n)
+    let buf = @malloc(total) as *u8
+    if kts_encode(slots, n, buf, total) != total { return 2 }
+    let out = @malloc(8 * n) as *i64
+    let got = kts_decode(buf, total, out, n)
+    if got != n { return 3 }
+    var i: i64 = 0
+    while i < n {
+        if out[i] != slots[i] { return 4 }
+        i = i + 1
+    }
+    let hx = @malloc(64) as *u8
+    kts_digest_hex(buf, total, hx)
+    print("content_format=raw-bytes->KFT-byte-fallback->KTSv1-u16le") println("")
+    print("tokens=") printInt(n) print(" bytes=") printInt(total)
+    print(" digest=") print(@string_new(hx, 64)) println("")
+    print("kfw_bytes=") printInt(pretrain_kfw_bytes())
+    print(" kfwo_bytes(reservoir=32)=") printInt(25112) println("")
+    @free(slots as *u8) @free(buf as *u8) @free(out as *u8) @free(hx as *u8)
+    return 0
+}
+
+fn pm_usage() {
+    println("usage: lir run kineta/src/pretrain_main.lir [-- COMMAND [ARGS]]")
+    println("  train [steps]                      in-memory WSD+AdamW+stream+resume demo")
+    println("  train-file <path> [steps] [ckpt_prefix] [lr_max] [seed] [batch]")
+    println("                                     real file training + disk checkpoint + speed")
+    println("  continue-file <path> <ckpt_prefix> [extra_steps]")
+    println("                                     continuous pretraining from disk checkpoint")
+    println("  compare [steps] [batch] [lr] [seed] fair %9 vs %22 comparison")
+    println("  data                               token-stream format demo")
+    println("  file-info <path>                   inspect raw-bytes or KTS v1 corpus file")
+    println("  convert <in_path> <out.kts>        convert corpus to canonical KTS v1")
+    println("  supported content: raw bytes/UTF-8 (UTF-8 BOM/CRLF/all byte values) ->")
+    println("                     KFT byte fallback, KTS v1 u16 LE token stream")
+}
+
+fn main() -> i64 {
+    if @argc() < 2 { return pm_run_train(2) }
+    let cmd = @argv(1)
+    if @string_eq(cmd, "compare") { return pm_run_compare(2) }
+    if @string_eq(cmd, "data") { return pm_run_data() }
+    if @string_eq(cmd, "train") { return pm_run_train(2) }
+    if @string_eq(cmd, "train-file") { return pm_run_train_file(2) }
+    if @string_eq(cmd, "continue-file") { return pm_run_continue_file(2) }
+    if @string_eq(cmd, "file-info") { return pm_run_file_info(2) }
+    if @string_eq(cmd, "convert") { return pm_run_convert(2) }
+    if @string_eq(cmd, "help") or @string_eq(cmd, "--help") or @string_eq(cmd, "-h") {
+        pm_usage()
+        return 0
+    }
+    pm_usage()
+    return 1
+}

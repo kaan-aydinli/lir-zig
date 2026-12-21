@@ -1,0 +1,62 @@
+// Small dense linear-algebra helpers shared by the KINETA reference modules.
+// Everything is row-major f64 in flat buffers; sizes are i64 element counts.
+
+fn mat_zero(a: *f64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        a[i] = 0.0
+        i = i + 1
+    }
+}
+
+// out[rows] = M[rows x cols] * x[cols]
+fn mv(M: *f64, rows: i64, cols: i64, x: *f64, out: *f64) {
+    var r: i64 = 0
+    while r < rows {
+        let row = @ptr_add(M as *u8, r * cols * 8) as *f64
+        out[r] = @vec_dot(row, x, cols)
+        r = r + 1
+    }
+}
+
+// out[cols] = M^T[rows x cols] * x[rows]
+fn mtv(M: *f64, rows: i64, cols: i64, x: *f64, out: *f64) {
+    var c: i64 = 0
+    while c < cols {
+        out[c] = 0.0
+        c = c + 1
+    }
+    var r: i64 = 0
+    while r < rows {
+        let row = @ptr_add(M as *u8, r * cols * 8) as *f64
+        @vec_axpy(out, x[r], row, cols)
+        r = r + 1
+    }
+}
+
+// C[m x n] = A[m x k] * B[k x n]
+fn mm(A: *f64, B: *f64, C: *f64, m: i64, k: i64, n: i64) {
+    var r: i64 = 0
+    while r < m {
+        var j: i64 = 0
+        while j < n {
+            var acc: f64 = 0.0
+            var p: i64 = 0
+            while p < k {
+                acc = acc + A[r * k + p] * B[p * n + j]
+                p = p + 1
+            }
+            C[r * n + j] = acc
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+fn dotv(a: *f64, b: *f64, n: i64) -> f64 {
+    return @vec_dot(a, b, n)
+}
+
+fn norm2(a: *f64, n: i64) -> f64 {
+    return @sqrt(dotv(a, a, n))
+}

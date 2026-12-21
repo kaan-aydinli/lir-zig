@@ -1,0 +1,371 @@
+// ALR policy benchmark at reference scale (PDF Ch. 11.3, Table 9).
+//
+// The monograph's experiment is a 3.200-query LLM run on a Z_16
+// compositional task. This reference executes the same *task shape* and the
+// same four policies on a deliberately small circuit, so the step/accuracy
+// trade-off is measured rather than tabulated:
+//
+//   * the step map (state, op) -> next state is learned from all 272
+//     (value, op) pairs with a local softmax-delta update;
+//   * the halting head p_halt = sigmoid(w . [h; next_op] + b) is learned
+//     from random queries, positive at the step where the answer is final;
+//   * Direct (1 step), Fixed discrete CoT (4 steps, head every step),
+//     Fixed latent CoT (4 steps, one head commit) and ALR (halt when
+//     p_halt >= tau, one head commit) are then executed on held-out
+//     queries.
+//
+// The task: start s in Z_16 and d ops a_i in Z_16; answer (s + sum a_i) mod
+// 16. A query of depth d is only answered after d steps, so a policy that
+// stops early is wrong and one that runs extra steps must rely on the
+// learned STOP no-op.
+//
+// The DRAM accounting is the monograph's own per-step model (alr.lram):
+// a discrete step reads the 16 MB LM head plus 24.1 MB backbone (40.1 MB);
+// a latent step skips the head (24.1 MB) and the answer commits the 16 MB
+// head once.
+
+const AB_N: i64 = 16
+const AB_OPS: i64 = 17 // 0..15 = "add a", 16 = STOP
+const AB_MAXD: i64 = 4
+const AB_DISCRETE_STEPS: i64 = 4
+const AB_HALT_TAU: f64 = 0.90
+
+struct AbResult {
+    direct_acc: f64
+    discrete_acc: f64
+    latent_acc: f64
+    alr_acc: f64
+    alr_steps: f64
+    discrete_dram: f64
+    latent_dram: f64
+    alr_dram: f64
+    savings_vs_discrete: f64
+    savings_vs_latent: f64
+}
+
+fn ab_softmax(z: *f64, n: i64, p: *f64) {
+    var mx: f64 = -1e300
+    var i: i64 = 0
+    while i < n {
+        if z[i] > mx { mx = z[i] }
+        i = i + 1
+    }
+    var sum: f64 = 0.0
+    i = 0
+    while i < n {
+        p[i] = kineta_exp(z[i] - mx)
+        sum = sum + p[i]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        p[i] = p[i] / sum
+        i = i + 1
+    }
+}
+
+fn ab_argmax(v: *f64, n: i64) -> i64 {
+    var best: i64 = 0
+    var bv: f64 = -1e300
+    var i: i64 = 0
+    while i < n {
+        if v[i] > bv {
+            bv = v[i]
+            best = i
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// U[(i * AB_OPS + a) * AB_N + j]: contribution of state i and op a to the
+// next state j. h is a distribution over Z_16.
+fn ab_step(U: *f64, h: *f64, op: i64, out: *f64) {
+    let logits = @malloc(8 * AB_N) as *f64
+    defer @free(logits as *u8)
+    var j: i64 = 0
+    while j < AB_N {
+        logits[j] = 0.0
+        j = j + 1
+    }
+    var i: i64 = 0
+    while i < AB_N {
+        let hi = h[i]
+        if hi != 0.0 {
+            let base = (i * AB_OPS + op) * AB_N
+            j = 0
+            while j < AB_N {
+                logits[j] = logits[j] + hi * U[base + j]
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    ab_softmax(logits, AB_N, out)
+}
+
+// Local softmax-delta training over every (value, op) pair. Returns the
+// final cross-entropy.
+fn ab_train_step_map(U: *f64, epochs: i64, lr: f64) -> f64 {
+    let h = @malloc(8 * AB_N) as *f64
+    let p = @malloc(8 * AB_N) as *f64
+    defer {
+        @free(h as *u8)
+        @free(p as *u8)
+    }
+    var last: f64 = 0.0
+    var ep: i64 = 0
+    while ep < epochs {
+        var loss: f64 = 0.0
+        var i: i64 = 0
+        while i < AB_N {
+            var a: i64 = 0
+            while a < AB_OPS {
+                @memset(h, 0, 8 * AB_N)
+                h[i] = 1.0
+                ab_step(U, h, a, p)
+                let target = if a == 16 { i } else { (i + a) % AB_N }
+                loss = loss - kineta_log(p[target] + 1e-12)
+                var j: i64 = 0
+                while j < AB_N {
+                    let t = if j == target { 1.0 } else { 0.0 }
+                    let idx = (i * AB_OPS + a) * AB_N + j
+                    U[idx] = U[idx] - lr * (p[j] - t)
+                    j = j + 1
+                }
+                a = a + 1
+            }
+            i = i + 1
+        }
+        last = loss
+        ep = ep + 1
+    }
+    return last
+}
+
+// Halting features: [h (16); one-hot next_op (17)].
+fn ab_halt_features(h: *f64, next_op: i64, f: *f64) {
+    var i: i64 = 0
+    while i < AB_N {
+        f[i] = h[i]
+        i = i + 1
+    }
+    i = 0
+    while i < AB_OPS {
+        f[AB_N + i] = if i == next_op { 1.0 } else { 0.0 }
+        i = i + 1
+    }
+}
+
+fn ab_halt_prob(w: *f64, b: f64, h: *f64, next_op: i64) -> f64 {
+    let f = @malloc(8 * (AB_N + AB_OPS)) as *f64
+    defer @free(f as *u8)
+    ab_halt_features(h, next_op, f)
+    var acc: f64 = b
+    var i: i64 = 0
+    while i < AB_N + AB_OPS {
+        acc = acc + w[i] * f[i]
+        i = i + 1
+    }
+    return kineta_sigmoid(acc)
+}
+
+// Trains the halting head on random queries: at depth k < d the answer is
+// not final (next op is a real op), at k == d it is (next op is STOP).
+fn ab_train_halt(w: *f64, b_out: *f64, U: *f64, examples: i64, epochs: i64, lr: f64, seed: i64) {
+    let h = @malloc(8 * AB_N) as *f64
+    let h2 = @malloc(8 * AB_N) as *f64
+    let f = @malloc(8 * (AB_N + AB_OPS)) as *f64
+    let ops = @malloc(8 * AB_MAXD) as *i64
+    defer {
+        @free(h as *u8)
+        @free(h2 as *u8)
+        @free(f as *u8)
+        @free(ops as *u8)
+    }
+    var ep: i64 = 0
+    while ep < epochs {
+        var rng: i64 = seed + ep * 7919
+        var q: i64 = 0
+        while q < examples {
+            let s = kineta_rng_below(&rng, AB_N)
+            let d = 1 + kineta_rng_below(&rng, AB_MAXD)
+            var k: i64 = 0
+            while k < d {
+                ops[k] = kineta_rng_below(&rng, AB_N)
+                k = k + 1
+            }
+            @memset(h, 0, 8 * AB_N)
+            h[s] = 1.0
+            var step: i64 = 0
+            while step <= d {
+                let next_op = if step < d { ops[step] } else { 16 }
+                ab_halt_features(h, next_op, f)
+                var acc: f64 = b_out[0]
+                var i: i64 = 0
+                while i < AB_N + AB_OPS {
+                    acc = acc + w[i] * f[i]
+                    i = i + 1
+                }
+                let p = kineta_sigmoid(acc)
+                let label = if step == d { 1.0 } else { 0.0 }
+                let g = p - label
+                i = 0
+                while i < AB_N + AB_OPS {
+                    w[i] = w[i] - lr * g * f[i]
+                    i = i + 1
+                }
+                b_out[0] = b_out[0] - lr * g
+                if step < d {
+                    ab_step(U, h, ops[step], h2)
+                    i = 0
+                    while i < AB_N {
+                        h[i] = h2[i]
+                        i = i + 1
+                    }
+                }
+                step = step + 1
+            }
+            q = q + 1
+        }
+        ep = ep + 1
+    }
+}
+
+fn ab_savings(base: f64, improved: f64) -> f64 {
+    return 1.0 - improved / base
+}
+
+fn ab_run(seed: i64, train_queries: i64, eval_queries: i64) -> AbResult {
+    let U = @malloc(8 * AB_N * AB_OPS * AB_N) as *f64
+    let w = @malloc(8 * (AB_N + AB_OPS)) as *f64
+    let b = @malloc(8) as *f64
+    let h = @malloc(8 * AB_N) as *f64
+    let h2 = @malloc(8 * AB_N) as *f64
+    let ops = @malloc(8 * AB_MAXD) as *i64
+    defer {
+        @free(U as *u8)
+        @free(w as *u8)
+        @free(b as *u8)
+        @free(h as *u8)
+        @free(h2 as *u8)
+        @free(ops as *u8)
+    }
+    @memset(U, 0, 8 * AB_N * AB_OPS * AB_N)
+    @memset(w, 0, 8 * (AB_N + AB_OPS))
+    b[0] = 0.0
+    let final_loss = ab_train_step_map(U, 40, 0.5)
+    // The learned step map fits every pair well below 1 nat.
+    @assert(final_loss < (AB_N * AB_OPS) as f64)
+    ab_train_halt(w, b, U, train_queries, 12, 0.05, seed + 1)
+
+    // Held-out evaluation: a different stream from the halting-head training.
+    var rng: i64 = seed + 104729
+    var direct_ok: i64 = 0
+    var discrete_ok: i64 = 0
+    var latent_ok: i64 = 0
+    var alr_ok: i64 = 0
+    var alr_steps_sum: i64 = 0
+    var q: i64 = 0
+    while q < eval_queries {
+        let s = kineta_rng_below(&rng, AB_N)
+        let d = 1 + kineta_rng_below(&rng, AB_MAXD)
+        var k: i64 = 0
+        while k < d {
+            ops[k] = kineta_rng_below(&rng, AB_N)
+            k = k + 1
+        }
+        var ans = s
+        k = 0
+        while k < d {
+            ans = (ans + ops[k]) % AB_N
+            k = k + 1
+        }
+        // Direct: one step, then commit.
+        @memset(h, 0, 8 * AB_N)
+        h[s] = 1.0
+        ab_step(U, h, ops[0], h2)
+        if ab_argmax(h2, AB_N) == ans { direct_ok = direct_ok + 1 }
+        // Fixed discrete CoT: 4 token steps (STOP after the answer) and a
+        // head read at every step.
+        @memset(h, 0, 8 * AB_N)
+        h[s] = 1.0
+        k = 0
+        while k < AB_DISCRETE_STEPS {
+            let op = if k < d { ops[k] } else { 16 }
+            ab_step(U, h, op, h2)
+            var i: i64 = 0
+            while i < AB_N {
+                h[i] = h2[i]
+                i = i + 1
+            }
+            k = k + 1
+        }
+        if ab_argmax(h, AB_N) == ans { discrete_ok = discrete_ok + 1 }
+        // Fixed latent CoT: the same 4 steps, one head commit.
+        if ab_argmax(h, AB_N) == ans { latent_ok = latent_ok + 1 }
+        // ALR: halt as soon as the halting head is confident.
+        @memset(h, 0, 8 * AB_N)
+        h[s] = 1.0
+        var steps: i64 = 0
+        k = 0
+        while k < AB_DISCRETE_STEPS {
+            let op = if k < d { ops[k] } else { 16 }
+            ab_step(U, h, op, h2)
+            var i: i64 = 0
+            while i < AB_N {
+                h[i] = h2[i]
+                i = i + 1
+            }
+            steps = steps + 1
+            if k + 1 <= d {
+                let next_op = if k + 1 < d { ops[k + 1] } else { 16 }
+                let p = ab_halt_prob(w, b[0], h, next_op)
+                if p >= AB_HALT_TAU { break }
+            }
+            k = k + 1
+        }
+        if ab_argmax(h, AB_N) == ans { alr_ok = alr_ok + 1 }
+        alr_steps_sum = alr_steps_sum + steps
+        q = q + 1
+    }
+    let n = eval_queries as f64
+    let direct_acc = (direct_ok as f64) / n
+    let discrete_acc = (discrete_ok as f64) / n
+    let latent_acc = (latent_ok as f64) / n
+    let alr_acc = (alr_ok as f64) / n
+    let alr_steps = (alr_steps_sum as f64) / n
+    // Table 9 DRAM model (MB per query).
+    let discrete_dram = (AB_DISCRETE_STEPS as f64) * 40.1
+    let latent_dram = 16.0 + (AB_DISCRETE_STEPS as f64) * 24.1
+    let alr_dram = 16.0 + alr_steps * 24.1
+    return AbResult {
+        direct_acc: direct_acc,
+        discrete_acc: discrete_acc,
+        latent_acc: latent_acc,
+        alr_acc: alr_acc,
+        alr_steps: alr_steps,
+        discrete_dram: discrete_dram,
+        latent_dram: latent_dram,
+        alr_dram: alr_dram,
+        savings_vs_discrete: ab_savings(discrete_dram, alr_dram),
+        savings_vs_latent: ab_savings(latent_dram, alr_dram)
+    }
+}
+
+#[test]
+fn alr_policy_benchmark_keeps_accuracy_while_cutting_steps() {
+    let r = ab_run(2026, 200, 200)
+    // The learned step map and STOP no-op answer every depth exactly...
+    @assert(r.discrete_acc >= 0.99)
+    @assert(r.latent_acc >= 0.99)
+    // ... while one step only answers depth 1.
+    @assert(r.direct_acc < 0.40)
+    // The learned halting head stops at the answer: same accuracy, fewer
+    // steps, less DRAM than both fixed baselines.
+    @assert(r.alr_acc >= r.discrete_acc - 1e-9)
+    @assert(r.alr_steps < 3.0)
+    @assert(r.alr_steps > 2.0)
+    @assert(r.savings_vs_discrete > 0.40)
+    @assert(r.savings_vs_latent > 0.20)
+}

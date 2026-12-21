@@ -6,6 +6,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
+const util = @import("../util.zig");
 const ir = @import("ir.zig");
 
 const IROp = ir.IROp;
@@ -22,7 +23,7 @@ pub const OptLevel = enum(u8) {
     O2 = 2,
 };
 
-const MAX_TRACKED_VREGS = 4096;
+const MAX_TRACKED_VREGS = ir.MAX_VREG_COUNT + 2; // must match the backends
 const MAX_PROMOTED_SLOTS = 256;
 
 const StructParamStats = struct { marked: u32 = 0, guards: u32 = 0, fi_dbg: u32 = 0 };
@@ -139,7 +140,7 @@ fn elideStructParamChecks(f: *IRFn, st: *StructParamStats) void {
             const ins: usize = ii + 1;
             var k: u16 = b.inst_count;
             while (k > ins) : (k -= 1) b.insts[k] = b.insts[k - 1];
-            var gargs: [8]u16 = .{0} ** 8;
+            var gargs: [8]u16 = @splat(0);
             gargs[0] = d;
             b.insts[ins] = .{
                 .op = .bounds_hoist_guard,
@@ -150,7 +151,7 @@ fn elideStructParamChecks(f: *IRFn, st: *StructParamStats) void {
             b.inst_count += 1;
             guarded[d] = true;
             st.guards += 1;
-            if (std.process.hasEnvVarConstant("LIR_OPTDBG_PROVEN")) {
+            if ((util.getEnv("LIR_OPTDBG_PROVEN") != null)) {
                 std.debug.print("SGUARD fi={d} base={d} maxoff={d}\n", .{ st.fi_dbg, d, maxoff[d] });
             }
         }
@@ -200,7 +201,7 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // direct malloc allocation, a zero-based unit stride, a constant upper
     // bound/value, and a loop with no other observable work.
     if (level == .O2) {
-        if (std.process.hasEnvVarConstant("LIR_OPTDBG_MEMSET")) {
+        if ((util.getEnv("LIR_OPTDBG_MEMSET") != null)) {
             var bs = ByteFillLowerStats{};
             _ = lowerConstantByteFillLoops(module, &bs);
             std.debug.print("MEMSETDBG loops_considered={d} loops_lowered={d}\n", .{ bs.loops_considered, bs.loops_lowered });
@@ -212,8 +213,8 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // bound by one [start, start+len) range that a runtime chunk guard
     // verifies on the loop's entry edge; everything it cannot prove keeps its
     // per-access check. See the BOUNDS-HOIST section below.
-    if (level == .O2 and !std.process.hasEnvVarConstant("LIR_DISABLE_HOIST")) {
-        if (std.process.hasEnvVarConstant("LIR_OPTDBG_HOIST")) {
+    if (level == .O2 and !(util.getEnv("LIR_DISABLE_HOIST") != null)) {
+        if ((util.getEnv("LIR_OPTDBG_HOIST") != null)) {
             var hs = BoundsHoistStats{};
             _ = hoistBoundsChecks(module, &hs);
             std.debug.print("HOISTDBG loops_considered={d} loops_hoisted={d} accesses_rewritten={d}\n", .{ hs.loops_considered, hs.loops_hoisted, hs.accesses_rewritten });
@@ -252,14 +253,14 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
             sst.fi_dbg = fi_s;
             elideStructParamChecks(&module.fns[fi_s], &sst);
         }
-        if (std.process.hasEnvVarConstant("LIR_OPTDBG_PROVEN")) {
+        if ((util.getEnv("LIR_OPTDBG_PROVEN") != null)) {
             std.debug.print("PROVENDBG guards_inserted={d} accesses_unchecked={d}\n", .{ sst.guards, sst.marked });
         }
     }
 
     // Per-function census of the access checks that SURVIVED hoist+dedup:
     // bulk accesses still carrying a per-access probe vs unchecked_access.
-    if (std.process.hasEnvVarConstant("LIR_OPTDBG_CHECKS")) {
+    if ((util.getEnv("LIR_OPTDBG_CHECKS") != null)) {
         var cf: u32 = 0;
         while (cf < module.fn_count) : (cf += 1) {
             const fn_c = &module.fns[cf];
@@ -455,6 +456,9 @@ fn countFnInsts(f: *const IRFn) u32 {
 /// constant instead of a parameter.
 const INLINE_MAX_INSTS = 56;
 const INLINE_MAX_INSTS_SINGLE_CALL = 120;
+/// `@fuse` / `@fuse_opt` functions are explicit fusion stages: the inliner
+/// accepts them up to this larger budget even with several call sites.
+const INLINE_MAX_INSTS_FUSED = 200;
 
 fn countCallSites(module: *const IRModule, callee: u32) u32 {
     var sites: u32 = 0;
@@ -591,16 +595,17 @@ fn fnInlineEligible(f: *const IRFn, max_insts: u32) bool {
 
 fn inlineSmallFunctions(module: *IRModule) bool {
     var changed = false;
-    var eligible: [ir.MAX_FNS]bool = .{false} ** ir.MAX_FNS;
-    var leaves: [ir.MAX_FNS]bool = .{false} ** ir.MAX_FNS;
+    var eligible: [ir.MAX_FNS]bool = @splat(false);
+    var leaves: [ir.MAX_FNS]bool = @splat(false);
     computeLeafClosure(module, &leaves);
     for (0..module.fn_count) |i| {
         // A single-call-site callee is inlined even when larger, because total
         // code size cannot shrink by keeping the call.
-        const max_insts: u32 = if (countCallSites(module, @intCast(i)) <= 1)
+        var max_insts: u32 = if (countCallSites(module, @intCast(i)) <= 1)
             INLINE_MAX_INSTS_SINGLE_CALL
         else
             INLINE_MAX_INSTS;
+        if (module.fns[i].accel.fuse != 0) max_insts = INLINE_MAX_INSTS_FUSED;
         eligible[i] = fnInlineEligible(&module.fns[i], max_insts);
         // A function that only calls call-free leaves becomes call-free once
         // those are inlined, so the block-splitting ceiling does not apply and
@@ -736,15 +741,15 @@ fn inlineSmallFunctions(module: *IRModule) bool {
 const CFGInfo = struct {
     n: u16 = 0,
     preds: [MAX_BLOCKS_PER_FN][32]u16 = undefined,
-    pred_cnt: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN,
+    pred_cnt: [MAX_BLOCKS_PER_FN]u16 = @splat(0),
     pred_overflow: bool = false,
-    rpo: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN,
-    rpo_pos: [MAX_BLOCKS_PER_FN]i16 = .{-1} ** MAX_BLOCKS_PER_FN,
+    rpo: [MAX_BLOCKS_PER_FN]u16 = @splat(0),
+    rpo_pos: [MAX_BLOCKS_PER_FN]i16 = @splat(-1),
     rpo_len: u16 = 0,
-    idom: [MAX_BLOCKS_PER_FN]i16 = .{-1} ** MAX_BLOCKS_PER_FN,
+    idom: [MAX_BLOCKS_PER_FN]i16 = @splat(-1),
     dom_children: [MAX_BLOCKS_PER_FN][MAX_BLOCKS_PER_FN]u16 = undefined,
-    dom_child_cnt: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN,
-    df: [MAX_BLOCKS_PER_FN]u128 = .{0} ** MAX_BLOCKS_PER_FN,
+    dom_child_cnt: [MAX_BLOCKS_PER_FN]u16 = @splat(0),
+    df: [MAX_BLOCKS_PER_FN]u128 = @splat(0),
 };
 
 fn getSuccs(b: *const IRBlock, out: *[2]u16) u8 {
@@ -797,7 +802,7 @@ fn buildCFGInfo(f: *const IRFn, info: *CFGInfo) void {
     }
 
     // Iterative post-order DFS from B0
-    var visited: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var visited: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var post: [MAX_BLOCKS_PER_FN]u16 = undefined;
     var post_len: u16 = 0;
     var stack_blk: [MAX_BLOCKS_PER_FN]u16 = undefined;
@@ -945,10 +950,10 @@ fn mem2reg(f: *IRFn) bool {
         if (cfg.pred_cnt[bi] > 8 and cfg.rpo_pos[bi] >= 0) return false;
     }
 
-    var promotable: [MAX_PROMOTED_SLOTS]bool = .{false} ** MAX_PROMOTED_SLOTS;
-    var slot_read: [MAX_PROMOTED_SLOTS]bool = .{false} ** MAX_PROMOTED_SLOTS;
-    var is_param: [MAX_PROMOTED_SLOTS]bool = .{false} ** MAX_PROMOTED_SLOTS;
-    var def_blocks: [MAX_PROMOTED_SLOTS]u128 = .{0} ** MAX_PROMOTED_SLOTS;
+    var promotable: [MAX_PROMOTED_SLOTS]bool = @splat(false);
+    var slot_read: [MAX_PROMOTED_SLOTS]bool = @splat(false);
+    var is_param: [MAX_PROMOTED_SLOTS]bool = @splat(false);
+    var def_blocks: [MAX_PROMOTED_SLOTS]u128 = @splat(0);
 
     for (1..f.total_locals + 1) |s| {
         if (s < f.local_addr_taken.len and !f.local_addr_taken[s]) {
@@ -988,7 +993,7 @@ fn mem2reg(f: *IRFn) bool {
     // Inject a single entry load_local at start of B0 for read promotable params
     // ONLY if B0 has room and enough vregs remain.
     var param_load_count: u16 = 0;
-    var active_param_slots: [8]u32 = .{0} ** 8;
+    var active_param_slots: [8]u32 = @splat(0);
     for (0..@min(f.param_count, f.param_slots.len)) |pi| {
         const ps = f.param_slots[pi];
         if (ps > 0 and ps < MAX_PROMOTED_SLOTS and promotable[ps] and slot_read[ps]) {
@@ -1033,9 +1038,9 @@ fn mem2reg(f: *IRFn) bool {
     // flag. Leaving an unrenamed, operand-less phi behind made every block that
     // read the slot see a vreg that is never defined.
     var placed: [MAX_BLOCKS_PER_FN][32]u16 = undefined;
-    var placed_cnt: [MAX_BLOCKS_PER_FN]u8 = .{0} ** MAX_BLOCKS_PER_FN;
+    var placed_cnt: [MAX_BLOCKS_PER_FN]u8 = @splat(0);
     var pending: [MAX_BLOCKS_PER_FN][32]u16 = undefined;
-    var phi_cnt: [MAX_BLOCKS_PER_FN]u8 = .{0} ** MAX_BLOCKS_PER_FN;
+    var phi_cnt: [MAX_BLOCKS_PER_FN]u8 = @splat(0);
 
     for (1..f.total_locals + 1) |s| {
         if (!promotable[s] or !slot_read[s]) continue;
@@ -1132,7 +1137,7 @@ fn mem2reg(f: *IRFn) bool {
     }
 
     // Dominator-tree DFS SSA renaming
-    var cur_def: [MAX_PROMOTED_SLOTS]u16 = .{0} ** MAX_PROMOTED_SLOTS;
+    var cur_def: [MAX_PROMOTED_SLOTS]u16 = @splat(0);
     var undo_buf: [2048]RenameUndoEntry = undefined;
     var undo_len: usize = 0;
 
@@ -1854,8 +1859,8 @@ fn optMaskZeroProof(f: *const IRFn, m: u16) ?OptDivProof {
 /// case, and the value computed is bit-identical to the correcting sequence's.
 fn correlatedPow2DivToShift(f: *IRFn) bool {
     if (f.block_count == 0 or f.block_count > MAX_BLOCKS_PER_FN) return false;
-    var pcnt: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
-    var pred0: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var pcnt: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
+    var pred0: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     for (0..f.block_count) |bi| {
         var succs: [2]u16 = undefined;
         const sc = getSuccs(&f.blocks[bi], &succs);
@@ -1989,7 +1994,7 @@ fn optLastWriteOperand(b: *const IRBlock, v: u16) ?u16 {
 fn threadCondBoolDiamond(f: *IRFn) bool {
     if (f.block_count == 0 or f.block_count > MAX_BLOCKS_PER_FN) return false;
 
-    var pcnt: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var pcnt: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     var preds: [MAX_BLOCKS_PER_FN][4]u16 = undefined;
     for (0..f.block_count) |bi| {
         var succs: [2]u16 = undefined;
@@ -2225,7 +2230,7 @@ const DIAMOND_MAX_COPIES: usize = 4;
 /// SSA-level ifConversion above cannot see it, and by the time the loop has
 /// been rotated into its final form the phi it would have matched is gone.
 fn diamondCopiesToSelect(f: *IRFn) bool {
-    var in_deg: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var in_deg: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     for (0..f.block_count) |bi| {
         var succs: [2]u16 = .{ 0, 0 };
         const ns = getSuccs(&f.blocks[bi], &succs);
@@ -2234,7 +2239,7 @@ fn diamondCopiesToSelect(f: *IRFn) bool {
         }
     }
 
-    var use_cnt: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+    var use_cnt: [MAX_TRACKED_VREGS]u16 = @splat(0);
     for (0..f.block_count) |bi| {
         const b = &f.blocks[bi];
         for (0..b.inst_count) |ii| {
@@ -2432,7 +2437,7 @@ fn diamondCopiesToSelect(f: *IRFn) bool {
 }
 
 fn ifConversion(f: *IRFn) bool {
-    var in_deg: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var in_deg: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     for (0..f.block_count) |bi| {
         const blk = &f.blocks[bi];
         if (blk.inst_count == 0) continue;
@@ -2826,7 +2831,7 @@ fn associativeTailRecursionOpt(module: *IRModule, fi: u32) bool {
     f.vreg_count += 4;
 
     // Track any copy aliases of param_v in b_rec
-    var is_param_alias: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    var is_param_alias: [MAX_TRACKED_VREGS]bool = @splat(false);
     is_param_alias[param_v] = true;
     for (0..b_rec.inst_count) |ii| {
         if (b_rec.insts[ii].op == .copy and is_param_alias[b_rec.insts[ii].src1] and b_rec.insts[ii].dest < MAX_TRACKED_VREGS) {
@@ -2891,8 +2896,8 @@ fn globalValueNumbering(f: *IRFn) bool {
     var cfg: CFGInfo = undefined;
     buildCFGInfo(f, &cfg);
 
-    var const_known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
-    var const_val: [MAX_TRACKED_VREGS]i64 = .{0} ** MAX_TRACKED_VREGS;
+    var const_known: [MAX_TRACKED_VREGS]bool = @splat(false);
+    var const_val: [MAX_TRACKED_VREGS]i64 = @splat(0);
     var table: [512]GVNEntry = undefined;
     var table_len: usize = 0;
     var changed = false;
@@ -3072,9 +3077,9 @@ fn loopInvariantCodeMotion(f: *IRFn) bool {
     // Map each single-def vreg to its defining block + record single-def constants for safe shift LICM
     var def_count: [MAX_TRACKED_VREGS]u16 = undefined;
     isSingleDefVregTable(f, &def_count);
-    var def_blk: [MAX_TRACKED_VREGS]i16 = .{-1} ** MAX_TRACKED_VREGS;
-    var const_known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
-    var const_val: [MAX_TRACKED_VREGS]i64 = .{0} ** MAX_TRACKED_VREGS;
+    var def_blk: [MAX_TRACKED_VREGS]i16 = @splat(-1);
+    var const_known: [MAX_TRACKED_VREGS]bool = @splat(false);
+    var const_val: [MAX_TRACKED_VREGS]i64 = @splat(0);
     for (0..f.block_count) |bi| {
         for (0..f.blocks[bi].inst_count) |ii| {
             const inst = f.blocks[bi].insts[ii];
@@ -3210,7 +3215,7 @@ fn argsDefinedOutside(inst: *const IRInst, in_loop: u128, def_blk: *const [MAX_T
 
 fn destructSSA(f: *IRFn) void {
     // 1. Split any critical edge P -> B where P ends in cond_jump and B begins with .phi
-    var has_phi_blk: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var has_phi_blk: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     for (0..f.block_count) |bi| {
         if (f.blocks[bi].inst_count > 0 and f.blocks[bi].insts[0].op == .phi) {
             has_phi_blk[bi] = true;
@@ -3460,7 +3465,7 @@ fn globalCopyPropagateSmall(f: *IRFn) bool {
     }
     // Every vreg defined here is defined exactly once (one block, unique dests),
     // which is what the general pass spends a full 4096-entry def-count scan on.
-    var src: [24]u16 = .{0} ** 24;
+    var src: [24]u16 = @splat(0);
     for (0..b.inst_count) |ii| {
         const inst = b.insts[ii];
         if (inst.op != .copy or inst.dest == 0 or inst.src1 == 0 or inst.dest == inst.src1) continue;
@@ -3552,7 +3557,7 @@ fn globalCopyPropagate(f: *IRFn) bool {
     var def_count: [MAX_TRACKED_VREGS]u16 = undefined;
     isSingleDefVregTable(f, &def_count);
 
-    var copy_of: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+    var copy_of: [MAX_TRACKED_VREGS]u16 = @splat(0);
     var bi: u16 = 0;
     while (bi < f.block_count) : (bi += 1) {
         const b = &f.blocks[bi];
@@ -3818,7 +3823,7 @@ fn sparseConditionalConstantPropagation(f: *IRFn) bool {
 
     var values: [MAX_TRACKED_VREGS]SccpValue = undefined;
     @memset(&values, .{});
-    var executable: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var executable: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var edges: [MAX_BLOCKS_PER_FN][SCCP_EDGE_WORDS]u64 = undefined;
     for (&edges) |*row| @memset(row, 0);
     executable[0] = true;
@@ -3940,7 +3945,7 @@ fn ensureBlockConst(
 fn localConstantFoldAndLVN(f: *IRFn) bool {
     var changed = false;
 
-    var const_known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    var const_known: [MAX_TRACKED_VREGS]bool = @splat(false);
     var const_val: [MAX_TRACKED_VREGS]i64 = undefined;
     // `def_inst` is stamped with the owning block instead of being cleared to
     // null: only the current block's definitions are observable (the consumers
@@ -3949,7 +3954,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
     // generation stamp keeps the "cleared every block" semantics while touching
     // only the entries this block defined.
     var def_inst: [MAX_TRACKED_VREGS]u16 = undefined;
-    var def_gen: [MAX_TRACKED_VREGS]u16 = .{0xFFFF} ** MAX_TRACKED_VREGS;
+    var def_gen: [MAX_TRACKED_VREGS]u16 = @splat(0xFFFF);
     var expr_table: [128]ExprKey = undefined;
     // Vregs whose `const_known` entry is currently true, so the next block can
     // clear them without scanning the whole table.
@@ -4497,7 +4502,7 @@ fn localConstantFoldAndLVN(f: *IRFn) bool {
 fn propagateTrivialCopies(f: *IRFn) bool {
     var def_cnt: [MAX_TRACKED_VREGS]u16 = undefined;
     isSingleDefVregTable(f, &def_cnt);
-    var copy_src: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+    var copy_src: [MAX_TRACKED_VREGS]u16 = @splat(0);
 
     for (0..f.block_count) |bi| {
         const b = &f.blocks[bi];
@@ -4582,16 +4587,16 @@ fn localStoreToLoadForward(f: *IRFn) bool {
 fn promoteEntrySingleDefSlots(f: *IRFn) bool {
     if (f.block_count == 0 or f.total_locals > 255) return false;
 
-    var is_param: [256]bool = .{false} ** 256;
+    var is_param: [256]bool = @splat(false);
     for (0..@min(f.param_count, f.param_slots.len)) |pi| {
         const ps = f.param_slots[pi];
         if (ps < is_param.len) is_param[ps] = true;
     }
 
-    var store_count: [256]u32 = .{0} ** 256;
-    var def_block: [256]u16 = .{0} ** 256;
-    var def_idx: [256]u16 = .{0} ** 256;
-    var def_vreg: [256]u16 = .{0} ** 256;
+    var store_count: [256]u32 = @splat(0);
+    var def_block: [256]u16 = @splat(0);
+    var def_idx: [256]u16 = @splat(0);
+    var def_vreg: [256]u16 = @splat(0);
 
     var bi: u16 = 0;
     while (bi < f.block_count) : (bi += 1) {
@@ -4611,7 +4616,7 @@ fn promoteEntrySingleDefSlots(f: *IRFn) bool {
     var def_count: [MAX_TRACKED_VREGS]u16 = undefined;
     isSingleDefVregTable(f, &def_count);
 
-    var promotable: [256]bool = .{false} ** 256;
+    var promotable: [256]bool = @splat(false);
     var slot: usize = 1;
     while (slot <= @min(f.total_locals, 255)) : (slot += 1) {
         if (!is_param[slot] and !f.local_addr_taken[slot] and store_count[slot] == 1 and
@@ -4700,7 +4705,7 @@ fn simplifyCFG(f: *IRFn) bool {
     }
 
     // 2. Reachability BFS from B0 & compact unreachable blocks
-    var reachable: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var reachable: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var queue: [MAX_BLOCKS_PER_FN]u16 = undefined;
     var qh: usize = 0;
     var qt: usize = 0;
@@ -4734,7 +4739,7 @@ fn simplifyCFG(f: *IRFn) bool {
         }
     }
 
-    var remap: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var remap: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     var new_count: u16 = 0;
     bi = 0;
     while (bi < f.block_count) : (bi += 1) {
@@ -4783,7 +4788,7 @@ fn simplifyCFG(f: *IRFn) bool {
     }
 
     // 3. Merge A -> B when A ends in jump B, in_deg[B] == 1, B != 0, and B has no phis
-    var in_deg: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var in_deg: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     bi = 0;
     while (bi < f.block_count) : (bi += 1) {
         const b = &f.blocks[bi];
@@ -4860,7 +4865,7 @@ fn isVoidUnusedDestSafe(op: IROp) bool {
 }
 
 fn deadCodeElimination(f: *IRFn, level: OptLevel) bool {
-    var slot_read: [1024]bool = .{false} ** 1024;
+    var slot_read: [1024]bool = @splat(false);
     var bi: u16 = 0;
     while (bi < f.block_count) : (bi += 1) {
         const b = &f.blocks[bi];
@@ -4873,15 +4878,15 @@ fn deadCodeElimination(f: *IRFn, level: OptLevel) bool {
         }
     }
 
-    var vreg_live: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    var vreg_live: [MAX_TRACKED_VREGS]bool = @splat(false);
     // Liveness of every instruction slot. A monotonic generation stamp replaces a
-    // per-call `.{false} ** (MAX_BLOCKS_PER_FN * MAX_INSTS_PER_BLOCK)` clear (73 KiB
+    // per-call `@splat(false)
     // per call, and deadCodeElimination runs a dozen times per function at -O2).
     // `gen` is bumped once per call; a slot is live exactly when it was stamped.
     const live_gen = struct {
         var counter: u32 = 0;
         var inst_live: [MAX_BLOCKS_PER_FN][MAX_INSTS_PER_BLOCK]u32 =
-            .{.{0} ** MAX_INSTS_PER_BLOCK} ** MAX_BLOCKS_PER_FN;
+            @splat(@splat(0));
     };
     live_gen.counter +%= 1;
     if (live_gen.counter == 0) {
@@ -4984,7 +4989,7 @@ fn reorderBlocksRPO(f: *IRFn) bool {
     if (f.block_count <= 1 or f.block_count > MAX_BLOCKS_PER_FN) return false;
     const n: usize = f.block_count;
 
-    var visited: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var visited: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var post: [MAX_BLOCKS_PER_FN]u16 = undefined;
     var post_len: usize = 0;
     var stack_blk: [MAX_BLOCKS_PER_FN]u16 = undefined;
@@ -5031,7 +5036,7 @@ fn reorderBlocksRPO(f: *IRFn) bool {
 
     if (post_len == 0) return false;
     var rpo: [MAX_BLOCKS_PER_FN]u16 = undefined;
-    var old_to_new: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var old_to_new: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     for (0..post_len) |i| {
         const old_b = post[post_len - 1 - i];
         rpo[i] = old_b;
@@ -5116,7 +5121,7 @@ fn instReadsVreg(inst: IRInst, v: u16) bool {
 
 fn coalesceCopiesPostSSA(f: *IRFn) bool {
     var def_cnt: [MAX_TRACKED_VREGS]u16 = undefined;
-    var use_cnt: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+    var use_cnt: [MAX_TRACKED_VREGS]u16 = @splat(0);
     isSingleDefVregTable(f, &def_cnt);
 
     for (0..f.block_count) |bi| {
@@ -5576,8 +5581,8 @@ fn rotateLoops(f: *IRFn) bool {
         if (!all_preds_ok) continue;
 
         // Find vregs defined in `h` that are ONLY read inside `h` (so cloning them gets fresh single-def vregs)
-        var def_in_h: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
-        var used_outside_h: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+        var def_in_h: [MAX_TRACKED_VREGS]bool = @splat(false);
+        var used_outside_h: [MAX_TRACKED_VREGS]bool = @splat(false);
         for (0..hb.inst_count) |hi| {
             const d = hb.insts[hi].dest;
             if (d > 0 and d < MAX_TRACKED_VREGS) def_in_h[d] = true;
@@ -5602,7 +5607,7 @@ fn rotateLoops(f: *IRFn) bool {
             const p = cfg.preds[h][pi];
             var pb = &f.blocks[p];
             const base: u16 = pb.inst_count - 1;
-            var local_remap: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+            var local_remap: [MAX_TRACKED_VREGS]u16 = @splat(0);
             for (0..hdr_copy.inst_count) |hi| {
                 var ni = hdr_copy.insts[hi];
                 if (ni.src1 > 0 and ni.src1 < MAX_TRACKED_VREGS and local_remap[ni.src1] != 0) ni.src1 = local_remap[ni.src1];
@@ -5667,8 +5672,8 @@ const Affine = struct {
     a: i64 = 0, // coefficient of the induction variable
     c: i64 = 0, // constant term
     nv: u8 = 0, // number of loop-invariant vreg terms
-    vv: [SCEV_MAX_INV]u16 = .{0} ** SCEV_MAX_INV,
-    vc: [SCEV_MAX_INV]i64 = .{0} ** SCEV_MAX_INV,
+    vv: [SCEV_MAX_INV]u16 = @splat(0),
+    vc: [SCEV_MAX_INV]i64 = @splat(0),
 };
 
 const ScevCtx = struct {
@@ -5800,7 +5805,7 @@ const ScevEmit = struct {
 };
 
 fn scalarEvolutionClosedForm(f: *IRFn) bool {
-    if (std.process.hasEnvVarConstant("LIR_NO_SCEV")) return false;
+    if ((util.getEnv("LIR_NO_SCEV") != null)) return false;
     var changed = false;
     var outer: u32 = 0;
     while (outer < 8) : (outer += 1) {
@@ -5811,10 +5816,10 @@ fn scalarEvolutionClosedForm(f: *IRFn) bool {
         if (cfg.pred_overflow) break;
         var def_count: [MAX_TRACKED_VREGS]u16 = undefined;
         isSingleDefVregTable(f, &def_count);
-        var const_known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
-        var const_val: [MAX_TRACKED_VREGS]i64 = .{0} ** MAX_TRACKED_VREGS;
-        var def_blk: [MAX_TRACKED_VREGS]i32 = .{-1} ** MAX_TRACKED_VREGS;
-        var def_idx: [MAX_TRACKED_VREGS]i32 = .{-1} ** MAX_TRACKED_VREGS;
+        var const_known: [MAX_TRACKED_VREGS]bool = @splat(false);
+        var const_val: [MAX_TRACKED_VREGS]i64 = @splat(0);
+        var def_blk: [MAX_TRACKED_VREGS]i32 = @splat(-1);
+        var def_idx: [MAX_TRACKED_VREGS]i32 = @splat(-1);
         for (0..f.block_count) |bi| {
             for (0..f.blocks[bi].inst_count) |ii| {
                 const inst = f.blocks[bi].insts[ii];
@@ -6187,14 +6192,43 @@ fn isUnrollableCountedBodyOp(op: IROp) bool {
     };
 }
 
+/// Maximum repetitions the counted-loop unroller should emit for one loop.
+///
+/// `@unroll(N)` on the function overrides the size heuristic:
+///   * N == 1       -> 0: keep this loop rolled.
+///   * 2 <= N <= 8  -> N, provided the vreg budget can hold the copies;
+///                     otherwise fall back to the heuristic below.
+/// The heuristic unrolls 8x for tiny bodies and 4x for larger ones (the
+/// division-heavy bodies this pass accepts are capped separately), and never
+/// when even 4 copies would not fit the vreg budget.
+pub fn unrollFactorFor(f: *const IRFn, body_len: u16) u16 {
+    const fits = struct {
+        fn check(vregs: u16, blen: u16, factor: u16) bool {
+            // Widen before adding: vregs can exceed MAX_TRACKED_VREGS in a
+            // malformed IRFn and the subtraction would underflow.
+            const need: u32 = @as(u32, blen) * factor + 32;
+            return @as(u32, vregs) + need < MAX_TRACKED_VREGS;
+        }
+    }.check;
+    const hint = f.accel.unroll_factor;
+    if (hint == 1) return 0;
+    if (hint >= 2 and hint <= 8) {
+        const h: u16 = @intCast(hint);
+        if (fits(f.vreg_count, body_len, h)) return h;
+    }
+    if (body_len <= 6 and fits(f.vreg_count, body_len, 8)) return 8;
+    if (fits(f.vreg_count, body_len, 4)) return 4;
+    return 0;
+}
+
 fn unrollCountedLoops(f: *IRFn) bool {
     if (f.block_count < 2 or f.block_count + 4 > MAX_BLOCKS_PER_FN) return false;
     if (f.vreg_count + 128 >= MAX_TRACKED_VREGS) return false;
 
     var def_cnt: [MAX_TRACKED_VREGS]u16 = undefined;
     isSingleDefVregTable(f, &def_cnt);
-    var const_known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
-    var const_val: [MAX_TRACKED_VREGS]i64 = .{0} ** MAX_TRACKED_VREGS;
+    var const_known: [MAX_TRACKED_VREGS]bool = @splat(false);
+    var const_val: [MAX_TRACKED_VREGS]i64 = @splat(0);
     for (0..f.block_count) |bi| {
         for (0..f.blocks[bi].inst_count) |ii| {
             const inst = f.blocks[bi].insts[ii];
@@ -6205,7 +6239,7 @@ fn unrollCountedLoops(f: *IRFn) bool {
         }
     }
 
-    var in_deg: [MAX_BLOCKS_PER_FN]u16 = .{0} ** MAX_BLOCKS_PER_FN;
+    var in_deg: [MAX_BLOCKS_PER_FN]u16 = @splat(0);
     for (0..f.block_count) |bi| {
         const b = &f.blocks[bi];
         if (b.inst_count == 0) continue;
@@ -6332,6 +6366,11 @@ fn unrollCountedLoops(f: *IRFn) bool {
         }
         if (pre_bi >= orig_bc) continue;
 
+        // Repetition count: @unroll(N) on the function overrides the heuristic
+        // (and @unroll(1) opts this loop out entirely).
+        const unroll_factor = unrollFactorFor(f, body_len);
+        if (unroll_factor == 0) continue;
+
         // Allocate 4 blocks: b_chk_min, b_chk_4x, b_4x, b_tail_hdr
         const b_chk_min: u16 = f.block_count;
         const b_chk_4x: u16 = f.block_count + 1;
@@ -6358,7 +6397,6 @@ fn unrollCountedLoops(f: *IRFn) bool {
         const uf_v = f.vreg_count + 7;
         f.vreg_count += 8;
 
-        const unroll_factor: u16 = if (body_len <= 6 and f.vreg_count + body_len * 8 + 32 < MAX_TRACKED_VREGS) 8 else 4;
         const unroll_m: i64 = @as(i64, unroll_factor) - 1;
 
         f.blocks[b_chk_min].inst_count = 3;
@@ -6374,12 +6412,12 @@ fn unrollCountedLoops(f: *IRFn) bool {
         f.blocks[b_chk_4x].insts[4] = .{ .op = .cond_jump, .src1 = ok4_v, .target_block = b_4x, .alt_block = b_tail_hdr };
 
         // Identify loop-local single-def temps (defined & only read within this body after definition)
-        var blk_def_cnt: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+        var blk_def_cnt: [MAX_TRACKED_VREGS]u16 = @splat(0);
         for (0..body_len) |ii| {
             const d = b.insts[ii].dest;
             if (d > 0 and d < MAX_TRACKED_VREGS) blk_def_cnt[d] += 1;
         }
-        var total_uses: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+        var total_uses: [MAX_TRACKED_VREGS]u16 = @splat(0);
         for (0..orig_bc) |obi| {
             for (0..f.blocks[obi].inst_count) |oii| {
                 const oi = f.blocks[obi].insts[oii];
@@ -6391,14 +6429,14 @@ fn unrollCountedLoops(f: *IRFn) bool {
                 }
             }
         }
-        var body_uses: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS;
+        var body_uses: [MAX_TRACKED_VREGS]u16 = @splat(0);
         for (0..body_len) |ii| {
             const bi_inst = b.insts[ii];
             if (bi_inst.src1 > 0 and bi_inst.src1 < MAX_TRACKED_VREGS) body_uses[bi_inst.src1] +|= 1;
             if (bi_inst.src2 > 0 and bi_inst.src2 < MAX_TRACKED_VREGS) body_uses[bi_inst.src2] +|= 1;
         }
-        var is_defined_in_body: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
-        var is_loop_carried: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+        var is_defined_in_body: [MAX_TRACKED_VREGS]bool = @splat(false);
+        var is_loop_carried: [MAX_TRACKED_VREGS]bool = @splat(false);
         is_loop_carried[iv] = true;
         var iv_read_in_body = false;
         for (0..body_len) |ii| {
@@ -6421,13 +6459,13 @@ fn unrollCountedLoops(f: *IRFn) bool {
 
         var cur_map: [MAX_TRACKED_VREGS]u16 = undefined;
         for (0..MAX_TRACKED_VREGS) |k| cur_map[k] = @intCast(k);
-        var iv_mul_dest: [MAX_INSTS_PER_BLOCK]u16 = .{0} ** MAX_INSTS_PER_BLOCK;
-        var iv_mul_const: [MAX_INSTS_PER_BLOCK]u16 = .{0} ** MAX_INSTS_PER_BLOCK;
-        var iv_mul_fed: [MAX_INSTS_PER_BLOCK]bool = .{false} ** MAX_INSTS_PER_BLOCK;
-        var iv_add_for_mul: [MAX_INSTS_PER_BLOCK]u16 = .{0} ** MAX_INSTS_PER_BLOCK;
-        var iv_add_dest: [MAX_INSTS_PER_BLOCK]u16 = .{0} ** MAX_INSTS_PER_BLOCK;
-        var iv_add_inv: [MAX_INSTS_PER_BLOCK]bool = .{false} ** MAX_INSTS_PER_BLOCK;
-        var iv_add_inv_dest: [MAX_INSTS_PER_BLOCK]u16 = .{0} ** MAX_INSTS_PER_BLOCK;
+        var iv_mul_dest: [MAX_INSTS_PER_BLOCK]u16 = @splat(0);
+        var iv_mul_const: [MAX_INSTS_PER_BLOCK]u16 = @splat(0);
+        var iv_mul_fed: [MAX_INSTS_PER_BLOCK]bool = @splat(false);
+        var iv_add_for_mul: [MAX_INSTS_PER_BLOCK]u16 = @splat(0);
+        var iv_add_dest: [MAX_INSTS_PER_BLOCK]u16 = @splat(0);
+        var iv_add_inv: [MAX_INSTS_PER_BLOCK]bool = @splat(false);
+        var iv_add_inv_dest: [MAX_INSTS_PER_BLOCK]u16 = @splat(0);
 
         for (0..body_len) |ii| {
             const bi_inst = b.insts[ii];
@@ -6483,9 +6521,9 @@ fn unrollCountedLoops(f: *IRFn) bool {
             }
         }
 
-        var iv_rep_vregs: [8]u16 = .{0} ** 8;
+        var iv_rep_vregs: [8]u16 = @splat(0);
         iv_rep_vregs[0] = iv;
-        var iv_rep_k_vregs: [8]u16 = .{0} ** 8;
+        var iv_rep_k_vregs: [8]u16 = @splat(0);
         if (iv_read_in_body and !all_iv_reads_handled) {
             var r: usize = 1;
             while (r < unroll_factor) : (r += 1) {
@@ -7085,9 +7123,9 @@ fn spanDefIn(b: *const IRBlock, v: u16) ?*const IRInst {
 /// `shl v161, v3` inside the body refers to a `const_int` far away. Without this
 /// map every shifted address failed to flatten and the pass found nothing.
 const SpanConsts = struct {
-    known: [4096]bool = .{false} ** 4096,
-    val: [4096]i64 = .{0} ** 4096,
-    multi: [4096]bool = .{false} ** 4096,
+    known: [4096]bool = @splat(false),
+    val: [4096]i64 = @splat(0),
+    multi: [4096]bool = @splat(false),
 };
 
 fn spanBuildConsts(f: *IRFn, c: *SpanConsts) void {
@@ -7171,8 +7209,8 @@ fn spanIndexExpr(b: *const IRBlock, v: u16, out_scale: *u64, out_sym: *u16, out_
 const LinForm = struct {
     k: i64 = 0,
     n: u8 = 0,
-    vs: [8]u16 = .{0} ** 8,
-    cs: [8]i64 = .{0} ** 8,
+    vs: [8]u16 = @splat(0),
+    cs: [8]i64 = @splat(0),
 };
 
 fn spanFormAdd(dst: *LinForm, src: *const LinForm, mul: i64) bool {
@@ -7203,7 +7241,7 @@ fn spanFormAdd(dst: *LinForm, src: *const LinForm, mul: i64) bool {
 /// adds cannot turn one access into quadratic work.
 fn spanFormOfAt(b: *const IRBlock, cs: *const SpanConsts, v: u16, at: usize, dst: *LinForm, mul: i64, depth: u8) bool {
     if (v == 0 or depth > 8) {
-        if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPANX")) std.debug.print("F v={d} d={d}\n", .{ v, depth });
+        if ((util.getEnv("LIR_OPTDBG_SPANX") != null)) std.debug.print("F v={d} d={d}\n", .{ v, depth });
         return false;
     }
     const d = spanDefBefore(b, v, at) orelse {
@@ -7244,7 +7282,7 @@ fn spanFormOfAt(b: *const IRBlock, cs: *const SpanConsts, v: u16, at: usize, dst
             var c: i64 = 0;
             const other: u16 = if (spanConstOfAt(cs, d.src2, &c)) d.src1 else if (spanConstOfAt(cs, d.src1, &c)) d.src2 else return false;
             if (c < 0 or c > 1 << 20) {
-                if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPANZ")) std.debug.print("MULC c={d}\n", .{c});
+                if ((util.getEnv("LIR_OPTDBG_SPANZ") != null)) std.debug.print("MULC c={d}\n", .{c});
                 return false;
             }
             return spanFormOfAt(b, cs, other, at, dst, mul *% c, depth + 1);
@@ -7337,7 +7375,7 @@ fn spanCoalesceFn(f: *IRFn) bool {
     const MAX_RUN: usize = 8;
     var cs: SpanConsts = .{};
     spanBuildConsts(f, &cs);
-    if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) std.debug.print("SPAN enter blocks={d} term0={s}\n", .{ f.block_count, @tagName(f.blocks[0].insts[f.blocks[0].inst_count - 1].op) });
+    if ((util.getEnv("LIR_OPTDBG_SPAN") != null)) std.debug.print("SPAN enter blocks={d} term0={s}\n", .{ f.block_count, @tagName(f.blocks[0].insts[f.blocks[0].inst_count - 1].op) });
 
     for (0..f.block_count) |bi| {
         const b = &f.blocks[bi];
@@ -7348,7 +7386,7 @@ fn spanCoalesceFn(f: *IRFn) bool {
             var first = LinForm{};
             if (!spanFormOfAt(b, &cs, b.insts[ai].src1, ai, &first, 1, 0)) continue;
 
-            if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) std.debug.print("SPAN cand ai={d} ok\n", .{ai});
+            if ((util.getEnv("LIR_OPTDBG_SPAN") != null)) std.debug.print("SPAN cand ai={d} ok\n", .{ai});
             var run: [MAX_RUN]usize = undefined;
             var run_n: usize = 0;
             run[0] = ai;
@@ -7364,11 +7402,11 @@ fn spanCoalesceFn(f: *IRFn) bool {
                 if (wn != w0 or nxt.unchecked_access) break;
                 var nf = LinForm{};
                 if (!spanFormOfAt(b, &cs, nxt.src1, jj, &nf, 1, 0)) {
-                    if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) std.debug.print("SPAN nf_fail jj={d}\n", .{jj});
+                    if ((util.getEnv("LIR_OPTDBG_SPAN") != null)) std.debug.print("SPAN nf_fail jj={d}\n", .{jj});
                     break;
                 }
                 if (!spanFormsAdjacent(&prev, &nf, @intCast(w0))) {
-                    if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) {
+                    if ((util.getEnv("LIR_OPTDBG_SPAN") != null)) {
                         std.debug.print("SPAN notadjacent jj={d} prevk={d} nfk={d} prevn={d} nfn={d}\n", .{ jj, prev.k, nf.k, prev.n, nf.n });
                         std.debug.print("  prev:", .{});
                         for (prev.vs[0..prev.n], prev.cs[0..prev.n]) |v, c| std.debug.print(" {d}*{d}", .{ v, c });
@@ -7382,7 +7420,7 @@ fn spanCoalesceFn(f: *IRFn) bool {
                 run_n += 1;
                 prev = nf;
             }
-            if (std.process.hasEnvVarConstant("LIR_OPTDBG_SPAN")) {
+            if ((util.getEnv("LIR_OPTDBG_SPAN") != null)) {
                 std.debug.print("SPAN run ai={d} n={d} k={d}\n  f:", .{ ai, run_n, first.k });
                 for (first.vs[0..first.n], first.cs[0..first.n]) |v, c| std.debug.print(" {d}*{d}", .{ v, c });
                 std.debug.print("\n", .{});
@@ -7579,16 +7617,16 @@ const HOIST_MAX_NB_INSTS: usize = 48;
 /// Definition census of the function: how often each vreg is written, plus the
 /// (block, index) of its last definition — only meaningful when `cnt == 1`.
 const bhDefs = struct {
-    cnt: [MAX_TRACKED_VREGS]u32 = .{0} ** MAX_TRACKED_VREGS,
-    blk: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS,
-    idx: [MAX_TRACKED_VREGS]u16 = .{0} ** MAX_TRACKED_VREGS,
+    cnt: [MAX_TRACKED_VREGS]u32 = @splat(0),
+    blk: [MAX_TRACKED_VREGS]u16 = @splat(0),
+    idx: [MAX_TRACKED_VREGS]u16 = @splat(0),
 };
 
 /// Constant values of single-definition vregs, folded along the reverse
 /// postorder so operands are resolved before their users.
 const bhConsts = struct {
-    known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS,
-    val: [MAX_TRACKED_VREGS]i64 = .{0} ** MAX_TRACKED_VREGS,
+    known: [MAX_TRACKED_VREGS]bool = @splat(false),
+    val: [MAX_TRACKED_VREGS]i64 = @splat(0),
 };
 
 /// A bound, an offset part or a length: `v == 0` means the constant `val`,
@@ -7830,7 +7868,7 @@ fn bfIsBaseAlias(v: u16, aliases: *const [MAX_TRACKED_VREGS]bool) bool {
 }
 
 fn bfHasInvalidatingCallBefore(f: *const IRFn, cfg: *const CFGInfo, block: u16) bool {
-    var can_reach: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var can_reach: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var stack: [MAX_BLOCKS_PER_FN]u16 = undefined;
     var sp: usize = 0;
     can_reach[block] = true;
@@ -7863,7 +7901,7 @@ fn bfHasInvalidatingCallBefore(f: *const IRFn, cfg: *const CFGInfo, block: u16) 
 fn bfBaseEscapesBeforeLoop(f: *const IRFn, cfg: *const CFGInfo, block: u16, base: u16) bool {
     if (block >= f.block_count or base == 0 or base >= MAX_TRACKED_VREGS) return true;
 
-    var can_reach: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var can_reach: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var stack: [MAX_BLOCKS_PER_FN]u16 = undefined;
     var sp: usize = 0;
     can_reach[block] = true;
@@ -7885,7 +7923,7 @@ fn bfBaseEscapesBeforeLoop(f: *const IRFn, cfg: *const CFGInfo, block: u16, base
     // bounded fixpoint fails closed rather than treating an untraced value as
     // non-aliasing. This catches a base pointer hidden behind a copy/phi before
     // it is published to a thread, global store, or retaining builtin.
-    var aliases: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    var aliases: [MAX_TRACKED_VREGS]bool = @splat(false);
     aliases[base] = true;
     var changed = true;
     var round: u32 = 0;
@@ -8135,7 +8173,7 @@ fn bfTryLowerConstantByteFillLoop(
     // Every value produced only by the loop must be dead after it. The initial
     // value of `iv` is allowed in the entry block, where it controls the first
     // condition; it must not escape to a later block.
-    var body_defs: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+    var body_defs: [MAX_TRACKED_VREGS]bool = @splat(false);
     for (0..body_term_idx) |ii| {
         const d = body.insts[ii].dest;
         if (d == 0) continue;
@@ -8533,7 +8571,7 @@ fn bhUniquePreheader(
 const bhEnclosing = struct {
     header: u16 = 0,
     pre: u16 = 0,
-    in_set: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN,
+    in_set: [MAX_BLOCKS_PER_FN]bool = @splat(false),
     n: usize = 0,
 };
 
@@ -8810,7 +8848,7 @@ fn bhTryLoop(
     if (h >= f.block_count or back_src >= f.block_count) return false;
 
     // ── 1. the natural loop ───────────────────────────────────────────────
-    var in_loop: [MAX_BLOCKS_PER_FN]bool = .{false} ** MAX_BLOCKS_PER_FN;
+    var in_loop: [MAX_BLOCKS_PER_FN]bool = @splat(false);
     var loop_blocks: [MAX_BLOCKS_PER_FN]u16 = undefined;
     var loop_n: usize = 0;
     in_loop[h] = true;
@@ -9175,7 +9213,7 @@ fn bhTryLoop(
     const Group = struct { base: u16, off: bhSpanOffset, width: i64, reaches_last: bool };
     var groups: [HOIST_MAX_GROUPS]Group = undefined;
     var group_n: usize = 0;
-    var site_group: [HOIST_MAX_SITES]i32 = .{-1} ** HOIST_MAX_SITES;
+    var site_group: [HOIST_MAX_SITES]i32 = @splat(-1);
     for (sites[0..site_n], 0..) |s, si| {
         ctx.site = s.b;
         const inst = f.blocks[s.b].insts[s.i];
@@ -9254,7 +9292,7 @@ fn bhTryLoop(
     // Drop the groups that never reach the header, and unmark their sites.
     {
         var w: usize = 0;
-        var remap: [HOIST_MAX_GROUPS]i32 = .{-1} ** HOIST_MAX_GROUPS;
+        var remap: [HOIST_MAX_GROUPS]i32 = @splat(-1);
         for (0..group_n) |g| {
             if (!groups[g].reaches_last) continue;
             remap[g] = @intCast(w);
@@ -9615,7 +9653,7 @@ fn growAliases(f: *const IRFn, a: *AliasBits) void {
     // and later `load_local`s reload the SAME block under fresh vregs. The
     // taint bitmap is monotone; a slot reused by an unrelated variable only
     // over-approximates, which disqualifies more frees, never fewer.
-    var taint: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var taint: SlotTaintBits = @splat(0);
     var iter: u32 = 0;
     while (iter < 32) : (iter += 1) {
         var changed = false;
@@ -9776,7 +9814,7 @@ fn slotTaint(t: *SlotTaintBits, s: u16) void {
 }
 
 fn whyRetainsEnabled() bool {
-    return std.process.hasEnvVarConstant("LIR_OPTDBG_WHY");
+    return (util.getEnv("LIR_OPTDBG_WHY") != null);
 }
 
 fn whyRet(fi: u32, reason: []const u8, op: []const u8, callee: i32, slot: i64) void {
@@ -9873,7 +9911,7 @@ fn fnRetainsArgs(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]b
     }
 
     // Slots whose address is taken anywhere in the function.
-    var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var addr_taken: SlotTaintBits = @splat(0);
     var bi_a: u32 = 0;
     while (bi_a < f.block_count) : (bi_a += 1) {
         const b_a = &f.blocks[bi_a];
@@ -9884,11 +9922,11 @@ fn fnRetainsArgs(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]b
         }
     }
 
-    var a: AliasBits = [_]u64{0} ** AliasWords;
+    var a: AliasBits = @splat(0);
     // Local struct literals of this function: the lowering of `S { ... }` is
     // call_malloc(struct_alloc) + field_store per field. An alias stored into
     // one of these merges the literal into the alias set instead of escaping.
-    var locals: AliasBits = [_]u64{0} ** AliasWords;
+    var locals: AliasBits = @splat(0);
     {
         var bl: u32 = 0;
         while (bl < f.block_count) : (bl += 1) {
@@ -9900,7 +9938,7 @@ fn fnRetainsArgs(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]b
             }
         }
     }
-    var taint: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var taint: SlotTaintBits = @splat(0);
 
     // Parameters arrive in local slots. Taint every parameter home slot (and
     // slot 0, the environment/argument slot of the closure conventions, which
@@ -10340,7 +10378,7 @@ fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
     var reachable: [ir.MAX_BLOCKS_PER_FN]bool = undefined;
     for (0..ir.MAX_BLOCKS_PER_FN) |b| {
         reachable[b] = false;
-        dom[b] = [_]u64{0} ** DomWords;
+        dom[b] = @splat(0);
     }
     collectPreds(f, &preds, &pred_cnt);
     // Reachability from the entry block.
@@ -10368,7 +10406,7 @@ fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
         }
     }
     for (0..f.block_count) |b| {
-        dom[b] = [_]u64{0} ** DomWords;
+        dom[b] = @splat(0);
         if (b != 0 and reachable[b]) {
             for (0..DomWords) |w| dom[b][w] = ~@as(u64, 0);
         }
@@ -10379,7 +10417,7 @@ fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
         var changed = false;
         for (1..f.block_count) |b| {
             if (!reachable[b]) continue;
-            var inter: DomBits = [_]u64{~@as(u64, 0)} ** DomWords;
+            var inter: DomBits = @splat(~@as(u64, 0));
             var any_pred = false;
             var pi: u8 = 0;
             while (pi < pred_cnt[b]) : (pi += 1) {
@@ -10406,7 +10444,7 @@ fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
 fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool, fresh_ret: *const [ir.MAX_FNS]bool) bool {
     if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return false;
     var changed = false;
-    var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var addr_taken: SlotTaintBits = @splat(0);
     var have_addr_taken = false;
     var dom: [ir.MAX_BLOCKS_PER_FN]DomBits = undefined;
     var have_dom = false;
@@ -10431,7 +10469,7 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool, fre
                 fresh_ret[@intCast(inst.callee_fn_idx)];
             if (!is_local_lit and !is_fresh_call) continue;
             if (inst.dest == 0) continue;
-            var a: AliasBits = [_]u64{0} ** AliasWords;
+            var a: AliasBits = @splat(0);
             aliasPut(&a, inst.dest);
             growAliases(f, &a);
             if (!have_addr_taken) {
@@ -10469,7 +10507,7 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool, fre
                         if (@as(u32, rb.inst_count) + 1 > MAX_INSTS_PER_BLOCK) continue;
                         var k: u16 = rb.inst_count;
                         while (k > rpos) : (k -= 1) rb.insts[k] = rb.insts[k - 1];
-                        var freeargs: [8]u16 = .{0} ** 8;
+                        var freeargs: [8]u16 = @splat(0);
                         freeargs[0] = inst.dest;
                         rb.insts[rpos] = .{ .op = .call_free, .args = freeargs, .arg_count = 1 };
                         rb.inst_count += 1;
@@ -10484,7 +10522,7 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool, fre
             if (@as(u32, b.inst_count) + 1 > MAX_INSTS_PER_BLOCK) continue;
             var k: u16 = b.inst_count;
             while (k > ins) : (k -= 1) b.insts[k] = b.insts[k - 1];
-            var args: [8]u16 = .{0} ** 8;
+            var args: [8]u16 = @splat(0);
             args[0] = inst.dest;
             b.insts[ins] = .{ .op = .call_free, .args = args, .arg_count = 1 };
             b.inst_count += 1;
@@ -10503,10 +10541,10 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool, fre
 /// with the literal set as the seed and `ret` allowed (returning the literal
 /// is the ownership transfer this classification is about, not an escape).
 fn fnFreshLiteralsEscape(f: *const IRFn, retains: *const [ir.MAX_FNS]bool) bool {
-    var a: AliasBits = [_]u64{0} ** AliasWords;
-    var locals: AliasBits = [_]u64{0} ** AliasWords;
-    var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
-    var taint: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var a: AliasBits = @splat(0);
+    var locals: AliasBits = @splat(0);
+    var addr_taken: SlotTaintBits = @splat(0);
+    var taint: SlotTaintBits = @splat(0);
     var bi: u32 = 0;
     while (bi < f.block_count) : (bi += 1) {
         const b = &f.blocks[bi];
@@ -10615,7 +10653,7 @@ fn fnReturnsFreshOnly(module: *const IRModule, fi: u32, retains: *const [ir.MAX_
     if (retains[fi]) return false; // conservative: callers already treat it as unsafe
     const f = &module.fns[fi];
     if (f.block_count == 0 or f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return false;
-    var lits: AliasBits = [_]u64{0} ** AliasWords;
+    var lits: AliasBits = @splat(0);
     var n_lits: u32 = 0;
     var bi: u32 = 0;
     while (bi < f.block_count) : (bi += 1) {
@@ -10645,7 +10683,7 @@ fn fnReturnsFreshOnly(module: *const IRModule, fi: u32, retains: *const [ir.MAX_
 }
 
 pub fn freeProvenLocalStructs(module: *IRModule) bool {
-    var retains = [_]bool{false} ** ir.MAX_FNS;
+    var retains: [ir.MAX_FNS]bool = @splat(false);
     var iter: u32 = 0;
     while (iter < 8) : (iter += 1) {
         var changed = false;
@@ -10663,12 +10701,12 @@ pub fn freeProvenLocalStructs(module: *IRModule) bool {
     // caller owns them from the call's return value onwards; without this
     // pass nothing in the language ever frees them (measured: the dominant
     // remaining leak on the training hot path, one result struct per slice).
-    var fresh_ret = [_]bool{false} ** ir.MAX_FNS;
+    var fresh_ret: [ir.MAX_FNS]bool = @splat(false);
     {
         var fk: u32 = 0;
         while (fk < module.fn_count) : (fk += 1) fresh_ret[fk] = fnReturnsFreshOnly(module, fk, &retains);
     }
-    const dbg = std.process.hasEnvVarConstant("LIR_OPTDBG_STRUCTS");
+    const dbg = (util.getEnv("LIR_OPTDBG_STRUCTS") != null);
     var any = false;
     var fj: u32 = 0;
     while (fj < module.fn_count) : (fj += 1) {

@@ -14,6 +14,7 @@ const ir_codegen_mod = @import("kor/native.zig");
 const c_backend_mod = @import("kor/bridge.zig");
 const wasm_backend_mod = @import("wasm_backend.zig");
 const ir_vm_mod = @import("kor/vm.zig");
+const nvptx_mod = @import("kor/nvptx.zig");
 
 pub const Target = target_mod.Target;
 pub const BackendKind = target_mod.BackendKind;
@@ -32,8 +33,90 @@ pub const BackendError = error{
     CCompilerNotFound,
     CrossCompilerNotFound,
     CCompileFailed,
+    /// A called `extern "C"` function on a backend with no linker to
+    /// resolve it against (native ELF, Wasm). The C11 backend links it.
+    UnsupportedExtern,
+    /// An extern signature the C11 bridge cannot represent in C.
+    UnsupportedExternSig,
+    /// `@wgmma_m64n32k16_f32_f16` outside the NVPTX backend.
+    UnsupportedWgmma,
+    /// Hopper cluster / DSMEM builtins outside the NVPTX backend.
+    UnsupportedDsemem,
+    /// IR the NVPTX emitter's documented subset cannot lower.
+    UnsupportedNvptx,
+    /// A function needs more virtual registers than the native backend's
+    /// fixed tables hold; truncating them would silently miscompile.
+    TooManyVregs,
     OutOfMemory,
 };
+
+fn moduleUsesWgmma(module: *const ir.IRModule) bool {
+    for (module.fns[0..module.fn_count]) |*f| {
+        for (f.blocks[0..f.block_count]) |*b| {
+            for (b.insts[0..b.inst_count]) |inst| {
+                if (inst.op == .call_wgmma_mma) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn moduleExceedsNativeVregs(module: *const ir.IRModule) bool {
+    for (module.fns[0..module.fn_count]) |*f| {
+        if (@as(usize, f.vreg_count) + 2 > ir_codegen_mod.MAX_VREGS) return true;
+    }
+    return false;
+}
+
+fn moduleUsesDsemem(module: *const ir.IRModule) bool {
+    for (module.fns[0..module.fn_count]) |*f| {
+        for (f.blocks[0..f.block_count]) |*b| {
+            for (b.insts[0..b.inst_count]) |inst| {
+                switch (inst.op) {
+                    .call_cluster_sync, .call_dsmem_map, .call_dsmem_store_f32, .call_dsmem_load_f32 => return true,
+                    else => {},
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// True when any call (direct or via a taken fn address) targets a body-less
+/// extern declaration. Declaring an extern fn and never calling it is fine
+/// on every backend; calling one needs a linker (C11) or a PTX extern decl.
+fn moduleCallsExtern(module: *const ir.IRModule) bool {
+    for (module.fns[0..module.fn_count]) |*f| {
+        for (f.blocks[0..f.block_count]) |*b| {
+            for (b.insts[0..b.inst_count]) |inst| {
+                const callee: ?i32 = switch (inst.op) {
+                    .call => blk: {
+                        if (inst.callee_fn_idx >= 0) break :blk inst.callee_fn_idx;
+                        const csrc = module.sourceFor(inst.fn_source_id, "");
+                        if (inst.fn_name_start > csrc.len or inst.fn_name_len > csrc.len - inst.fn_name_start) break :blk null;
+                        const cname = csrc[inst.fn_name_start..][0..inst.fn_name_len];
+                        var found: ?i32 = null;
+                        for (module.fns[0..module.fn_count], 0..) |*cf, ci| {
+                            const cfsrc = module.sourceFor(cf.source_id, "");
+                            if (cf.name_start > cfsrc.len or cf.name_len > cfsrc.len - cf.name_start) continue;
+                            if (std.mem.eql(u8, cfsrc[cf.name_start..][0..cf.name_len], cname)) {
+                                found = @intCast(ci);
+                                break;
+                            }
+                        }
+                        break :blk found;
+                    },
+                    .fn_addr => inst.callee_fn_idx,
+                    else => null,
+                };
+                if (callee) |ci| {
+                    if (ci >= 0 and @as(u32, @intCast(ci)) < module.fn_count and module.fns[@intCast(ci)].accel.is_extern) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 pub fn emitCSource(
     alloc: std.mem.Allocator,
@@ -42,6 +125,9 @@ pub fn emitCSource(
     target: Target,
 ) ![]u8 {
     if (!target.isSupported()) return error.UnsupportedTarget;
+    if (target.arch == .nvptx) return error.UnsupportedTarget;
+    if (moduleUsesWgmma(module)) return error.UnsupportedWgmma;
+    if (moduleUsesDsemem(module)) return error.UnsupportedDsemem;
     return try c_backend_mod.emitC(alloc, module, source, target);
 }
 
@@ -64,8 +150,17 @@ pub fn emitBinary(
 ) ![]u8 {
     if (!target.isSupported()) return error.UnsupportedTarget;
     const kind = target.resolveBackend(requested_backend);
+    if (target.arch == .nvptx) {
+        if (kind != .nvptx) return error.UnsupportedTarget;
+        return nvptx_mod.emitPtx(alloc, module, source);
+    }
+    if (kind != .nvptx and moduleUsesWgmma(module)) return error.UnsupportedWgmma;
+    if (kind != .nvptx and moduleUsesDsemem(module)) return error.UnsupportedDsemem;
     switch (kind) {
+        .nvptx => return error.UnsupportedTarget,
         .native_elf => {
+            if (moduleCallsExtern(module)) return error.UnsupportedExtern;
+            if (moduleExceedsNativeVregs(module)) return error.TooManyVregs;
             if (target.arch != .x86_64 or target.os != .linux) {
                 return error.UnsupportedTargetForNativeElf;
             }
@@ -91,6 +186,7 @@ pub fn emitBinary(
             if (!target.isWasm32Wasi()) {
                 return error.UnsupportedTargetForNativeWasm;
             }
+            if (moduleCallsExtern(module)) return error.UnsupportedExtern;
             return try wasm_backend_mod.emitWasm(alloc, module, source);
         },
         .c => {

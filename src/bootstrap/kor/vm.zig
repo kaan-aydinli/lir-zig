@@ -10,6 +10,18 @@ const builtin = @import("builtin");
 const ir = @import("ir.zig");
 const util = @import("../util.zig");
 
+/// Io.File has no public seek wrapper in Zig 0.17; the vtable entry is the
+/// only exposed route, so the VM's guest lseek goes through it.
+fn fileSeekTo(f: std.Io.File, off: u64) std.Io.File.SeekError!void {
+    const io = util.io();
+    return io.vtable.fileSeekTo(io.userdata, f, off);
+}
+
+fn fileSeekBy(f: std.Io.File, off: i64) std.Io.File.SeekError!void {
+    const io = util.io();
+    return io.vtable.fileSeekBy(io.userdata, f, off);
+}
+
 const IRModule = ir.IRModule;
 const IRFn = ir.IRFn;
 const IRInst = ir.IRInst;
@@ -110,22 +122,22 @@ const MapEntry = struct {
 };
 
 const VMArr = struct {
-    items: std.ArrayListUnmanaged(u64) = .{},
+    items: std.ArrayListUnmanaged(u64) = .empty,
     freed: bool = false,
 };
 
 const VMMap = struct {
     str_keys: bool = false,
-    entries: std.ArrayListUnmanaged(MapEntry) = .{},
+    entries: std.ArrayListUnmanaged(MapEntry) = .empty,
     count: usize = 0,
     freed: bool = false,
 };
 
 const VMChan = struct {
-    mutex: std.Thread.Mutex = .{},
-    not_empty: std.Thread.Condition = .{},
-    not_full: std.Thread.Condition = .{},
-    buf: std.ArrayListUnmanaged(u64) = .{},
+    mutex: std.Io.Mutex = .init,
+    not_empty: std.Io.Condition = .init,
+    not_full: std.Io.Condition = .init,
+    buf: std.ArrayListUnmanaged(u64) = .empty,
     cap: usize = 1,
     closed: bool = false,
 };
@@ -141,12 +153,12 @@ const VMThread = struct {
     thread: std.Thread,
     exit_val: i64 = 0,
     joined: bool = false,
-    join_mutex: std.Thread.Mutex = .{},
+    join_mutex: std.Io.Mutex = .init,
     stack: VMStack = .{ .base_addr = 0, .active = false },
 };
 
 const OpenFile = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     open: bool = true,
 };
 
@@ -165,29 +177,33 @@ pub const VMState = struct {
     source: []const u8,
 
     // Read-only interned strings buffer ([len:u64][bytes][NUL])
-    rodata: std.ArrayListUnmanaged(u8) = .{},
-    str_vaddrs: [512]u64 = .{0} ** 512,
+    rodata: std.ArrayListUnmanaged(u8) = .empty,
+    str_vaddrs: [512]u64 = @splat(0),
 
     // Each guest thread owns a disjoint 2 MiB virtual stack slot. `stack_mem`
     // backs the main thread; spawned stacks are owned by their VMThread.
-    stack_mem: std.ArrayListUnmanaged(u8) = .{},
+    stack_mem: std.ArrayListUnmanaged(u8) = .empty,
     main_stack: VMStack = .{},
     next_stack_slot: usize = 1,
 
     // Heap allocations
-    mem_lock: std.Thread.Mutex = .{},
-    heap_allocs: std.ArrayListUnmanaged(HeapAlloc) = .{},
+    mem_lock: std.Io.Mutex = .init,
+    heap_allocs: std.ArrayListUnmanaged(HeapAlloc) = .empty,
     next_heap_addr: u64 = HEAP_BASE,
 
     // Arrays, maps, channels, mutexes, threads
-    arrays: std.ArrayListUnmanaged(VMArr) = .{},
-    maps: std.ArrayListUnmanaged(VMMap) = .{},
-    chans: std.ArrayListUnmanaged(*VMChan) = .{},
-    mutexes: std.ArrayListUnmanaged(*std.Thread.Mutex) = .{},
-    threads: std.ArrayListUnmanaged(*VMThread) = .{},
+    arrays: std.ArrayListUnmanaged(VMArr) = .empty,
+    maps: std.ArrayListUnmanaged(VMMap) = .empty,
+    chans: std.ArrayListUnmanaged(*VMChan) = .empty,
+    mutexes: std.ArrayListUnmanaged(*std.Io.Mutex) = .empty,
+    threads: std.ArrayListUnmanaged(*VMThread) = .empty,
 
     // Virtual file descriptors (0,1,2 reserved for stdio)
-    files: std.ArrayListUnmanaged(?std.fs.File) = .{},
+    files: std.ArrayListUnmanaged(?std.Io.File) = .empty,
+    /// Current offset of each guest fd (index-aligned with `files`).
+    /// Io.File has no getPos() in Zig 0.17, so the VM tracks the offset it
+    /// itself moves through read/write/seek; pread/pwrite leave it alone.
+    file_pos: std.ArrayListUnmanaged(u64) = .empty,
 
     // Instructions executed so far (deterministic: no wall-clock involved)
     steps: u64 = 0,
@@ -212,13 +228,13 @@ pub const VMState = struct {
     capture_io: bool = false,
     has_exited: bool = false,
     exit_code: i64 = 0,
-    io_lock: std.Thread.Mutex = .{},
-    out_buf: std.ArrayListUnmanaged(u8) = .{},
-    err_buf: std.ArrayListUnmanaged(u8) = .{},
+    io_lock: std.Io.Mutex = .init,
+    out_buf: std.ArrayListUnmanaged(u8) = .empty,
+    err_buf: std.ArrayListUnmanaged(u8) = .empty,
 
     // Monotonic timer start
     start_ns: i128 = 0,
-    fn_addr_taken: [ir.MAX_FNS]bool = .{false} ** ir.MAX_FNS,
+    fn_addr_taken: [ir.MAX_FNS]bool = @splat(false),
 
     pub fn init(alloc: std.mem.Allocator, module: *const IRModule, source: []const u8) !*VMState {
         const self = try alloc.create(VMState);
@@ -226,7 +242,7 @@ pub const VMState = struct {
             .alloc = alloc,
             .module = module,
             .source = source,
-            .start_ns = std.time.nanoTimestamp(),
+            .start_ns = (std.Io.Clock.now(.awake, util.io()).nanoseconds),
             .heap_canary_key = util.randomU64(),
         };
         errdefer self.deinit();
@@ -241,7 +257,9 @@ pub const VMState = struct {
             return error.InvalidFunction;
         }
         for (module.fns[0..module.fn_count]) |*mf| {
-            if (mf.block_count == 0 or mf.block_count > mf.blocks.len or
+            // Body-less extern declarations have zero blocks by design;
+            // calling one traps in the .call arm before any block runs.
+            if ((mf.block_count == 0 and !mf.accel.is_extern) or mf.block_count > mf.blocks.len or
                 mf.param_count > mf.param_slots.len or mf.vreg_count == 0)
             {
                 return error.InvalidFunction;
@@ -337,6 +355,9 @@ pub const VMState = struct {
         try self.files.append(alloc, null);
         try self.files.append(alloc, null);
         try self.files.append(alloc, null);
+        try self.file_pos.append(alloc, 0);
+        try self.file_pos.append(alloc, 0);
+        try self.file_pos.append(alloc, 0);
         return self;
     }
 
@@ -346,19 +367,19 @@ pub const VMState = struct {
         // stable, before freeing any VM state those threads can still touch.
         var thread_idx: usize = 0;
         while (true) {
-            self.mem_lock.lock();
+            self.mem_lock.lockUncancelable(util.io());
             if (thread_idx >= self.threads.items.len) {
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 break;
             }
             const th = self.threads.items[thread_idx];
-            self.mem_lock.unlock();
-            th.join_mutex.lock();
+            self.mem_lock.unlock(util.io());
+            th.join_mutex.lockUncancelable(util.io());
             if (!th.joined) {
                 th.thread.join();
                 th.joined = true;
             }
-            th.join_mutex.unlock();
+            th.join_mutex.unlock(util.io());
             thread_idx += 1;
         }
         for (self.threads.items) |th| {
@@ -367,9 +388,10 @@ pub const VMState = struct {
         }
         self.threads.deinit(self.alloc);
         for (self.files.items) |mf| {
-            if (mf) |f| f.close();
+            if (mf) |f| f.close(util.io());
         }
         self.files.deinit(self.alloc);
+        self.file_pos.deinit(self.alloc);
         for (self.heap_allocs.items) |*ha| {
             if (!ha.freed) @memset(ha.data, 0);
             self.alloc.free(ha.data);
@@ -400,8 +422,8 @@ pub const VMState = struct {
 
     fn writeOut(self: *VMState, s: []const u8) void {
         if (self.capture_io) {
-            self.io_lock.lock();
-            defer self.io_lock.unlock();
+            self.io_lock.lockUncancelable(util.io());
+            defer self.io_lock.unlock(util.io());
             self.out_buf.appendSlice(self.alloc, s) catch {};
         } else {
             util.printStr(s);
@@ -410,8 +432,8 @@ pub const VMState = struct {
 
     fn writeErr(self: *VMState, s: []const u8) void {
         if (self.capture_io) {
-            self.io_lock.lock();
-            defer self.io_lock.unlock();
+            self.io_lock.lockUncancelable(util.io());
+            defer self.io_lock.unlock(util.io());
             self.err_buf.appendSlice(self.alloc, s) catch {};
         } else {
             util.printErr(s);
@@ -453,8 +475,8 @@ pub const VMState = struct {
         @memset(buf, 0);
         std.mem.writeInt(u64, buf[0..8], sz_u64, .little);
         std.mem.writeInt(u64, buf[8 + sz .. 16 + sz][0..8], self.heap_canary_key ^ CANARY_COOKIE ^ sz_u64, .little);
-        self.mem_lock.lock();
-        defer self.mem_lock.unlock();
+        self.mem_lock.lockUncancelable(util.io());
+        defer self.mem_lock.unlock(util.io());
         const alloc_end = std.math.add(u64, self.next_heap_addr, total_u64) catch return error.OutOfMemory;
         const next_addr = std.math.add(u64, self.next_heap_addr, stride) catch return error.OutOfMemory;
         const payload_addr = std.math.add(u64, self.next_heap_addr, 8) catch return error.OutOfMemory;
@@ -484,8 +506,8 @@ pub const VMState = struct {
     pub fn freeHeap(self: *VMState, ptr: u64) VMError!void {
         if (ptr == 0) return;
         if (ptr < HEAP_BASE or ptr >= 0x8000_0000_0000) return error.MemoryFault;
-        self.mem_lock.lock();
-        defer self.mem_lock.unlock();
+        self.mem_lock.lockUncancelable(util.io());
+        defer self.mem_lock.unlock(util.io());
         if (findHeapAllocIdx(self.heap_allocs.items, ptr)) |idx| {
             const ha = &self.heap_allocs.items[idx];
             if (ptr == ha.addr + 8) {
@@ -515,8 +537,8 @@ pub const VMState = struct {
             return self.rodata.items[off..][0..size];
         }
         if (ptr >= STACK_BASE and ptr < HEAP_BASE) {
-            self.mem_lock.lock();
-            defer self.mem_lock.unlock();
+            self.mem_lock.lockUncancelable(util.io());
+            defer self.mem_lock.unlock(util.io());
             if (stackSlice(&self.main_stack, ptr, size)) |slice| return slice;
             for (self.threads.items) |th| {
                 if (stackSlice(&th.stack, ptr, size)) |slice| return slice;
@@ -524,8 +546,8 @@ pub const VMState = struct {
             return error.MemoryFault;
         }
         if (ptr >= HEAP_BASE and ptr < ARRAY_TAG) {
-            self.mem_lock.lock();
-            defer self.mem_lock.unlock();
+            self.mem_lock.lockUncancelable(util.io());
+            defer self.mem_lock.unlock(util.io());
             if (findHeapAllocIdx(self.heap_allocs.items, ptr)) |idx| {
                 const ha = self.heap_allocs.items[idx];
                 const visible_len = std.math.add(usize, 8, ha.payload_size) catch return error.MemoryFault;
@@ -568,6 +590,24 @@ pub const VMState = struct {
 
     inline fn storeF64(self: *VMState, base: u64, index: usize, v: f64) VMError!void {
         try self.writeU64(base + index * 8, @bitCast(v));
+    }
+
+    /// @vnni_dot_u8_i8 reference: exact i32 sum of (u8)x[i] * (i8)w[i] over
+    /// [0, n), returned sign-extended in a u64 vreg. Accumulation wraps in
+    /// i32 exactly like the hardware `vpdpbusd` accumulator, so the VM, the
+    /// AVX-512_VNNI blob and the scalar blob agree bit for bit. n < 0 traps;
+    /// out-of-range buffers fault through the checked byte readers.
+    fn vnniDotU8I8(self: *VMState, x: u64, w: u64, n_in: i64) VMError!u64 {
+        if (n_in < 0) return error.Trap;
+        const n: usize = @intCast(n_in);
+        var acc: i32 = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const xv: u8 = try self.readU8(x + @as(u64, @intCast(i)));
+            const wv: i8 = @bitCast(try self.readU8(w + @as(u64, @intCast(i))));
+            acc +%= @as(i32, xv) *% @as(i32, wv);
+        }
+        return @bitCast(@as(i64, acc));
     }
 
     /// @gemm_f64 reference: C[m,n] = beta*C + op(A)@op(B).
@@ -1206,7 +1246,7 @@ pub const VMState = struct {
             }
         }
         if (ptr >= HEAP_BASE and ptr < ARRAY_TAG) {
-            self.mem_lock.lock();
+            self.mem_lock.lockUncancelable(util.io());
             const maybe_str: ?[]const u8 = blk_hstr: {
                 if (findHeapAllocIdx(self.heap_allocs.items, ptr)) |idx| {
                     const ha = self.heap_allocs.items[idx];
@@ -1226,7 +1266,7 @@ pub const VMState = struct {
                 }
                 break :blk_hstr null;
             };
-            self.mem_lock.unlock();
+            self.mem_lock.unlock(util.io());
             if (maybe_str) |s| return s;
         }
         var len: usize = 0;
@@ -1251,8 +1291,8 @@ pub const VMState = struct {
         const p = try self.allocHeap(@intCast(payload_size));
         errdefer self.freeHeap(p) catch {};
         // Overwrite the 8-byte header at p - 8 with exact string byte length.
-        self.mem_lock.lock();
-        defer self.mem_lock.unlock();
+        self.mem_lock.lockUncancelable(util.io());
+        defer self.mem_lock.unlock(util.io());
         if (findHeapAllocIdx(self.heap_allocs.items, p)) |idx| {
             const ha = self.heap_allocs.items[idx];
             if (p == ha.addr + 8 and ha.payload_size == payload_size and ha.data.len == expected_len) {
@@ -1271,9 +1311,9 @@ pub const VMState = struct {
         if (self.max_wall_ms == 0) self.max_wall_ms = DEFAULT_MAX_WALL_MS;
         const main_fi = self.findFn("main") orelse return error.MissingMain;
         defer {
-            self.mem_lock.lock();
+            self.mem_lock.lockUncancelable(util.io());
             self.main_stack.active = false;
-            self.mem_lock.unlock();
+            self.mem_lock.unlock(util.io());
         }
         const res = self.callFn(main_fi, &[_]u64{}, 0, &self.main_stack) catch |err| {
             if (err == error.Exit) return self.exit_code;
@@ -1286,9 +1326,9 @@ pub const VMState = struct {
     fn execThreadEntry(self: *VMState, fi: u32, arg: u64, th: *VMThread) void {
         const args = [_]u64{arg};
         th.exit_val = self.callFn(fi, &args, 0, &th.stack) catch 0;
-        self.mem_lock.lock();
+        self.mem_lock.lockUncancelable(util.io());
         th.stack.active = false;
-        self.mem_lock.unlock();
+        self.mem_lock.unlock(util.io());
     }
 
     fn callFn(self: *VMState, fi: u32, args: []const u64, depth: u32, stack: *VMStack) VMError!i64 {
@@ -1313,29 +1353,29 @@ pub const VMState = struct {
         @memset(locals, 0);
 
         // Reserve virtual stack frame for addr_of / alloca
-        self.mem_lock.lock();
+        self.mem_lock.lockUncancelable(util.io());
         const saved_stack_top = stack.top;
         const stack_end = std.math.add(usize, stack.top, frame_bytes) catch {
-            self.mem_lock.unlock();
+            self.mem_lock.unlock(util.io());
             return error.StackOverflow;
         };
         if (stack_end > stack.data.len) {
-            self.mem_lock.unlock();
+            self.mem_lock.unlock(util.io());
             return error.StackOverflow;
         }
         const frame_base_off = stack.top;
         const frame_base_vaddr = std.math.add(u64, stack.base_addr, @as(u64, @intCast(stack.top))) catch {
-            self.mem_lock.unlock();
+            self.mem_lock.unlock(util.io());
             return error.StackOverflow;
         };
         stack.top = stack_end;
         @memset(stack.data[frame_base_off..][0..frame_bytes], 0);
-        self.mem_lock.unlock();
+        self.mem_lock.unlock(util.io());
         defer {
-            self.mem_lock.lock();
+            self.mem_lock.lockUncancelable(util.io());
             @memset(stack.data[frame_base_off..][0..frame_bytes], 0);
             stack.top = saved_stack_top;
-            self.mem_lock.unlock();
+            self.mem_lock.unlock(util.io());
         }
 
         // Bind incoming parameters
@@ -1383,7 +1423,7 @@ pub const VMState = struct {
                 self.steps += 1;
                 if (self.steps >= self.max_steps) return error.StepLimitExceeded;
                 if (self.steps & 0xFFF == 0) {
-                    const elapsed_ns = std.time.nanoTimestamp() - self.start_ns;
+                    const elapsed_ns = (std.Io.Clock.now(.awake, util.io()).nanoseconds) - self.start_ns;
                     const elapsed_ms: u64 = if (elapsed_ns <= 0) 0 else @intCast(@min(@divTrunc(elapsed_ns, std.time.ns_per_ms), std.math.maxInt(u64)));
                     if (elapsed_ms >= self.max_wall_ms) return error.WallTimeExceeded;
                 }
@@ -1428,6 +1468,16 @@ pub const VMState = struct {
                     // not to be fast - and every access goes through
                     // readU64/writeU64, so an out-of-range buffer traps in the
                     // VM exactly where the native kernel's span check traps.
+                    .call_vnni_dot => vregs[inst.dest] = try self.vnniDotU8I8(
+                        vregs[inst.args[0]],
+                        vregs[inst.args[1]],
+                        @bitCast(vregs[inst.args[2]]),
+                    ),
+                    // @wgmma is NVPTX-only by construction (the host backends
+                    // reject it at compile time); reaching it here means a
+                    // hand-built module, and the honest answer is a trap,
+                    // never a fabricated fragment computation.
+                    .call_wgmma_mma, .call_cluster_sync, .call_dsmem_map, .call_dsmem_store_f32, .call_dsmem_load_f32 => return error.Trap,
                     .gemm_f64 => vregs[inst.dest] = try self.gemmF64(
                         vregs[inst.args[0]],
                         vregs[inst.args[1]],
@@ -1494,34 +1544,34 @@ pub const VMState = struct {
                     .alloca => {
                         const base_slot_addr = frame_base_vaddr + (if (inst.slot > 0) @as(u64, inst.slot) - 1 else 0) * 8;
                         // Extra bytes beyond total_locals? Reserve from stack arena cleanly!
-                        self.mem_lock.lock();
+                        self.mem_lock.lockUncancelable(util.io());
                         const requested: u64 = @intCast(@max(inst.imm, 8));
                         if (requested > @as(u64, @intCast(std.math.maxInt(usize)))) {
-                            self.mem_lock.unlock();
+                            self.mem_lock.unlock(util.io());
                             return error.StackOverflow;
                         }
                         const sz: usize = @intCast(requested);
                         const rounded = std.math.add(usize, sz, 15) catch {
-                            self.mem_lock.unlock();
+                            self.mem_lock.unlock(util.io());
                             return error.StackOverflow;
                         };
                         const aligned = rounded & ~@as(usize, 15);
                         const alloca_end = std.math.add(usize, stack.top, aligned) catch {
-                            self.mem_lock.unlock();
+                            self.mem_lock.unlock(util.io());
                             return error.StackOverflow;
                         };
                         if (alloca_end > stack.data.len) {
-                            self.mem_lock.unlock();
+                            self.mem_lock.unlock(util.io());
                             return error.StackOverflow;
                         }
                         const a_off = stack.top;
                         const a_vaddr = std.math.add(u64, stack.base_addr, @as(u64, @intCast(stack.top))) catch {
-                            self.mem_lock.unlock();
+                            self.mem_lock.unlock(util.io());
                             return error.StackOverflow;
                         };
                         stack.top = alloca_end;
                         @memset(stack.data[a_off..][0..aligned], 0);
-                        self.mem_lock.unlock();
+                        self.mem_lock.unlock(util.io());
                         _ = base_slot_addr;
                         vregs[inst.dest] = a_vaddr;
                     },
@@ -1663,6 +1713,10 @@ pub const VMState = struct {
                             const cname = csrc[inst.fn_name_start..][0..inst.fn_name_len];
                             break :blk_c self.findFn(cname) orelse return error.InvalidFunction;
                         };
+                        // An extern "C" callee has no IR body for the VM to
+                        // run; the C11 backend is the one that links it.
+                        // Trap loudly instead of returning a fabricated 0.
+                        if (self.module.fns[target_fi].accel.is_extern) return error.Trap;
                         const rv = try self.callFn(target_fi, cargs[0..inst.arg_count], depth + 1, stack);
                         if (inst.dest != 0) vregs[inst.dest] = @bitCast(rv);
                     },
@@ -1696,6 +1750,7 @@ pub const VMState = struct {
                         const target_fi: u32 = @intCast(target - FN_TAG);
                         if (!self.fn_addr_taken[target_fi]) return error.MemoryFault;
                         const target_fn = &self.module.fns[target_fi];
+                        if (target_fn.accel.is_extern) return error.Trap;
                         if (target_fn.param_count != inst.arg_count) return error.MemoryFault;
                         var cargs: [8]u64 = undefined;
                         for (0..inst.arg_count) |ai| cargs[ai] = vregs[inst.args[ai]];
@@ -1889,7 +1944,7 @@ pub const VMState = struct {
                 if (n_i < 0) return error.Trap;
                 if (n_i > 0) {
                     const dst = try self.resolveSlice(vregs[inst.args[0]], @intCast(n_i), true);
-                    std.crypto.utils.secureZero(u8, dst);
+                    @memset(dst, 0);
                 }
             },
             .call_const_time_eq => {
@@ -1930,7 +1985,7 @@ pub const VMState = struct {
                 if (n_i < 0) return error.Trap;
                 if (n_i > 0) {
                     const dst = try self.resolveSlice(vregs[inst.args[0]], @intCast(n_i), true);
-                    std.crypto.random.bytes(dst);
+                    std.Io.random(util.io(), dst);
                 }
                 vregs[inst.dest] = vregs[inst.args[1]];
             },
@@ -2010,13 +2065,13 @@ pub const VMState = struct {
             .call_string_split => {
                 const s = try self.readLirString(vregs[inst.args[0]]);
                 const delim = try self.readLirString(vregs[inst.args[1]]);
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 const arr_idx = self.arrays.items.len;
                 self.arrays.append(self.alloc, .{}) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     return error.OutOfMemory;
                 };
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 if (delim.len == 0) {
                     const sp = try self.allocLirString(s);
                     try self.arrays.items[arr_idx].items.append(self.alloc, sp);
@@ -2040,13 +2095,13 @@ pub const VMState = struct {
                 vregs[inst.dest] = @bitCast(iv);
             },
             .call_array_new => {
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 const id = self.arrays.items.len;
                 self.arrays.append(self.alloc, .{}) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     return error.OutOfMemory;
                 };
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 vregs[inst.dest] = ARRAY_TAG + id;
             },
             .call_array_push => {
@@ -2077,13 +2132,13 @@ pub const VMState = struct {
             },
             .call_map_new => {
                 const flags = if (inst.arg_count >= 1) vregs[inst.args[0]] else 0;
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 const id = self.maps.items.len;
                 self.maps.append(self.alloc, .{ .str_keys = (flags & 1) != 0 }) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     return error.OutOfMemory;
                 };
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 vregs[inst.dest] = MAP_TAG + id;
             },
             .call_map_set => {
@@ -2204,68 +2259,68 @@ pub const VMState = struct {
                 const cap: usize = @intCast(@max(@as(i64, @bitCast(if (inst.arg_count >= 1) vregs[inst.args[0]] else 1)), 1));
                 const ch = try self.alloc.create(VMChan);
                 ch.* = .{ .cap = cap };
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 const id = self.chans.items.len;
                 self.chans.append(self.alloc, ch) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     return error.OutOfMemory;
                 };
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 vregs[inst.dest] = CHAN_TAG + id;
             },
             .call_chan_send => {
                 const id = try self.checkChanId(vregs[inst.args[0]]);
                 const ch = self.chans.items[id];
-                ch.mutex.lock();
-                defer ch.mutex.unlock();
-                while (!ch.closed and ch.buf.items.len >= ch.cap) ch.not_full.wait(&ch.mutex);
+                ch.mutex.lockUncancelable(util.io());
+                defer ch.mutex.unlock(util.io());
+                while (!ch.closed and ch.buf.items.len >= ch.cap) ch.not_full.wait(util.io(), &ch.mutex) catch {};
                 if (!ch.closed) {
                     try ch.buf.append(self.alloc, vregs[inst.args[1]]);
-                    ch.not_empty.signal();
+                    ch.not_empty.signal(util.io());
                 }
             },
             .call_chan_recv => {
                 const id = try self.checkChanId(vregs[inst.args[0]]);
                 const ch = self.chans.items[id];
-                ch.mutex.lock();
-                defer ch.mutex.unlock();
-                while (!ch.closed and ch.buf.items.len == 0) ch.not_empty.wait(&ch.mutex);
+                ch.mutex.lockUncancelable(util.io());
+                defer ch.mutex.unlock(util.io());
+                while (!ch.closed and ch.buf.items.len == 0) ch.not_empty.wait(util.io(), &ch.mutex) catch {};
                 if (ch.buf.items.len == 0) {
                     vregs[inst.dest] = 0;
                 } else {
                     const val = ch.buf.orderedRemove(0);
-                    ch.not_full.signal();
+                    ch.not_full.signal(util.io());
                     vregs[inst.dest] = val;
                 }
             },
             .call_chan_close => {
                 const id = try self.checkChanId(vregs[inst.args[0]]);
                 const ch = self.chans.items[id];
-                ch.mutex.lock();
+                ch.mutex.lockUncancelable(util.io());
                 ch.closed = true;
-                ch.not_empty.broadcast();
-                ch.not_full.broadcast();
-                ch.mutex.unlock();
+                ch.not_empty.broadcast(util.io());
+                ch.not_full.broadcast(util.io());
+                ch.mutex.unlock(util.io());
             },
             .call_mutex_create => {
-                const mx = try self.alloc.create(std.Thread.Mutex);
-                mx.* = .{};
-                self.mem_lock.lock();
+                const mx = try self.alloc.create(std.Io.Mutex);
+                mx.* = .init;
+                self.mem_lock.lockUncancelable(util.io());
                 const id = self.mutexes.items.len;
                 self.mutexes.append(self.alloc, mx) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     return error.OutOfMemory;
                 };
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 vregs[inst.dest] = MUTEX_TAG + id;
             },
             .call_mutex_lock => {
                 const id = try self.checkMutexId(vregs[inst.args[0]]);
-                self.mutexes.items[id].lock();
+                self.mutexes.items[id].lockUncancelable(util.io());
             },
             .call_mutex_unlock => {
                 const id = try self.checkMutexId(vregs[inst.args[0]]);
-                self.mutexes.items[id].unlock();
+                self.mutexes.items[id].unlock(util.io());
             },
             .call_thread_create => {
                 const csrc = self.module.sourceFor(inst.fn_source_id, self.source);
@@ -2281,21 +2336,21 @@ pub const VMState = struct {
                     return error.OutOfMemory;
                 };
                 @memset(stack_data, 0);
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 if (self.next_stack_slot >= STACK_SLOT_COUNT) {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     self.alloc.free(stack_data);
                     self.alloc.destroy(th);
                     return error.OutOfMemory;
                 }
                 const slot_offset = std.math.mul(u64, @intCast(self.next_stack_slot), @as(u64, STACK_BYTES)) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     self.alloc.free(stack_data);
                     self.alloc.destroy(th);
                     return error.OutOfMemory;
                 };
                 const stack_base = std.math.add(u64, STACK_BASE, slot_offset) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     self.alloc.free(stack_data);
                     self.alloc.destroy(th);
                     return error.OutOfMemory;
@@ -2303,39 +2358,39 @@ pub const VMState = struct {
                 const id = self.threads.items.len;
                 th.stack = .{ .base_addr = stack_base, .data = stack_data };
                 self.threads.append(self.alloc, th) catch {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     self.alloc.free(stack_data);
                     self.alloc.destroy(th);
                     return error.OutOfMemory;
                 };
                 self.next_stack_slot += 1;
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 th.thread = std.Thread.spawn(.{}, VMState.execThreadEntry, .{ self, fi, vregs[inst.args[1]], th }) catch {
-                    self.mem_lock.lock();
+                    self.mem_lock.lockUncancelable(util.io());
                     th.stack.active = false;
-                    self.mem_lock.unlock();
-                    th.join_mutex.lock();
+                    self.mem_lock.unlock(util.io());
+                    th.join_mutex.lockUncancelable(util.io());
                     th.joined = true;
-                    th.join_mutex.unlock();
+                    th.join_mutex.unlock(util.io());
                     return error.Trap;
                 };
                 vregs[inst.dest] = @intCast(id + 1);
             },
             .call_thread_join => {
                 const tid = vregs[inst.args[0]];
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 if (tid == 0 or tid > self.threads.items.len) {
-                    self.mem_lock.unlock();
+                    self.mem_lock.unlock(util.io());
                     return error.Trap;
                 }
                 const th = self.threads.items[@intCast(tid - 1)];
-                self.mem_lock.unlock();
-                th.join_mutex.lock();
+                self.mem_lock.unlock(util.io());
+                th.join_mutex.lockUncancelable(util.io());
                 if (!th.joined) {
                     th.thread.join();
                     th.joined = true;
                 }
-                th.join_mutex.unlock();
+                th.join_mutex.unlock(util.io());
                 vregs[inst.dest] = @bitCast(th.exit_val);
             },
             .call_argc => vregs[inst.dest] = @intCast(self.prog_args.len),
@@ -2348,21 +2403,32 @@ pub const VMState = struct {
                 const key = try self.readLirString(vregs[inst.args[0]]);
                 if (key.len == 0) {
                     vregs[inst.dest] = try self.allocLirString("");
-                } else if (std.process.getEnvVarOwned(self.alloc, key)) |val| {
-                    defer self.alloc.free(val);
+                } else if (util.getEnv(key)) |val| {
                     vregs[inst.dest] = try self.allocLirString(val);
-                } else |_| {
+                } else {
                     vregs[inst.dest] = try self.allocLirString("");
                 }
             },
             .call_sleep_ms => {
                 const ms: i64 = @bitCast(vregs[inst.args[0]]);
-                if (ms > 0) std.time.sleep(@intCast(@as(u64, @intCast(ms)) * 1_000_000));
+                if (ms > 0) std.Io.sleep(util.io(), .fromMilliseconds(ms), .awake) catch {};
                 if (inst.dest != 0) vregs[inst.dest] = 0;
             },
             .call_time_ns => {
-                const diff: i128 = std.time.nanoTimestamp() - self.start_ns;
+                const diff: i128 = (std.Io.Clock.now(.awake, util.io()).nanoseconds) - self.start_ns;
                 vregs[inst.dest] = @intCast(@max(diff, 0));
+            },
+            .call_work_item_id => {
+                if (inst.dest != 0) vregs[inst.dest] = 0;
+            },
+            .call_local_id => {
+                if (inst.dest != 0) vregs[inst.dest] = 0;
+            },
+            .call_group_id => {
+                if (inst.dest != 0) vregs[inst.dest] = 0;
+            },
+            .call_barrier => {
+                if (inst.dest != 0) vregs[inst.dest] = 0;
             },
             .call_getpid => vregs[inst.dest] = util.sysGetPid(),
             .call_getppid => vregs[inst.dest] = 1,
@@ -2418,7 +2484,7 @@ pub const VMState = struct {
             },
             .call_unlink => {
                 const p = try self.readCString(vregs[inst.args[0]]);
-                std.fs.cwd().deleteFile(p) catch {
+                std.Io.Dir.cwd().deleteFile(util.io(), p) catch {
                     vregs[inst.dest] = @bitCast(@as(i64, -2));
                     return;
                 };
@@ -2427,7 +2493,7 @@ pub const VMState = struct {
             .call_mkdir => {
                 const p = try self.readCString(vregs[inst.args[0]]);
                 if (std.fs.path.isAbsolute(p)) {
-                    std.fs.makeDirAbsolute(p) catch |err| switch (err) {
+                    std.Io.Dir.createDirAbsolute(util.io(), p, .default_dir) catch |err| switch (err) {
                         error.PathAlreadyExists => {},
                         else => {
                             vregs[inst.dest] = @bitCast(@as(i64, -1));
@@ -2435,7 +2501,7 @@ pub const VMState = struct {
                         },
                     };
                 } else {
-                    std.fs.cwd().makePath(p) catch {
+                    std.Io.Dir.cwd().createDirPath(util.io(), p) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -1));
                         return;
                     };
@@ -2450,24 +2516,37 @@ pub const VMState = struct {
                 const O_TRUNC = 0x200;
                 const O_APPEND = 0x400;
                 const file_res = if ((flags & O_CREAT) != 0) blk_open: {
-                    const f = std.fs.cwd().createFile(p, .{ .read = (acc == 2), .truncate = (flags & O_TRUNC) != 0 }) catch {
+                    const f = std.Io.Dir.cwd().createFile(util.io(), p, .{ .read = (acc == 2), .truncate = (flags & O_TRUNC) != 0 }) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -2));
                         return;
                     };
-                    if ((flags & O_APPEND) != 0) f.seekFromEnd(0) catch {};
+                    if ((flags & O_APPEND) != 0) {
+                        if (f.stat(util.io())) |st| {
+                            fileSeekTo(f, st.size) catch {};
+                        } else |_| {}
+                    }
                     break :blk_open f;
-                } else std.fs.cwd().openFile(p, .{ .mode = if (acc == 0) .read_only else if (acc == 1) .write_only else .read_write }) catch {
+                } else std.Io.Dir.cwd().openFile(util.io(), p, .{}) catch {
                     vregs[inst.dest] = @bitCast(@as(i64, -2));
                     return;
                 };
-                self.mem_lock.lock();
+                self.mem_lock.lockUncancelable(util.io());
                 const fd = self.files.items.len;
+                var start_pos: u64 = 0;
+                if ((flags & O_APPEND) != 0) {
+                    if (file_res.stat(util.io())) |st| start_pos = st.size else |_| {}
+                }
+                self.file_pos.append(self.alloc, start_pos) catch {
+                    self.files.append(self.alloc, null) catch {};
+                    vregs[inst.dest] = @bitCast(@as(i64, -1));
+                    return;
+                };
                 self.files.append(self.alloc, file_res) catch {
-                    self.mem_lock.unlock();
-                    file_res.close();
+                    self.mem_lock.unlock(util.io());
+                    file_res.close(util.io());
                     return error.OutOfMemory;
                 };
-                self.mem_lock.unlock();
+                self.mem_lock.unlock(util.io());
                 vregs[inst.dest] = @intCast(fd);
             },
             .call_read => {
@@ -2485,16 +2564,17 @@ pub const VMState = struct {
                     return;
                 }
                 if (fd_i == 0) {
-                    const n = std.io.getStdIn().read(dst) catch {
+                    const n = std.Io.File.stdin().readStreaming(util.io(), &.{dst}) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -5));
                         return;
                     };
                     vregs[inst.dest] = @intCast(n);
                 } else if (self.files.items[@intCast(fd_i)]) |f| {
-                    const n = f.read(dst) catch {
+                    const n = f.readStreaming(util.io(), &.{dst}) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -5));
                         return;
                     };
+                    self.file_pos.items[@intCast(fd_i)] +%= n;
                     vregs[inst.dest] = @intCast(n);
                 } else {
                     vregs[inst.dest] = @bitCast(@as(i64, -9));
@@ -2517,11 +2597,12 @@ pub const VMState = struct {
                     vregs[inst.dest] = @intCast(src_s.len);
                 } else if (@as(usize, @intCast(fd_i)) < self.files.items.len and self.files.items[@intCast(fd_i)] != null) {
                     const f = self.files.items[@intCast(fd_i)].?;
-                    const n = f.write(src_s) catch {
+                    f.writeStreamingAll(util.io(), src_s) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -5));
                         return;
                     };
-                    vregs[inst.dest] = @intCast(n);
+                    self.file_pos.items[@intCast(fd_i)] +%= src_s.len;
+                    vregs[inst.dest] = @intCast(src_s.len);
                 } else {
                     vregs[inst.dest] = @bitCast(@as(i64, -9));
                 }
@@ -2541,7 +2622,7 @@ pub const VMState = struct {
                 }
                 const dst = try self.resolveSlice(vregs[inst.args[1]], @intCast(n_i), true);
                 const f = self.files.items[@intCast(fd_i)].?;
-                const n = f.pread(dst, @intCast(off_i)) catch {
+                const n = f.readPositionalAll(util.io(), dst, @intCast(off_i)) catch {
                     vregs[inst.dest] = @bitCast(@as(i64, -5)); // -EIO
                     return;
                 };
@@ -2562,11 +2643,11 @@ pub const VMState = struct {
                 }
                 const src = try self.resolveSlice(vregs[inst.args[1]], @intCast(n_i), false);
                 const f = self.files.items[@intCast(fd_i)].?;
-                const n = f.pwrite(src, @intCast(off_i)) catch {
+                f.writePositionalAll(util.io(), src, @intCast(off_i)) catch {
                     vregs[inst.dest] = @bitCast(@as(i64, -5));
                     return;
                 };
-                vregs[inst.dest] = @intCast(n);
+                vregs[inst.dest] = @intCast(src.len);
             },
             .call_lseek => {
                 const fd_i: i64 = @bitCast(vregs[inst.args[0]]);
@@ -2579,37 +2660,50 @@ pub const VMState = struct {
                 const f = self.files.items[@intCast(fd_i)].?;
                 if (whence_i == 0) { // SEEK_SET
                     if (off_i < 0) return error.Trap;
-                    f.seekTo(@intCast(off_i)) catch {
+                    fileSeekTo(f, @intCast(off_i)) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -22));
                         return;
                     };
+                    self.file_pos.items[@intCast(fd_i)] = @intCast(off_i);
                 } else if (whence_i == 1) { // SEEK_CUR
-                    f.seekBy(off_i) catch {
+                    fileSeekBy(f, off_i) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -22));
                         return;
                     };
-                } else if (whence_i == 2) { // SEEK_END (off = distance before end, Zig semantics)
-                    if (off_i < 0) return error.Trap;
-                    f.seekFromEnd(@intCast(off_i)) catch {
+                    const new_pos: i128 = @as(i128, self.file_pos.items[@intCast(fd_i)]) + off_i;
+                    if (new_pos < 0) {
+                        vregs[inst.dest] = @bitCast(@as(i64, -22));
+                        return;
+                    }
+                    self.file_pos.items[@intCast(fd_i)] = @intCast(new_pos);
+                } else if (whence_i == 2) { // SEEK_END: position = size + off (POSIX)
+                    const st = f.stat(util.io()) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -22));
                         return;
                     };
+                    const new_pos: i128 = @as(i128, st.size) + off_i;
+                    if (new_pos < 0) {
+                        vregs[inst.dest] = @bitCast(@as(i64, -22));
+                        return;
+                    }
+                    fileSeekTo(f, @intCast(new_pos)) catch {
+                        vregs[inst.dest] = @bitCast(@as(i64, -22));
+                        return;
+                    };
+                    self.file_pos.items[@intCast(fd_i)] = @intCast(new_pos);
                 } else {
                     vregs[inst.dest] = @bitCast(@as(i64, -22)); // -EINVAL
                     return;
                 }
-                const pos = f.getPos() catch {
-                    vregs[inst.dest] = @bitCast(@as(i64, -22));
-                    return;
-                };
-                vregs[inst.dest] = @intCast(pos);
+                vregs[inst.dest] = self.file_pos.items[@intCast(fd_i)];
             },
             .call_close => {
                 const fd_i: i64 = @bitCast(vregs[inst.args[0]]);
                 if (fd_i >= 3 and @as(usize, @intCast(fd_i)) < self.files.items.len) {
                     if (self.files.items[@intCast(fd_i)]) |f| {
-                        f.close();
+                        f.close(util.io());
                         self.files.items[@intCast(fd_i)] = null;
+                        self.file_pos.items[@intCast(fd_i)] = 0;
                         vregs[inst.dest] = 0;
                         return;
                     }
@@ -2620,7 +2714,7 @@ pub const VMState = struct {
                 const p = try self.readCString(vregs[inst.args[0]]);
                 if (inst.arg_count >= 2) {
                     const buf = try self.resolveSlice(vregs[inst.args[1]], 144, true);
-                    const st = std.fs.cwd().statFile(p) catch {
+                    const st = std.Io.Dir.cwd().statFile(util.io(), p, .{}) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -2));
                         return;
                     };
@@ -2628,7 +2722,7 @@ pub const VMState = struct {
                     std.mem.writeInt(i64, buf[48..56], @intCast(st.size), .little);
                     vregs[inst.dest] = 0;
                 } else {
-                    const st = std.fs.cwd().statFile(p) catch {
+                    const st = std.Io.Dir.cwd().statFile(util.io(), p, .{}) catch {
                         vregs[inst.dest] = @bitCast(@as(i64, -2));
                         return;
                     };
